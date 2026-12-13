@@ -12,3 +12,5 @@ __pycache__/
 *.key
 .env
 .env.*
+
+/worker.local.json

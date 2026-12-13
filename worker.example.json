@@ -1,0 +1,5 @@
+{
+	"account": "example",
+	"spool": "/srv/example/private/spool",
+	"project": "/srv/example/project"
+}
