@@ -344,7 +344,8 @@ function cacheFailureReasonCodes(): array {
 		'RETRY_REVIEWED_LEGACY_OPTIONS', 'RETRY_REVIEWED_DISABLED', 'RETRY_REVIEWED_ORIGIN',
 		'RETRY_REVIEWED_TRANSPORT', 'RETRY_REVIEWED_RESPONSE', 'RETRY_REVIEWED_COOKIE_CHRONOLOGY',
 		'RETRY_REVIEWED_COOKIE_OTHER', 'RETRY_REVIEWED_COOKIE_UNOBSERVED', 'RETRY_REVIEWED_GRAPH_PROOF',
-		'RETRY_REVIEWED_PARSER_PROOF', 'RETRY_REVIEWED_PARSER_EXPIRY', 'RETRY_REVIEWED_NOT_STORED',
+		'RETRY_REVIEWED_PARSER_PROOF', 'RETRY_REVIEWED_PARSER_EXPIRY', 'RETRY_REVIEWED_PARSER_DEADLINE',
+		'RETRY_REVIEWED_NOT_STORED',
 		'RETRY_REVIEWED_NO_HEADER', 'RETRY_REVIEWED_BYPASS', 'invalid-vector-report',
 		'empty-vector-status', 'invalid-reading-report', 'invalid-reading-count',
 		'reading-not-prepared', 'deferred-reviewed-html', 'invalid-minerva-report',
@@ -352,7 +353,7 @@ function cacheFailureReasonCodes(): array {
 		'NO_HEADER', 'UNKNOWN_HEADER', 'BYPASS-invalid-reason',
 		'BYPASS-storage-error', 'BYPASS-busy', 'BYPASS-mobile-profile',
 		'BYPASS-not-stored', 'BYPASS-not-public', 'BYPASS-parser-expiry',
-		'BYPASS-parser-proof-missing', 'BYPASS-parser-revision',
+		'BYPASS-parser-proof-missing', 'BYPASS-parser-revision', 'BYPASS-parser-deadline-elapsed',
 		'BYPASS-header-set-cookie', 'BYPASS-headers-sent', 'BYPASS-http-status',
 		'BYPASS-response', 'BYPASS-extension-veto', 'BYPASS-page',
 		'BYPASS-redirect', 'BYPASS-query', 'BYPASS-session',
@@ -371,7 +372,8 @@ function cacheFailureReasonCodes(): array {
 }
 
 /** Reuse the existing bounded ledger sample; no second scan, writes or retries. */
-function summarizeCacheFailureReasons( array $errors ): array {
+function summarizeCacheFailureReasons( array $errors, ?int $now = null ): array {
+	$now ??= time();
 	$open = $errors['open'] ?? null;
 	$recent = $errors['recent'] ?? null;
 	if ( !is_int( $open ) || $open < 0 || !is_array( $recent ) ||
@@ -380,6 +382,8 @@ function summarizeCacheFailureReasons( array $errors ): array {
 	}
 	$allowed = array_fill_keys( cacheFailureReasonCodes(), true );
 	$counts = [];
+	$ages = [];
+	$attempts = [];
 	$unknown = 0;
 	foreach ( $recent as $record ) {
 		$reason = is_array( $record ) ? ( $record['reason'] ?? null ) : null;
@@ -407,6 +411,17 @@ function summarizeCacheFailureReasons( array $errors ): array {
 			continue;
 		}
 		$counts[$reason] = ( $counts[$reason] ?? 0 ) + 1;
+		// Relative, minute-resolution aggregates only. Missing or invalid
+		// metadata must not change the reason counts or imply a fresh retry.
+		$last = $record['last_at'] ?? null;
+		$age = is_int( $last ) && $last > 0 && $last <= $now ? intdiv( $now - $last, 60 ) : null;
+		if ( is_int( $age ) && $age <= 5256000 ) {
+			$ages[$reason][] = $age;
+		}
+		$n = $record['attempts'] ?? null;
+		if ( is_int( $n ) && $n >= 1 && $n <= 1000000 ) {
+			$attempts[$reason][] = $n;
+		}
 	}
 	// Count descending, then fixed lexical tie-break, independent of record order.
 	uksort( $counts, static fn ( $a, $b ) => ( $counts[$b] <=> $counts[$a] ) ?: strcmp( $a, $b ) );
@@ -420,6 +435,14 @@ function summarizeCacheFailureReasons( array $errors ): array {
 		$i++;
 		$result['errors_reason_' . $i] = $reason;
 		$result['errors_reason_' . $i . '_count'] = $count;
+		foreach ( [ 'age_minutes' => $ages, 'attempts' => $attempts ] as $suffix => $groups ) {
+			$values = $groups[$reason] ?? [];
+			// A partial group is unavailable, rather than a misleading range.
+			if ( count( $values ) === $count ) {
+				$result['errors_reason_' . $i . '_' . $suffix . '_min'] = min( $values );
+				$result['errors_reason_' . $i . '_' . $suffix . '_max'] = max( $values );
+			}
+		}
 	}
 	return $result;
 }
@@ -475,10 +498,20 @@ function snapshotFields(): array {
 			'errors_open' => 'count', 'errors_resolved' => 'count',
 			'errors_recent_sampled' => 'count', 'errors_recent_unknown' => 'count', 'errors_recent_unlisted' => 'count',
 			'errors_reason_1' => cacheFailureReasonCodes(), 'errors_reason_1_count' => 'count',
+			'errors_reason_1_age_minutes_min' => 'failure-age', 'errors_reason_1_age_minutes_max' => 'failure-age',
+			'errors_reason_1_attempts_min' => 'failure-attempts', 'errors_reason_1_attempts_max' => 'failure-attempts',
 			'errors_reason_2' => cacheFailureReasonCodes(), 'errors_reason_2_count' => 'count',
+			'errors_reason_2_age_minutes_min' => 'failure-age', 'errors_reason_2_age_minutes_max' => 'failure-age',
+			'errors_reason_2_attempts_min' => 'failure-attempts', 'errors_reason_2_attempts_max' => 'failure-attempts',
 			'errors_reason_3' => cacheFailureReasonCodes(), 'errors_reason_3_count' => 'count',
+			'errors_reason_3_age_minutes_min' => 'failure-age', 'errors_reason_3_age_minutes_max' => 'failure-age',
+			'errors_reason_3_attempts_min' => 'failure-attempts', 'errors_reason_3_attempts_max' => 'failure-attempts',
 			'errors_reason_4' => cacheFailureReasonCodes(), 'errors_reason_4_count' => 'count',
+			'errors_reason_4_age_minutes_min' => 'failure-age', 'errors_reason_4_age_minutes_max' => 'failure-age',
+			'errors_reason_4_attempts_min' => 'failure-attempts', 'errors_reason_4_attempts_max' => 'failure-attempts',
 			'errors_reason_5' => cacheFailureReasonCodes(), 'errors_reason_5_count' => 'count',
+			'errors_reason_5_age_minutes_min' => 'failure-age', 'errors_reason_5_age_minutes_max' => 'failure-age',
+			'errors_reason_5_attempts_min' => 'failure-attempts', 'errors_reason_5_attempts_max' => 'failure-attempts',
 		],
 		'cache_policy' => [
 			'main_backend' => [ 'disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown' ], 'main_keyspace_override' => 'bool',
@@ -501,6 +534,8 @@ function snapshotFields(): array {
 			'independent_deadline_requested' => 'bool',
 			'standard_mobile' => 'bool',
 			'standard_vector' => 'bool',
+			'reading_fragments' => 'bool',
+			'reading_shared_requested' => 'bool',
 			'profile_transition_requested' => 'bool',
 			'file_replay_mode' => [ 'disabled', 'scoped', 'global', 'invalid' ], 'file_replay_scope_count' => 'count',
 		],
@@ -521,9 +556,25 @@ function selectSnapshotFields( string $task, array $report ): array {
 		$value = $report[$name] ?? null;
 		$result[$name] = match ( $type ) {
 			'count' => is_int( $value ) && $value >= 0 ? $value : null,
+			'failure-age' => is_int( $value ) && $value >= 0 && $value <= 5256000 ? $value : null,
+			'failure-attempts' => is_int( $value ) && $value >= 1 && $value <= 1000000 ? $value : null,
 			'bool' => is_bool( $value ) ? $value : null,
 			default => is_array( $type ) && is_string( $value ) && in_array( $value, $type, true ) ? $value : null,
 		};
+	}
+	if ( $task === 'cache_status' ) {
+		for ( $i = 1; $i <= 5; $i++ ) {
+			$prefix = 'errors_reason_' . $i;
+			foreach ( [ 'age_minutes', 'attempts' ] as $suffix ) {
+				$min = $prefix . '_' . $suffix . '_min';
+				$max = $prefix . '_' . $suffix . '_max';
+				if ( $result[$prefix] === null || !is_int( $result[$prefix . '_count'] ) ||
+					$result[$prefix . '_count'] < 1 || $result[$prefix . '_count'] > 30 ||
+					$result[$min] === null || $result[$max] === null || $result[$min] > $result[$max] ) {
+					$result[$min] = $result[$max] = null;
+				}
+			}
+		}
 	}
 	return $result;
 }
@@ -592,6 +643,6 @@ function snapshotTask( string $task, string $scope, string $farm, string $direct
 	}
 	return [ 'source' => 'private_cli_snapshot', 'wikis' => $result,
 		'note' => 'Historical observations, not live queries. An expired or stale observation cannot establish current readiness.' .
-			( $task === 'cache_status' ? ' Parallel counters describe the last checkpoint, not unique pages or current cache coverage; trial-ended and retired are not complete sweeps. Failure reasons cover at most the 30 most recent open records, with up to five known codes and separate unknown and unlisted counts.' : '' ) .
+			( $task === 'cache_status' ? ' Parallel counters describe the last checkpoint, not unique pages or current cache coverage; trial-ended and retired are not complete sweeps. Failure reasons cover at most the 30 most recent open records, with up to five known codes and separate unknown and unlisted counts. Age ranges are whole minutes at collection, not live timestamps; attempt ranges are cumulative ledger counts, not attempts of the current revision. Null ranges mean unavailable or incomplete metadata.' : '' ) .
 			( $task === 'cache_policy' ? ' Configured CLI store families only: no backend access, keyspace values, source provenance, FPM parity, drain or activation proof.' : '' ) ];
 }

@@ -18,6 +18,10 @@ The portable Python worker requires a separate `worker.local.json` in the same p
 
 The CLI collector uses `collector.local.json` in the same private release directory. Both Python and PHP validate its owner-only file and exact field schema. The profile supplies the local account, MediaWiki root, inherited deployment lock and the two expected database/wiki identities. The PHP collector also cross-checks the existing private installation profile; fixed FR/EN selectors, MySQL and empty prefix remain part of the reviewed integration contract. The example contains fictional values only. Scheduling, provisioning and any production integration tests remain private. Synthetic CI does not connect to a real wiki.
 
+The bounded `cache_status` diagnostic reports counts for up to five allowlisted reason codes among the 30 most recent open records. Complete groups may also report minimum and maximum age in whole minutes at collection (0–5,256,000) and cumulative attempt count (1–1,000,000). Incomplete or invalid metadata yields null ranges independently of counts. These ages are historical observations; attempt counts are not specific to the current revision. No page or revision IDs, raw timestamps or ledger entries are included. A separate elapsed-parser-deadline code does not imply that a real preparation failure is resolved.
+
+The `cache_policy` diagnostic reports two independent, strictly typed Reading configuration flags, `reading_fragments` and `reading_shared_requested`. Missing or malformed values are null rather than false. These CLI observations are not proof of effective HTTP admission, PHP-FPM parity, source provenance, producer drain or authorization to enable durable replay. The collector does not request cache generation, retries, purges or policy changes.
+
 ## Test locally
 
 Requires PHP 8.4, Composer, Python 3 and Git. The tests use fictional identity and filesystem fixtures; they do not need a live endpoint or real tokens.

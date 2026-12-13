@@ -140,6 +140,8 @@ final class WdMcpCollectDiagnostics extends Maintenance {
 			'parent_retention' => 'WikidebatesNativeGraphParentFileRetention',
 			'standard_mobile' => 'MinervaFileCacheSharedMobileProfile',
 			'standard_vector' => 'WikidebatesNativeGraphStandardVectorProfile',
+			'reading_fragments' => 'WikidebatesReadingFragments',
+			'reading_shared_requested' => 'WikidebatesReadingSharedFragments',
 		] as $name => $setting ) {
 			$value = $config->has( $setting ) ? $config->get( $setting ) : null;
 			$result[$name] = is_bool( $value ) ? $value : null;

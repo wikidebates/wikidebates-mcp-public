@@ -84,6 +84,50 @@ check( $selected['errors_reason_1'] === null && $selected['errors_reason_1_count
 	$selected['errors_reason_2'] === 'HTTP_5xx' && $selected['errors_reason_2_count'] === 2 &&
 	!isset( $selected['page_id'] ), 'failure counts independently validated at public boundary' );
 
+foreach ( [ 'RETRY_REVIEWED_PARSER_DEADLINE', 'BYPASS-parser-deadline-elapsed' ] as $reason ) {
+	$deadline = summarizeCacheFailureReasons( [ 'open' => 1, 'recent' => [ [ 'reason' => $reason ] ] ] );
+	$deadline = selectSnapshotFields( 'cache_status', $deadline );
+	check( $deadline['errors_reason_1'] === $reason && $deadline['errors_reason_1_count'] === 1 &&
+		$deadline['errors_recent_unknown'] === 0, 'elapsed parser deadline stays distinguishable' );
+}
+
+$now = 1800000000;
+$timed = summarizeCacheFailureReasons( [
+	'open' => 4, 'recent' => [
+		[ 'reason' => 'BYPASS-parser-revision', 'last_at' => $now - 119, 'attempts' => 3, 'page_id' => 123 ],
+		[ 'reason' => 'BYPASS-parser-revision', 'last_at' => $now - 600, 'attempts' => 8 ],
+		[ 'reason' => 'BYPASS-parser-proof-missing', 'last_at' => $now + 1, 'attempts' => 0 ],
+		[ 'reason' => 'private-marker', 'last_at' => $now, 'attempts' => 42 ],
+	],
+], $now );
+$timed = selectSnapshotFields( 'cache_status', $timed );
+check( $timed['errors_reason_1_age_minutes_min'] === 1 && $timed['errors_reason_1_age_minutes_max'] === 10 &&
+	$timed['errors_reason_1_attempts_min'] === 3 && $timed['errors_reason_1_attempts_max'] === 8 &&
+	$timed['errors_reason_2_count'] === 1 && $timed['errors_reason_2_age_minutes_min'] === null &&
+	$timed['errors_reason_2_attempts_min'] === null && $timed['errors_recent_unknown'] === 1 &&
+	!isset( $timed['page_id'] ) && !isset( $timed['last_at'] ),
+	'coarse complete-group ranges, invalid metadata and no identities or raw timestamps' );
+$incompleteTiming = summarizeCacheFailureReasons( [
+	'open' => 2, 'recent' => [
+		[ 'reason' => 'BYPASS-parser-revision', 'last_at' => $now, 'attempts' => 1 ],
+		[ 'reason' => 'BYPASS-parser-revision', 'last_at' => 0, 'attempts' => 2 ],
+	],
+], $now );
+check( $incompleteTiming['errors_reason_1_count'] === 2 &&
+	!isset( $incompleteTiming['errors_reason_1_age_minutes_min'] ) &&
+	$incompleteTiming['errors_reason_1_attempts_min'] === 1 &&
+	$incompleteTiming['errors_reason_1_attempts_max'] === 2, 'partial timing does not corrupt counts or valid attempts' );
+$bounds = selectSnapshotFields( 'cache_status', [
+	'errors_reason_1' => 'BYPASS-parser-revision', 'errors_reason_1_count' => 2,
+	'errors_reason_1_age_minutes_min' => 6, 'errors_reason_1_age_minutes_max' => 5,
+	'errors_reason_1_attempts_min' => 1, 'errors_reason_1_attempts_max' => 1000001,
+	'errors_reason_2' => 'private-marker', 'errors_reason_2_count' => 1,
+	'errors_reason_2_age_minutes_min' => 0, 'errors_reason_2_age_minutes_max' => 0,
+] );
+check( $bounds['errors_reason_1_age_minutes_min'] === null && $bounds['errors_reason_1_age_minutes_max'] === null &&
+	$bounds['errors_reason_1_attempts_min'] === null && $bounds['errors_reason_1_attempts_max'] === null &&
+	$bounds['errors_reason_2_age_minutes_min'] === null, 'invalid or unclassified projected ranges rejected' );
+
 $ids = [ 'anything' => 1, 'none' => 0, 'hash' => 'hash', 'accel' => 2 ];
 $stores = [
 	'secret-selector' => [ 'class' => 'SqlBagOStuff', 'keyspace' => 'never-emit' ],
@@ -107,6 +151,21 @@ check( $policy['parser_backend'] === 'sql' && $policy['parser_keyspace_override'
 	$policy['session_backend'] === null && $policy['standard_mobile'] === null &&
 	$policy['file_replay_mode'] === 'scoped' && $policy['file_replay_scope_count'] === 16 &&
 	!str_contains( json_encode( $policy ), 'never-emit' ), 'cache policy output is bounded and strictly typed' );
+
+// The new Reading opt-in is a configured CLI observation, not an admission proof.
+foreach ( [ true, false, null, 1, 'true', [], 'private-marker' ] as $value ) {
+	$reading = selectSnapshotFields( 'cache_policy', [
+		'reading_fragments' => $value,
+		'reading_shared_requested' => $value,
+	] );
+	$expected = is_bool( $value ) ? $value : null;
+	check( $reading['reading_fragments'] === $expected &&
+		$reading['reading_shared_requested'] === $expected,
+		'Reading cache policy accepts strictly typed booleans only' );
+}
+$reading = selectSnapshotFields( 'cache_policy', [ 'reading_fragments' => false ] );
+check( $reading['reading_fragments'] === false && $reading['reading_shared_requested'] === null,
+	'Older snapshot does not report an absent opt-in as disabled' );
 
 $issuer = 'https://wikidebates-test.eu.auth0.com/';
 $config = new Config( $issuer, hash( 'sha256', 'auth0|test-user' ), 'test-client' );
