@@ -41,7 +41,7 @@
 				{
 					"name": "Validate source and synthetic tests",
 					"shell": "bash",
-					"run": "set -euo pipefail\nphp -r 'if (PHP_MAJOR_VERSION !== 8 || PHP_MINOR_VERSION !== 4) exit(1);'\nfor file in *.php; do php -l \"$file\"; done\ncomposer install --no-dev --no-interaction --no-scripts --no-plugins --prefer-dist\ncomposer audit --locked --no-dev --no-interaction\nfor test in test.php test-github-repository.php test-auth0-management-probe.php test-wikidebia.php; do\n\tphp \"$test\"\n\tphp -d \"open_basedir=$PWD:/dev/null\" -d disable_functions=proc_open,exec,shell_exec,system,passthru \"$test\"\ndone\npython3 -B test-maintenance-jobs.py\npython3 -B test-installation-profile.py\npython3 -B test-wikidebia-worker.py"
+					"run": "set -euo pipefail\nphp -r 'if (PHP_MAJOR_VERSION !== 8 || PHP_MINOR_VERSION !== 4) exit(1);'\nfor file in *.php; do php -l \"$file\"; done\ncomposer install --no-dev --no-interaction --no-scripts --no-plugins --prefer-dist\ncomposer audit --locked --no-dev --no-interaction\nfor test in test.php test-github-repository.php test-auth0-management-probe.php test-wikidebia.php; do\n\tphp \"$test\"\n\tphp -d \"open_basedir=$PWD:/dev/null\" -d disable_functions=proc_open,exec,shell_exec,system,passthru \"$test\"\ndone\npython3 -B test-maintenance-jobs.py\npython3 -B test-installation-profile.py\npython3 -B test-wikidebia-worker.py\npython3 -B test-collect-reports.py"
 				}
 			]
 		}

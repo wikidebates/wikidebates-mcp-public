@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Unit-test the fixed report publication and bounded execution without a wiki."""
+import importlib.util
+import json
+import subprocess
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+spec = importlib.util.spec_from_file_location('collector', Path(__file__).with_name('collect-reports.py'))
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+
+
+class CollectorProfileTests(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.root = Path(self.tmp.name).resolve()
+		self.private = self.root / 'private'
+		self.private.mkdir(mode=0o700)
+		self.release = self.private / 'release-fixture'
+		self.release.mkdir(mode=0o700)
+		self.farm = self.root / 'wiki'
+		self.farm.mkdir()
+		self.lock = self.root / 'deployment.lock'
+		self.lock.touch(mode=0o600)
+		self.path = self.release / 'collector.local.json'
+		self.row = {'account': 'fixture', 'farm': str(self.farm), 'lock': str(self.lock),
+			'wikis': {'fr': {'database': 'example_fr', 'wiki_id': 'example-fr'},
+				'en': {'database': 'example_en', 'wiki_id': 'example-en'}}}
+
+	def write(self, row=None):
+		self.path.write_text(json.dumps(self.row if row is None else row))
+		self.path.chmod(0o600)
+
+	def php(self):
+		loader = Path(__file__).resolve().with_name('collector-installation.php')
+		return subprocess.run(['php', '-d', 'open_basedir=' + str(self.root) + ':' + str(loader.parent),
+			'-d', 'disable_functions=proc_open,exec,shell_exec,system,passthru', '-r',
+			'require $argv[1]; echo json_encode(\\Wikidebates\\Mcp\\loadCollectorProfile($argv[2]));',
+			str(loader), str(self.release)], capture_output=True, text=True)
+
+	def reject(self):
+		with self.assertRaises((OSError, ValueError)):
+			collector.load_installation(self.release)
+		self.assertNotEqual(self.php().returncode, 0)
+
+	def test_valid(self):
+		self.write()
+		self.assertEqual(collector.load_installation(self.release), self.row)
+		result = self.php()
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual(json.loads(result.stdout), self.row)
+
+	def test_missing(self):
+		self.reject()
+
+	def test_unsafe(self):
+		self.write()
+		self.path.chmod(0o644)
+		self.reject()
+		self.path.unlink()
+		target = self.release / 'other.json'
+		target.write_text(json.dumps(self.row))
+		target.chmod(0o600)
+		self.path.symlink_to(target)
+		self.reject()
+		self.path.unlink()
+		os.link(target, self.path)
+		self.reject()
+
+	def test_invalid(self):
+		for changes in ({'extra': True}, {'account': 12}, {'farm': 'relative'},
+			{'farm': str(self.farm) + '/../wiki'}, {'lock': str(self.root / 'missing')},
+			{'wikis': {'fr': self.row['wikis']['fr']}},
+			{'wikis': {'fr': self.row['wikis']['fr'], 'en': self.row['wikis']['fr']}}):
+			with self.subTest(changes=changes):
+				self.write(dict(self.row, **changes))
+				self.reject()
+		self.write()
+		self.lock.chmod(0o644)
+		self.reject()
+
+
+class CollectorTests(unittest.TestCase):
+	def setUp(self):
+		self.heads = ('a' * 40, 'b' * 40)
+		self.raw = {'schema': 1, 'wiki': 'fr', 'observed_at': 100, 'sections': {
+			'graph_status': {'status': 'observed', 'epoch': 42, 'pending': -1, 'fence_matches': True,
+				'checkpoint': True, 'secret': 'private-marker'},
+			'cache_status': {'status': 'observed', 'queue_total': 3, 'backfill_state': 'unexpected-secret'},
+		}}
+
+	def test_normalize(self):
+		value = collector.normalize(self.raw, 'fr', 100, 101, self.heads)
+		self.assertEqual(value['sections']['graph_status']['epoch'], 42)
+		self.assertIsNone(value['sections']['graph_status']['pending'])
+		self.assertIsNone(value['sections']['graph_status']['checkpoint'])
+		self.assertIs(value['sections']['graph_status']['fence_matches'], True)
+		self.assertNotIn('secret', value['sections']['graph_status'])
+		self.assertIsNone(value['sections']['cache_status']['backfill_state'])
+		self.assertEqual(value['sections']['job_queue_status']['status'], 'unavailable')
+		self.assertEqual(value['core_head'], self.heads[1])
+
+	def test_failure_reason_fields(self):
+		self.raw['sections']['cache_status'].update(errors_recent_sampled=7, errors_recent_unknown=1,
+			errors_recent_unlisted=0, errors_reason_1='HTTP_5xx', errors_reason_1_count=2,
+			errors_reason_2='private-marker', errors_reason_2_count=-1, page_id=123)
+		section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_status']
+		self.assertEqual(section['errors_recent_sampled'], 7)
+		self.assertEqual(section['errors_reason_1'], 'HTTP_5xx')
+		self.assertEqual(section['errors_reason_1_count'], 2)
+		self.assertIsNone(section['errors_reason_2'])
+		self.assertIsNone(section['errors_reason_2_count'])
+		self.assertNotIn('page_id', section)
+		self.assertIsNone(section['errors_reason_5'])
+
+	def test_additional_failure_classes(self):
+		for code in ('graph-deferred', 'BYPASS-unapproved-header', 'prior-success-state',
+			'BYPASS-parser-proof-missing', 'BYPASS-parser-revision'):
+			self.raw['sections']['cache_status'].update(errors_reason_1=code, errors_reason_2='BYPASS-header-private-marker')
+			section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_status']
+			self.assertEqual(section['errors_reason_1'], code)
+			self.assertIsNone(section['errors_reason_2'])
+
+	def test_cache_policy(self):
+		self.raw['sections']['cache_policy'] = {'status': 'observed', 'parser_backend': 'sql',
+			'parser_keyspace_override': True, 'session_backend': 'private-selector',
+			'file_replay_mode': 'scoped', 'file_replay_scope_count': 16, 'standard_mobile': 'true',
+			'cache_prefix_explicit': True, 'secret_key': 'never-emit'}
+		section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_policy']
+		self.assertEqual(section['parser_backend'], 'sql')
+		self.assertIs(section['parser_keyspace_override'], True)
+		self.assertIsNone(section['session_backend'])
+		self.assertIsNone(section['standard_mobile'])
+		self.assertEqual(section['file_replay_mode'], 'scoped')
+		self.assertEqual(section['file_replay_scope_count'], 16)
+		self.assertNotIn('secret_key', section)
+
+	def test_terminal_backfill_states(self):
+		for state in ('complete', 'retired', 'trial-ended', 'failed'):
+			with self.subTest(state=state):
+				self.raw['sections']['cache_status'].update(backfill_state=state, backfill_completed=17)
+				section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_status']
+				self.assertEqual(section['backfill_state'], state)
+				self.assertEqual(section['backfill_completed'], 17)
+
+	def test_identity_and_time(self):
+		for wiki, start, end in [('en', 100, 101), ('fr', 101, 102), ('fr', 98, 99)]:
+			with self.assertRaises(ValueError):
+				collector.normalize(self.raw, wiki, start, end, self.heads)
+
+	def test_atomic_private_publication(self):
+		with tempfile.TemporaryDirectory() as name:
+			directory = Path(name)
+			report = collector.normalize(self.raw, 'fr', 100, 101, self.heads)
+			collector.publish(directory, 'fr', report)
+			target = directory / 'fr.json'
+			self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+			before = target.read_bytes()
+			collector.publish(directory, 'fr', report)
+			self.assertEqual(target.read_bytes(), before)
+			target.chmod(0o644)
+			with self.assertRaises(PermissionError):
+				collector.publish(directory, 'fr', report)
+			target.unlink()
+			target.symlink_to(directory / 'missing')
+			with self.assertRaises(PermissionError):
+				collector.publish(directory, 'fr', report)
+			with self.assertRaises(ValueError):
+				collector.publish(directory, '../outside', report)
+
+	def test_bounded_execution(self):
+		cwd = Path.cwd()
+		self.assertEqual(collector.bounded([sys.executable, '-c', 'print("ok")'], 3, cwd=cwd, farm=cwd), b'ok\n')
+		with self.assertRaises(ValueError):
+			collector.bounded([sys.executable, '-c', 'print("x"*20000)'], 3, cwd=cwd, farm=cwd)
+		with self.assertRaises(TimeoutError):
+			collector.bounded([sys.executable, '-c', 'import time; time.sleep(10)'], 0.2, cwd=cwd, farm=cwd)
+		with self.assertRaises(RuntimeError):
+			collector.bounded([sys.executable, '-c', 'raise SystemExit(2)'], 3, cwd=cwd, farm=cwd)
+
+
+if __name__ == '__main__':
+	unittest.main(verbosity=2)

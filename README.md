@@ -14,6 +14,10 @@ The first source export includes the service, bounded diagnostic and source meta
 
 The portable Python worker requires a separate `worker.local.json` in the same private release directory. Its fields are documented in `worker.example.json` (fictional values). The operator provisions this file with mode 0600, owned by the release account. It is not accepted from MCP requests or from an environment override. The spool must be a sibling of the release directory and the kit project must be outside the private release tree. Missing or invalid profiles fail closed. No site-specific scheduler or installer is included; the public workflow runs synthetic worker tests only.
 
+## Aggregate diagnostic collector
+
+The CLI collector uses `collector.local.json` in the same private release directory. Both Python and PHP validate its owner-only file and exact field schema. The profile supplies the local account, MediaWiki root, inherited deployment lock and the two expected database/wiki identities. The PHP collector also cross-checks the existing private installation profile; fixed FR/EN selectors, MySQL and empty prefix remain part of the reviewed integration contract. The example contains fictional values only. Scheduling, provisioning and any production integration tests remain private. Synthetic CI does not connect to a real wiki.
+
 ## Test locally
 
 Requires PHP 8.4, Composer, Python 3 and Git. The tests use fictional identity and filesystem fixtures; they do not need a live endpoint or real tokens.
@@ -28,6 +32,7 @@ php test-wikidebia.php
 python3 -B test-maintenance-jobs.py
 python3 -B test-installation-profile.py
 python3 -B test-wikidebia-worker.py
+python3 -B test-collect-reports.py
 ```
 
 Public pull requests and pushes run the synthetic validation workflow with read-only repository permissions. Publishing a commit or passing CI does not authorize an installation on any server. A separate, protected release process is required.
