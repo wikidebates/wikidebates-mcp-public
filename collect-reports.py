@@ -22,7 +22,8 @@ FAILURE_CODES = (
 		'RETRY_REVIEWED_LEGACY_OPTIONS', 'RETRY_REVIEWED_DISABLED', 'RETRY_REVIEWED_ORIGIN',
 		'RETRY_REVIEWED_TRANSPORT', 'RETRY_REVIEWED_RESPONSE', 'RETRY_REVIEWED_COOKIE_CHRONOLOGY',
 		'RETRY_REVIEWED_COOKIE_OTHER', 'RETRY_REVIEWED_COOKIE_UNOBSERVED', 'RETRY_REVIEWED_GRAPH_PROOF',
-		'RETRY_REVIEWED_PARSER_PROOF', 'RETRY_REVIEWED_PARSER_EXPIRY', 'RETRY_REVIEWED_NOT_STORED',
+		'RETRY_REVIEWED_PARSER_PROOF', 'RETRY_REVIEWED_PARSER_EXPIRY', 'RETRY_REVIEWED_PARSER_DEADLINE',
+		'RETRY_REVIEWED_NOT_STORED',
 		'RETRY_REVIEWED_NO_HEADER', 'RETRY_REVIEWED_BYPASS', 'invalid-vector-report',
 		'empty-vector-status', 'invalid-reading-report', 'invalid-reading-count',
 		'reading-not-prepared', 'deferred-reviewed-html', 'invalid-minerva-report',
@@ -30,7 +31,7 @@ FAILURE_CODES = (
 		'NO_HEADER', 'UNKNOWN_HEADER', 'BYPASS-invalid-reason',
 		'BYPASS-storage-error', 'BYPASS-busy', 'BYPASS-mobile-profile',
 		'BYPASS-not-stored', 'BYPASS-not-public', 'BYPASS-parser-expiry',
-		'BYPASS-parser-proof-missing', 'BYPASS-parser-revision',
+		'BYPASS-parser-proof-missing', 'BYPASS-parser-revision', 'BYPASS-parser-deadline-elapsed',
 		'BYPASS-header-set-cookie', 'BYPASS-headers-sent', 'BYPASS-http-status',
 		'BYPASS-response', 'BYPASS-extension-veto', 'BYPASS-page',
 		'BYPASS-redirect', 'BYPASS-query', 'BYPASS-session',
@@ -55,10 +56,20 @@ FIELDS = {
 		'errors_open': 'count', 'errors_resolved': 'count',
 		'errors_recent_sampled': 'count', 'errors_recent_unknown': 'count', 'errors_recent_unlisted': 'count',
 		'errors_reason_1': FAILURE_CODES, 'errors_reason_1_count': 'count',
+		'errors_reason_1_age_minutes_min': 'failure-age', 'errors_reason_1_age_minutes_max': 'failure-age',
+		'errors_reason_1_attempts_min': 'failure-attempts', 'errors_reason_1_attempts_max': 'failure-attempts',
 		'errors_reason_2': FAILURE_CODES, 'errors_reason_2_count': 'count',
+		'errors_reason_2_age_minutes_min': 'failure-age', 'errors_reason_2_age_minutes_max': 'failure-age',
+		'errors_reason_2_attempts_min': 'failure-attempts', 'errors_reason_2_attempts_max': 'failure-attempts',
 		'errors_reason_3': FAILURE_CODES, 'errors_reason_3_count': 'count',
+		'errors_reason_3_age_minutes_min': 'failure-age', 'errors_reason_3_age_minutes_max': 'failure-age',
+		'errors_reason_3_attempts_min': 'failure-attempts', 'errors_reason_3_attempts_max': 'failure-attempts',
 		'errors_reason_4': FAILURE_CODES, 'errors_reason_4_count': 'count',
+		'errors_reason_4_age_minutes_min': 'failure-age', 'errors_reason_4_age_minutes_max': 'failure-age',
+		'errors_reason_4_attempts_min': 'failure-attempts', 'errors_reason_4_attempts_max': 'failure-attempts',
 		'errors_reason_5': FAILURE_CODES, 'errors_reason_5_count': 'count',
+		'errors_reason_5_age_minutes_min': 'failure-age', 'errors_reason_5_age_minutes_max': 'failure-age',
+		'errors_reason_5_attempts_min': 'failure-attempts', 'errors_reason_5_attempts_max': 'failure-attempts',
 	},
 	'cache_policy': {
 		'main_backend': ('disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown'), 'main_keyspace_override': 'bool',
@@ -81,6 +92,8 @@ FIELDS = {
 		'independent_deadline_requested': 'bool',
 		'standard_mobile': 'bool',
 		'standard_vector': 'bool',
+		'reading_fragments': 'bool',
+		'reading_shared_requested': 'bool',
 		'profile_transition_requested': 'bool',
 		'file_replay_mode': ('disabled', 'scoped', 'global', 'invalid'), 'file_replay_scope_count': 'count',
 	},
@@ -219,11 +232,24 @@ def normalize(raw, lang, start, now, heads):
 				value = None
 			elif kind == 'count':
 				value = value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+			elif kind == 'failure-age':
+				value = value if type(value) is int and 0 <= value <= 5256000 else None
+			elif kind == 'failure-attempts':
+				value = value if type(value) is int and 1 <= value <= 1000000 else None
 			elif kind == 'bool':
 				value = value if type(value) is bool else None
 			else:
 				value = value if type(value) is str and value in kind else None
 			result[key] = value
+		if name == 'cache_status':
+			for i in range(1, 6):
+				prefix = f'errors_reason_{i}'
+				for suffix in ('age_minutes', 'attempts'):
+					low, high = f'{prefix}_{suffix}_min', f'{prefix}_{suffix}_max'
+					count = result[f'{prefix}_count']
+					if (result[prefix] is None or count is None or not 1 <= count <= 30 or
+							result[low] is None or result[high] is None or result[low] > result[high]):
+						result[low] = result[high] = None
 		sections[name] = result
 	return {'schema': 1, 'wiki': lang, 'observed_at': observed, 'farm_head': heads[0],
 		'core_head': heads[1], 'sections': sections}

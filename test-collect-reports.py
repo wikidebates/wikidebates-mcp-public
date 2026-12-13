@@ -118,9 +118,36 @@ class CollectorTests(unittest.TestCase):
 		self.assertNotIn('page_id', section)
 		self.assertIsNone(section['errors_reason_5'])
 
+	def test_failure_attempt_ranges(self):
+		self.raw['sections']['cache_status'].update(
+			errors_reason_1='BYPASS-parser-revision', errors_reason_1_count=2,
+			errors_reason_1_age_minutes_min=0, errors_reason_1_age_minutes_max=15,
+			errors_reason_1_attempts_min=1, errors_reason_1_attempts_max=1000000,
+			errors_reason_2='BYPASS-parser-proof-missing', errors_reason_2_count=1,
+			errors_reason_2_age_minutes_min=2, errors_reason_2_age_minutes_max=1,
+			errors_reason_2_attempts_min=True, errors_reason_2_attempts_max=1000001,
+			errors_reason_3='private-marker', errors_reason_3_count=1,
+			errors_reason_3_age_minutes_min=0, errors_reason_3_age_minutes_max=0,
+			last_at=100, page_id=123)
+		section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_status']
+		self.assertEqual(section['errors_reason_1_age_minutes_min'], 0)
+		self.assertEqual(section['errors_reason_1_age_minutes_max'], 15)
+		self.assertEqual(section['errors_reason_1_attempts_min'], 1)
+		self.assertEqual(section['errors_reason_1_attempts_max'], 1000000)
+		for key in ('errors_reason_2_age_minutes_min', 'errors_reason_2_age_minutes_max',
+			'errors_reason_2_attempts_min', 'errors_reason_2_attempts_max', 'errors_reason_3_age_minutes_min'):
+			self.assertIsNone(section[key])
+		self.assertNotIn('last_at', section)
+		self.assertNotIn('page_id', section)
+		self.raw['sections']['cache_status']['errors_reason_1_age_minutes_max'] = 5256001
+		section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_status']
+		self.assertIsNone(section['errors_reason_1_age_minutes_min'])
+		self.assertIsNone(section['errors_reason_1_age_minutes_max'])
+
 	def test_additional_failure_classes(self):
 		for code in ('graph-deferred', 'BYPASS-unapproved-header', 'prior-success-state',
-			'BYPASS-parser-proof-missing', 'BYPASS-parser-revision'):
+			'BYPASS-parser-proof-missing', 'BYPASS-parser-revision',
+			'RETRY_REVIEWED_PARSER_DEADLINE', 'BYPASS-parser-deadline-elapsed'):
 			self.raw['sections']['cache_status'].update(errors_reason_1=code, errors_reason_2='BYPASS-header-private-marker')
 			section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_status']
 			self.assertEqual(section['errors_reason_1'], code)
@@ -139,6 +166,20 @@ class CollectorTests(unittest.TestCase):
 		self.assertEqual(section['file_replay_mode'], 'scoped')
 		self.assertEqual(section['file_replay_scope_count'], 16)
 		self.assertNotIn('secret_key', section)
+
+	def test_reading_policy_flags(self):
+		self.raw['sections']['cache_policy'] = {'status': 'observed', 'reading_fragments': False}
+		section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_policy']
+		self.assertIs(section['reading_fragments'], False)
+		self.assertIsNone(section['reading_shared_requested'])
+		for value in (True, False, None, 1, 'true', [], 'private-marker'):
+			with self.subTest(value=value):
+				self.raw['sections']['cache_policy'].update(
+					reading_fragments=value, reading_shared_requested=value)
+				section = collector.normalize(self.raw, 'fr', 100, 101, self.heads)['sections']['cache_policy']
+				expected = value if type(value) is bool else None
+				self.assertIs(section['reading_fragments'], expected)
+				self.assertIs(section['reading_shared_requested'], expected)
 
 	def test_terminal_backfill_states(self):
 		for state in ('complete', 'retired', 'trial-ended', 'failed'):
