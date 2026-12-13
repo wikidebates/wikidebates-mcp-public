@@ -10,6 +10,10 @@ Runtime modules require a local `installation.local.php` in the private release 
 
 The first source export includes the service, bounded diagnostic and source metadata APIs, GitHub adapter and initial protection policy, maintenance queue protocol, editorial gateway and their available synthetic tests. The maintenance dispatcher uses a fixed reviewed catalog and checks script fingerprints before running anything; the catalog is not authorization for arbitrary shell commands. Site-specific installers, scheduling, release promotion and the production worker integration remain separate and are not part of this initial export.
 
+## Editorial worker
+
+The portable Python worker requires a separate `worker.local.json` in the same private release directory. Its fields are documented in `worker.example.json` (fictional values). The operator provisions this file with mode 0600, owned by the release account. It is not accepted from MCP requests or from an environment override. The spool must be a sibling of the release directory and the kit project must be outside the private release tree. Missing or invalid profiles fail closed. No site-specific scheduler or installer is included; the public workflow runs synthetic worker tests only.
+
 ## Test locally
 
 Requires PHP 8.4, Composer, Python 3 and Git. The tests use fictional identity and filesystem fixtures; they do not need a live endpoint or real tokens.
@@ -23,6 +27,7 @@ php test-auth0-management-probe.php
 php test-wikidebia.php
 python3 -B test-maintenance-jobs.py
 python3 -B test-installation-profile.py
+python3 -B test-wikidebia-worker.py
 ```
 
 Public pull requests and pushes run the synthetic validation workflow with read-only repository permissions. Publishing a commit or passing CI does not authorize an installation on any server. A separate, protected release process is required.
