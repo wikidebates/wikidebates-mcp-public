@@ -1,2 +1,28 @@
-# wikidebates-mcp-public
-Public MCP service source and synthetic tests. Installation-specific configuration and operational history are maintained separately.
+# Wikidebates MCP — public source
+
+Portable PHP 8.4 service components and synthetic test suite for the Wikidebates MediaWiki 1.43 integration. This is a source candidate, not an installed service or a public administration endpoint.
+
+## Separation of code and deployment
+
+This repository is an independent, sanitized source distribution. It does not contain the production installation profile, identity configuration, credentials, operational records, site-specific provisioning scripts or deployment credentials. The operator owns those separately. No production deployment is triggered by this repository's CI.
+
+Runtime modules require a local `installation.local.php` in the private release directory. Its shape is documented in `installation.example.php`, whose values are fictional. Use an operator-provisioned regular file owned by the release owner with mode 0600. It is not an MCP input. If it is absent or invalid the runtime fails closed. Never place the release tree, test files, local profile or private authentication configuration in a web document root. `config.example.php` is a disabled example of the separate identity configuration; it is not a live configuration.
+
+The first source export includes the service, bounded diagnostic and source metadata APIs, GitHub adapter and initial protection policy, maintenance queue protocol, editorial gateway and their available synthetic tests. The maintenance dispatcher uses a fixed reviewed catalog and checks script fingerprints before running anything; the catalog is not authorization for arbitrary shell commands. Site-specific installers, scheduling, release promotion and the production worker integration remain separate and are not part of this initial export.
+
+## Test locally
+
+Requires PHP 8.4, Composer, Python 3 and Git. The tests use fictional identity and filesystem fixtures; they do not need a live endpoint or real tokens.
+
+```sh
+composer install --no-dev --no-interaction --no-scripts --no-plugins --prefer-dist
+composer audit --locked --no-dev --no-interaction
+php test.php
+php test-github-repository.php
+php test-auth0-management-probe.php
+php test-wikidebia.php
+python3 -B test-maintenance-jobs.py
+python3 -B test-installation-profile.py
+```
+
+Public pull requests and pushes run the synthetic validation workflow with read-only repository permissions. Publishing a commit or passing CI does not authorize an installation on any server. A separate, protected release process is required.

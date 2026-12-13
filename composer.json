@@ -1,0 +1,20 @@
+{
+	"name": "wikidebates/mcp-service",
+	"type": "project",
+	"require": {
+		"php": "~8.4.0",
+		"ext-openssl": "*",
+		"mcp/sdk": "0.10.0",
+		"firebase/php-jwt": "7.1.1",
+		"nyholm/psr7": "^1.8",
+		"symfony/cache": "^7.4",
+		"symfony/http-client": "^7.4"
+	},
+	"config": {
+		"platform": {
+			"php": "8.4.28"
+		},
+		"allow-plugins": false,
+		"sort-packages": true
+	}
+}

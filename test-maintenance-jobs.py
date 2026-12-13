@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Fixture tests for the PHP/Python shared queue and the fixed dispatcher."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+import maintenance_jobs as worker
+
+SOURCE = Path(__file__).resolve().parent
+
+
+class JobsTests(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.directory = Path(self.tmp.name) / 'jobs'
+		self.heads = ('a'*40, 'b'*40)
+		worker.init_store(self.directory)
+
+	def php(self, code, *args):
+		base = 'require dirname($argv[1])."/test-installation.php"; require $argv[1]; $c=new \\Wikidebates\\Mcp\\Config("https://test.auth0.com/",str_repeat("c",64),"client"); $d=$argv[2]; $h=static fn()=>["farm_head"=>str_repeat("a",40),"core_head"=>str_repeat("b",40)]; '
+		r = subprocess.check_output(['php','-r',base+code,str(SOURCE/'service.php'),str(self.directory),*args], text=True)
+		return json.loads(r)
+
+	def submit(self, task='cache_queue_summary', title='', wiki='fr'):
+		return self.php('echo json_encode(\\Wikidebates\\Mcp\\submitJob($c,$argv[3],$argv[4],$argv[5],$h,$d));', task, wiki, title)
+
+	def status(self, identifier, action='status'):
+		return self.php('echo json_encode(\\Wikidebates\\Mcp\\processJob($c,$argv[3],$argv[4],$d));',action,identifier)
+
+	def test_php_python_lifecycle(self):
+		j = self.submit()
+		self.assertEqual(j['status'], 'accepted')
+		self.assertEqual(self.submit()['job']['id'], j['job']['id'])
+		claim = worker.claim(self.directory,self.heads,int(time.time()))
+		self.assertEqual(claim['state'],'running')
+		self.assertEqual(self.status(claim['id'],'cancel')['status'],'not_cancellable')
+		worker.finish(self.directory,claim,'succeeded',{'total':5,'secret':'do-not-show'},int(time.time()))
+		r = self.status(claim['id'])
+		self.assertEqual(r['job']['result']['total'],5)
+		self.assertNotIn('secret',r['job']['result'])
+		self.assertNotIn('owner',r['job'])
+		self.assertNotIn('title',r['job'])
+
+	def test_cancel_and_owner(self):
+		j = self.submit('parent_navigation','Argument public')['job']
+		r = self.php('$other=new \\Wikidebates\\Mcp\\Config("https://test.auth0.com/",str_repeat("d",64),"client"); echo json_encode(\\Wikidebates\\Mcp\\processJob($other,"status",$argv[3],$d));',j['id'])
+		self.assertEqual(r['status'],'not_found')
+		self.assertEqual(self.status(j['id'],'cancel')['job']['state'],'cancelled')
+		self.assertIsNone(worker.claim(self.directory,self.heads,int(time.time())))
+		self.assertEqual(self.status('../config.php')['status'],'invalid_request')
+
+	def test_limits(self):
+		for task,title,wiki in [('shell','ls','fr'),('cache_queue_summary','extra','fr'),('parent_navigation','--conf','fr'),('parent_navigation','a\nb','fr'),('parent_navigation','x'*256,'fr'),('cache_queue_summary','','de')]:
+			self.assertEqual(self.submit(task,title,wiki)['status'],'invalid_request')
+		for i in range(4):
+			self.assertEqual(self.submit('parent_navigation','Public '+str(i))['status'],'accepted')
+		self.assertEqual(self.submit()['status'],'queue_full')
+
+	def test_deployment_and_interruption(self):
+		j = self.submit()['job']
+		self.assertIsNone(worker.claim(self.directory,('d'*40,'e'*40),int(time.time())))
+		self.assertEqual(self.status(j['id'])['job']['state'],'deployment_changed')
+		k = self.submit()['job']
+		self.assertIsNotNone(worker.claim(self.directory,self.heads,int(time.time())))
+		self.assertIsNone(worker.claim(self.directory,self.heads,int(time.time())))
+		self.assertEqual(self.status(k['id'])['job']['state'],'interrupted')
+		l = self.submit()['job']
+		self.assertIsNone(worker.claim(self.directory,self.heads,int(time.time())+worker.TTL+1))
+		self.assertEqual(self.status(l['id'])['job']['state'],'expired')
+
+	def test_unicode_parity_and_worker_failure(self):
+		j = self.submit('parent_navigation',' Argument ')['job']
+		self.assertTrue(worker.valid_parameters('parent_navigation','fr',' Argument '))
+		farm = Path(self.tmp.name)/'farm'
+		# A missing or changed script fails without invoking the runner.
+		calls = []
+		state = worker.run_one(self.directory,farm,self.heads,
+			lambda *args: calls.append(args),lambda fd: self.heads,None,lambda:True)
+		self.assertEqual(state,'failed')
+		self.assertEqual(calls,[])
+		self.assertEqual(self.status(j['id'])['job']['state'],'failed')
+
+	def test_recent_debate_projection(self):
+		r=worker.result_fields('recent_debate_changes',{'language':'fr','status':'available','stage':'complete',
+			'control':{'epoch':5,'contract':'private-marker'},
+			'native_query':{'status':'available','count':3,'milliseconds':1.5,'author':'private-marker'},
+			'items':[{'title':'private-marker'}]},'fr')
+		self.assertEqual(r['native_query_count'],3)
+		self.assertEqual(r['epoch'],5)
+		self.assertNotIn('private-marker',json.dumps(r))
+		with self.assertRaises(ValueError):
+			worker.result_fields('recent_debate_changes',{'language':'en','status':'available'},'fr')
+		self.assertEqual(self.submit('recent_debate_changes','')['status'],'invalid_request')
+		self.assertEqual(self.submit('recent_debate_changes','Débat public')['status'],'accepted')
+
+	def test_coverage_projection(self):
+		def group(argument, standard=False):
+			variants = ['vector'] + (['minerva'] if standard else ['minerva_android', 'minerva_iphone'])
+			if argument: variants += ['reading']
+			return {'population': 2, 'selected': 2, 'checked': 2, 'excluded_or_changed': 0,
+				'joint': {'all-admitted': 1, 'some-admitted': 0, 'none-admitted': 0, 'uncertain': 1},
+				'variants': {v: {'admitted': 1, 'busy': 1} for v in variants},
+				'page_ids': [123, 456], 'secret': 'private-marker'}
+		for standard in (False, True):
+			obs = {'mode': 'html', 'complete': True, 'profile_aware': True,
+				'context': {'wiki': 'frwikidebates', 'graph_epoch': 5, 'signature': 'private-marker'},
+				'groups': {'arguments': group(True, standard), 'other': group(False, standard)}}
+			if standard: obs['mobile_profile'] = 'standard'
+			raw = {'type': 'wikidebates-cache-regime-observation-v1', 'wiki': 'frwikidebates',
+				'preview_only': True, 'execution_authorized': False, 'reason': 'observed', 'observation': obs}
+			result = worker.result_fields('cache_coverage', raw, 'fr')
+			self.assertTrue(result['complete'])
+			self.assertEqual(result['arguments_all_admitted'], 1)
+			self.assertEqual(result['arguments_uncertain'], 1)
+			self.assertEqual(result['arguments_reading_busy'], 1)
+			self.assertEqual(result['arguments_minerva_admitted' if standard else 'arguments_minerva_android_admitted'], 1)
+			self.assertIsNone(result['arguments_minerva_android_admitted' if standard else 'arguments_minerva_admitted'])
+			self.assertNotIn('private-marker', json.dumps(result))
+			self.assertNotIn('page_ids', result)
+			with self.assertRaises(ValueError):
+				worker.result_fields('cache_coverage', raw, 'en')
+			obs['groups']['arguments']['joint']['all-admitted'] = 2
+			with self.assertRaises(ValueError):
+				worker.result_fields('cache_coverage', raw, 'fr')
+			obs['groups']['arguments']['joint']['all-admitted'] = 1
+			raw['execution_authorized'] = True
+			with self.assertRaises(ValueError):
+				worker.result_fields('cache_coverage', raw, 'fr')
+			raw['execution_authorized'] = False
+			raw['reason'] = 'resource-pressure-or-unavailable'
+			raw['observation'] = None
+			result = worker.result_fields('cache_coverage', raw, 'fr')
+			self.assertFalse(result['complete'])
+			self.assertIsNone(result['arguments_checked'])
+		self.assertEqual(self.submit('cache_coverage','--execute')['status'],'invalid_request')
+		self.assertEqual(self.submit('cache_coverage')['status'],'accepted')
+
+	def test_coverage_fixed_command(self):
+		import hashlib
+		from unittest.mock import patch
+		farm = Path(self.tmp.name)/'farm'
+		entry = worker.CATALOG['cache_coverage']
+		script = farm/entry['script']
+		script.parent.mkdir(parents=True)
+		body = b'x'*73645
+		script.write_bytes(body)
+		digest = hashlib.sha1(b'blob '+str(len(body)).encode()+b'\0'+body, usedforsecurity=False).hexdigest()
+		job = {'task':'cache_coverage','wiki':'fr','title':''}
+		with self.assertRaises(PermissionError):
+			worker.command_for(farm,job)
+		with patch.dict(entry, {'blob':digest}):
+			self.assertEqual(worker.command_for(farm,job),
+				['/usr/bin/php',str(script),'--wiki','fr','--reviewed-graph','--regime-observation'])
+			job['title'] = '--execute'
+			with self.assertRaises(ValueError):
+				worker.command_for(farm,job)
+			job['title'] = ''
+			script.write_bytes(b'x'*81921)
+			with self.assertRaises(PermissionError):
+				worker.command_for(farm,job)
+
+	def test_unsafe_store(self):
+		path = self.directory/'queue.json'
+		path.chmod(0o644)
+		self.assertEqual(self.submit()['status'],'unavailable')
+		path.unlink()
+		path.symlink_to(self.directory/'queue.lock')
+		self.assertEqual(self.submit()['status'],'unavailable')
+		with self.assertRaises(OSError):
+			with worker.locked_store(self.directory): pass
+
+	def test_projection_and_script_integrity(self):
+		r=worker.result_fields('parent_navigation',{'language':'fr','status':'available','stage':'complete','control':{'epoch':5,'contract':'secret'},'navigation':{'status':'candidate','public_nodes':2,'reason':'secret'}},'fr')
+		self.assertEqual(r['epoch'],5)
+		self.assertEqual(r['public_nodes'],2)
+		self.assertNotIn('secret',json.dumps(r))
+		with self.assertRaises(ValueError):
+			worker.result_fields('parent_navigation',{'language':'en','status':'available'},'fr')
+		farm=Path(self.tmp.name)/'farm'
+		script=farm/worker.CATALOG['cache_queue_summary']['script']
+		script.parent.mkdir(parents=True)
+		script.write_text('<?php echo "changed";')
+		with self.assertRaises(PermissionError):
+			worker.command_for(farm,{'task':'cache_queue_summary','wiki':'fr','title':''})
+
+
+if __name__ == '__main__':
+	unittest.main(verbosity=2)

@@ -1,0 +1,609 @@
+<?php
+declare( strict_types = 1 );
+
+namespace Wikidebates\Mcp;
+
+use Closure;
+use Mcp\Schema\ToolAnnotations;
+use Mcp\Schema\Tool;
+use Mcp\Schema\Content\TextContent;
+use Mcp\Schema\Result\CallToolResult;
+use Mcp\Server\Capability\Registry;
+use Mcp\Server\Server;
+use Mcp\Server\RequestContext;
+use Mcp\Server\Transport\Http\Middleware\AuthorizationMiddleware;
+use Mcp\Server\Transport\Http\Middleware\DnsRebindingProtectionMiddleware;
+use Mcp\Server\Transport\Http\Middleware\ProtectedResourceMetadataMiddleware;
+use Mcp\Server\Transport\Http\OAuth\AuthorizationResult;
+use Mcp\Server\Transport\Http\OAuth\AuthorizationTokenValidatorInterface;
+use Mcp\Server\Transport\Http\OAuth\JwtTokenValidator;
+use Mcp\Server\Transport\Http\OAuth\ProtectedResourceMetadata;
+use Mcp\Server\Transport\Http\OAuth\ScopePolicy;
+use Mcp\Server\Transport\StreamableHttpTransport;
+use Nyholm\Psr7\Factory\Psr17Factory;
+use Nyholm\Psr7\Response;
+use Psr\Cache\CacheItemPoolInterface;
+use Psr\Http\Client\ClientInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use RuntimeException;
+use Symfony\Component\Cache\Adapter\FilesystemAdapter;
+use Symfony\Component\HttpClient\HttpClient;
+use Symfony\Component\HttpClient\Psr18Client;
+use Throwable;
+
+require_once __DIR__ . '/installation.php';
+
+require_once __DIR__ . '/vendor/autoload.php';
+require_once __DIR__ . '/tasks.php';
+require_once __DIR__ . '/jobs.php';
+require_once __DIR__ . '/filesystem.php';
+require_once __DIR__ . '/github-operations.php';
+require_once __DIR__ . '/wikidebia.php';
+
+const RESOURCE = InstallationProfile::RESOURCE;
+const HOST = InstallationProfile::HOST;
+const METADATA_PATH = '/.well-known/oauth-protected-resource/mcp';
+const SCOPE = 'wikidebates:diagnostics:read';
+const SERVER_VERSION = '0.8.1';
+const MAX_BODY = 16384;
+const FARM = InstallationProfile::FARM_ROOT;
+
+final readonly class Config {
+	public function __construct(
+		public string $issuer,
+		public string $subjectSha256,
+		public string $client,
+		public bool $githubRepositoryCreationEnabled = false,
+		public array $githubRepositorySettingsTargets = [],
+		public bool $wikidebiaEnabled = false,
+		public bool $githubMinervaProtectionEnabled = false
+	) {
+		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
+			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
+			!preg_match( '/\A[A-Za-z0-9_-]{1,255}\z/D', $client )
+		) {
+			throw new RuntimeException( 'Invalid private identity configuration' );
+		}
+		if ( count( $githubRepositorySettingsTargets ) > 500 ) {
+			throw new RuntimeException( 'Too many approved GitHub repositories' );
+		}
+		foreach ( $githubRepositorySettingsTargets as $id => $name ) {
+			if ( !is_int( $id ) || $id <= 0 || !is_string( $name ) || !GitHubRepositoryCreation::validInput( $name, '' ) ) {
+				throw new RuntimeException( 'Invalid approved GitHub repository' );
+			}
+		}
+	}
+
+	public static function fromArray( array $settings ): ?self {
+		if ( ( $settings['enabled'] ?? false ) !== true ) {
+			return null;
+		}
+		return new self(
+			$settings['issuer'] ?? '',
+			$settings['allowed_subject_sha256'] ?? '',
+			$settings['allowed_client_id'] ?? '',
+			( $settings['github_repository_creation_enabled'] ?? false ) === true,
+			$settings['github_repository_settings_targets'] ?? [],
+			( $settings['wikidebia_enabled'] ?? false ) === true,
+			( $settings['github_minerva_protection_enabled'] ?? false ) === true
+		);
+	}
+}
+
+/** Check the configured principal at the transport boundary, not just in tool handlers. */
+final readonly class IdentityValidator implements AuthorizationTokenValidatorInterface {
+	public function __construct(
+		private AuthorizationTokenValidatorInterface $inner,
+		private Config $config
+	) {
+	}
+
+	public function validate( string $accessToken ): AuthorizationResult {
+		if ( strlen( $accessToken ) > 8192 ) {
+			return AuthorizationResult::unauthorized( 'invalid_token' );
+		}
+		try {
+			$result = $this->inner->validate( $accessToken );
+			if ( !$result->isAllowed() ) {
+				return $result;
+			}
+			$token = $result->getAccessToken();
+			if ( $token === null ||
+				!is_string( $token->getSubject() ) ||
+				!hash_equals( $this->config->subjectSha256, hash( 'sha256', $token->getSubject() ) ) ||
+				$token->getClientId() !== $this->config->client
+			) {
+				return AuthorizationResult::unauthorized( 'invalid_token', 'Principal not authorized.' );
+			}
+			return $result;
+		} catch ( Throwable ) {
+			return AuthorizationResult::unavailable( 10 );
+		}
+	}
+}
+
+function buildValidator( Config $config, CacheItemPoolInterface $cache, ClientInterface $http ): IdentityValidator {
+	return new IdentityValidator(
+		JwtTokenValidator::fromIssuer(
+			issuer: $config->issuer,
+			audience: RESOURCE,
+			cache: $cache,
+			httpClient: $http,
+			requestFactory: new Psr17Factory(),
+			algorithms: [ 'RS256' ],
+			tokenType: 'at+jwt',
+			leeway: 0
+		),
+		$config
+	);
+}
+
+function productionValidator( Config $config, string $cacheDirectory ): IdentityValidator {
+	if ( !is_dir( $cacheDirectory ) || is_link( $cacheDirectory ) ||
+		!is_writable( $cacheDirectory ) || ( fileperms( $cacheDirectory ) & 0777 ) !== 0700
+	) {
+		throw new RuntimeException( 'Invalid private cache directory' );
+	}
+	$http = new Psr18Client( HttpClient::create( [
+		'timeout' => 5.0,
+		'max_duration' => 8.0,
+		'max_redirects' => 0,
+		'verify_peer' => true,
+		'verify_host' => true,
+	] ) );
+	return buildValidator( $config, new FilesystemAdapter( 'wikidebates_mcp', 3600, $cacheDirectory ), $http );
+}
+
+function privateResponse( ResponseInterface $response ): ResponseInterface {
+	return $response->withHeader( 'Cache-Control', 'no-store, private, max-age=0' )
+		->withHeader( 'X-Content-Type-Options', 'nosniff' )
+		->withHeader( 'Referrer-Policy', 'no-referrer' );
+}
+
+function reject( int $code ): ResponseInterface {
+	return privateResponse( new Response( $code, [ 'Content-Type' => 'application/json' ],
+		json_encode( [ 'status' => $code === 503 ? 'unavailable' : 'rejected' ], JSON_THROW_ON_ERROR )
+	) );
+}
+
+/** The SDK currently serializes OAuth schemes only inside _meta. Mirror the
+ * same server-owned schemes at the descriptor root for OpenAI clients.
+ * No authorization decision is made from descriptor metadata.
+ */
+final class OAuthToolDescriptor extends Tool {
+	public function jsonSerialize(): array {
+		$data = parent::jsonSerialize();
+		$data['securitySchemes'] = $data['_meta']['securitySchemes'];
+		return $data;
+	}
+}
+
+function mirrorOAuthToolDescriptors( Registry $registry ): void {
+	foreach ( $registry->getTools()->references as $tool ) {
+		$schemes = $tool->meta['securitySchemes'] ?? null;
+		if ( !is_array( $schemes ) || $schemes === [] ) {
+			throw new RuntimeException( 'Missing OAuth tool declaration' );
+		}
+		$handler = $registry->getTool( $tool->name )->handler;
+		$registry->registerTool( new OAuthToolDescriptor(
+			name: $tool->name, title: $tool->title, inputSchema: $tool->inputSchema,
+			description: $tool->description, annotations: $tool->annotations,
+			icons: $tool->icons, meta: $tool->meta, outputSchema: $tool->outputSchema,
+			execution: $tool->execution
+		), $handler );
+	}
+}
+
+/** Report only capability booleans from the SDK-validated request-local token.
+ * Never expose token bytes, identities, other claims or credentials.
+ */
+function oauthCapabilityStatus( RequestContext $context, Config $config ): array {
+	$token = $context->getAccessToken();
+	return [
+		'server_version' => SERVER_VERSION,
+		'github_catalog_enabled' => $config->githubRepositoryCreationEnabled,
+		'diagnostics_read_granted' => $token?->hasScope( SCOPE ) === true,
+		'github_repository_create_granted' => $token?->hasScope( GitHubRepositoryCreation::WRITE_SCOPE ) === true,
+		'github_repository_settings_enabled' => $config->githubRepositoryCreationEnabled && $config->githubRepositorySettingsTargets !== [],
+		'github_repository_settings_granted' => $token?->hasScope( GitHubRepositoryCreation::SETTINGS_SCOPE ) === true,
+		'github_minerva_protection_enabled' => $config->githubRepositoryCreationEnabled && $config->githubMinervaProtectionEnabled &&
+			( $config->githubRepositorySettingsTargets[MinervaInitialProtection::REPOSITORY_ID] ?? null ) === 'MinervaNeue',
+		'wikidebia_enabled' => $config->wikidebiaEnabled,
+		'wikidebia_granted' => $token?->hasScope( WDIA_SCOPE ) === true,
+	];
+}
+
+/** Optional, non-mutating OAuth step-up from the already authenticated discovery tool.
+ * The actual write tool still requires the dedicated scope in middleware and dispatcher.
+ */
+function discoverGithubOperations(
+	RequestContext $context, Config $config, bool $checkAuthorization, string $operation = 'all'
+): array|CallToolResult {
+	$authorization = oauthCapabilityStatus( $context, $config );
+	$catalog = githubOperationCatalog( $config );
+	if ( $checkAuthorization ) {
+		// Old clients can only send check_authorization. Check all enabled scopes
+		// on that explicit request, without invoking GitHub or granting anything.
+		if ( $operation === 'all' ) {
+			$required = array_merge( [ SCOPE ], githubScopes( $config ) );
+		} else {
+			$definition = $catalog[$operation] ?? null;
+			if ( $definition === null ) {
+				return [ 'status' => 'operation_unavailable', 'authorization' => $authorization ];
+			}
+			$required = array_values( array_unique( [ SCOPE, GitHubRepositoryCreation::WRITE_SCOPE, $definition['scope'] ] ) );
+		}
+		$token = $context->getAccessToken();
+		foreach ( $required as $scope ) {
+			if ( $token?->hasScope( $scope ) !== true ) {
+				$challenge = 'Bearer resource_metadata="' . 'https://' . HOST . METADATA_PATH . '", ' .
+					'error="insufficient_scope", error_description="GitHub operation scope required", ' .
+					'scope="' . implode( ' ', $required ) . '"';
+				return CallToolResult::error(
+					[ new TextContent( 'Authorize the requested GitHub operation scope. No GitHub operation was attempted.' ) ],
+					meta: [ 'mcp/www_authenticate' => [ $challenge ] ]
+				);
+			}
+		}
+	}
+	return [ 'organization' => GitHubRepositoryCreation::ORGANIZATION,
+		'operations' => $catalog, 'inspection_operations' => githubInspectionCatalog(),
+		'authorization' => $authorization ];
+}
+
+function requestBodyLimit( Config $config ): int {
+	return $config->wikidebiaEnabled ? 1048576 : MAX_BODY;
+}
+
+function serve(
+	ServerRequestInterface $request,
+	?Config $config,
+	?AuthorizationTokenValidatorInterface $validator,
+	Closure $diagnostics,
+	?Closure $githubCreate = null,
+	?Closure $githubAudit = null,
+	?Closure $githubInspect = null,
+	?Closure $githubReceipt = null,
+	?Closure $githubMergeSettings = null,
+	string $wikidebiaDirectory = WDIA_DIRECTORY,
+	?Closure $githubMinervaProtection = null
+): ResponseInterface {
+	if ( $config === null || $validator === null ) {
+		return reject( 503 );
+	}
+	$uri = $request->getUri();
+	if ( $uri->getScheme() !== 'https' || $uri->getHost() !== HOST ||
+		$uri->getPort() !== null || $uri->getQuery() !== '' ||
+		$request->getHeaderLine( 'Host' ) !== HOST
+	) {
+		return reject( 403 );
+	}
+	$path = $uri->getPath();
+	$method = $request->getMethod();
+	if ( $path !== '/mcp' && $path !== METADATA_PATH ) {
+		return reject( 404 );
+	}
+	if ( ( $path === METADATA_PATH && $method !== 'GET' ) ||
+		( $path === '/mcp' && !in_array( $method, [ 'GET', 'POST', 'DELETE' ], true ) )
+	) {
+		return reject( 405 );
+	}
+	$length = $request->getBody()->getSize();
+	$bodyLimit = requestBodyLimit( $config );
+	if ( $length !== null && $length > $bodyLimit ) {
+		return reject( 413 );
+	}
+
+	$factory = new Psr17Factory();
+	$metadata = new ProtectedResourceMetadata(
+		resource: RESOURCE,
+		authorizationServers: [ $config->issuer ],
+		scopesSupported: array_merge( [ SCOPE ], $config->githubRepositoryCreationEnabled ? githubScopes( $config ) : [],
+			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [] ),
+		resourceName: 'Wikidebates'
+	);
+	$registry = new Registry();
+	$server = Server::builder()
+		->setRegistry( $registry )
+		->setServerInfo( 'wikidebates-diagnostics', SERVER_VERSION )
+		->addTool(
+			handler: static fn ( RequestContext $context ): array =>
+				$diagnostics() + [ 'authorization' => oauthCapabilityStatus( $context, $config ) ],
+			name: 'wikidebates_installation_status',
+			description: 'Read only: return the installed PHP, MediaWiki and Git versions. No maintenance or arbitrary shell access.',
+			annotations: new ToolAnnotations(
+				readOnlyHint: true, destructiveHint: false,
+				idempotentHint: true, openWorldHint: false
+			),
+			inputSchema: [ 'type' => 'object', 'properties' => [], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		)
+		->addTool(
+			handler: static fn (): array => discoverTasks(),
+			name: 'wikidebates_discover',
+			description: 'Discover the current reviewed read-only task catalog and valid scopes. No arbitrary commands.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		)
+		->addTool(
+			handler: static fn ( string $task, string $scope = 'all', int $page = 1 ): array =>
+				executeTask( $task, $scope, $page, $diagnostics ),
+			name: 'wikidebates_execute',
+			description: 'Execute a reviewed read-only catalog task. Call wikidebates_discover for IDs and scopes. No arbitrary shell, file paths or SQL.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [
+				'type' => 'object',
+				'properties' => [
+					'task' => [ 'type' => 'string', 'minLength' => 1, 'maxLength' => 80 ],
+					'scope' => [ 'type' => 'string', 'enum' => [ 'all', 'fr', 'en', 'farm', 'core' ], 'default' => 'all' ],
+					'page' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 10, 'default' => 1 ],
+				],
+				'required' => [ 'task' ], 'additionalProperties' => false,
+			],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		)
+		->addTool(
+			handler: static fn ( string $task, string $wiki, string $title = '' ): array =>
+				submitJob( $config, $task, $wiki, $title, $diagnostics ),
+			name: 'wikidebates_submit',
+			description: 'Queue an approved read-only CLI diagnostic. Call discover for maintenance_tasks. Writes only the private request queue, never wiki data. Returns a job ID; poll process later.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'task' => [ 'type' => 'string', 'minLength' => 1, 'maxLength' => 80 ],
+				'wiki' => [ 'type' => 'string', 'enum' => [ 'fr', 'en' ] ],
+				'title' => [ 'type' => 'string', 'maxLength' => 255, 'default' => '' ],
+			], 'required' => [ 'task', 'wiki' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		)
+		->addTool(
+			handler: static fn ( string $action, string $id = '' ): array => processJob( $config, $action, $id ),
+			name: 'wikidebates_process',
+			description: 'Read one private diagnostic job status/result, list recent jobs, or cancel a still-queued job. Cannot stop an active process or modify wiki data.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => [ 'status', 'list', 'cancel' ] ],
+				'id' => [ 'type' => 'string', 'maxLength' => 32, 'default' => '' ],
+			], 'required' => [ 'action' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		)
+		->addTool(
+			handler: static fn ( string $action, string $scope, string $path = '', int $page = 1 ): array =>
+				exploreSource( $action, $scope, $path, $page ),
+			name: 'wikidebates_filesystem',
+			description: 'List or stat bounded installed source-code paths in Farm, Core, Vector or Minerva. Metadata and Git blob fingerprints only, never raw file content or private paths. Use GitHub for source text.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => [ 'list', 'stat' ] ],
+				'scope' => [ 'type' => 'string', 'enum' => [ 'farm', 'core', 'vector', 'minerva' ] ],
+				'path' => [ 'type' => 'string', 'maxLength' => 512, 'default' => '' ],
+				'page' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 40, 'default' => 1 ],
+			], 'required' => [ 'action', 'scope' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		);
+	if ( $config->githubRepositoryCreationEnabled ) {
+		$githubCreate ??= static fn ( string $name, string $description, bool $private, bool $autoInit ): array =>
+			GitHubRepositoryCreation::production()->create( $name, $description, $private, $autoInit );
+		$githubAudit ??= static fn ( array $entry ) =>
+			appendGithubAudit( InstallationProfile::PRIVATE_ROOT . '/audit', $entry );
+		$githubInspect ??= static fn ( string $name, bool $rules, bool $protection = false ): array =>
+			GitHubRepositoryCreation::production()->inspect( $name, $rules, $protection );
+		$githubReceipt ??= static fn ( string $id, string $principal, string $operation = 'repository.create' ): array =>
+			readGithubAuditReceipt( InstallationProfile::PRIVATE_ROOT . '/audit', $id, $principal, $operation );
+		$githubMergeSettings ??= static fn ( string $name, int $id, array $expected, array $desired ): array =>
+			GitHubRepositoryCreation::production()->setMergeMethods( $name, $id, $expected, $desired );
+		$githubMinervaProtection ??= static fn ( string $head ): array =>
+			MinervaInitialProtection::withLocalLock( InstallationProfile::PRIVATE_ROOT . '/audit',
+				static fn (): array => GitHubRepositoryCreation::production()->createMinervaProtection( $head ) );
+		$server->addTool(
+			handler: static fn ( RequestContext $context, bool $check_authorization = false,
+				string $authorization_operation = 'all' ): array|CallToolResult =>
+				discoverGithubOperations( $context, $config, $check_authorization, $authorization_operation ),
+			name: GITHUB_DISCOVER,
+			description: 'Discover reviewed GitHub operations and granted OAuth capabilities. Set check_authorization true to check all enabled operation scopes, or select authorization_operation for a narrower check. No GitHub operation is attempted.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'check_authorization' => [ 'type' => 'boolean', 'default' => false ],
+				'authorization_operation' => [ 'type' => 'string',
+					'enum' => array_merge( [ 'all' ], array_keys( githubOperationCatalog( $config ) ) ), 'default' => 'all' ],
+			], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		)->addTool(
+			handler: static fn ( RequestContext $context, string $operation, array $parameters ): array =>
+				executeGithubOperation( $operation, $parameters, $context->getAccessToken(), $config, $githubCreate, $githubAudit, $githubMergeSettings, $githubMinervaProtection ),
+			name: GITHUB_EXECUTE,
+			description: 'Execute a reviewed GitHub write operation. Call wikidebates_github_discover first. No arbitrary endpoints; each operation has its own authorization and target restrictions. Verify ambiguous outcomes before retrying.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'operation' => [ 'type' => 'string', 'enum' => array_keys( githubOperationCatalog( $config ) ) ],
+				'parameters' => [ 'type' => 'object' ],
+			], 'required' => [ 'operation', 'parameters' ], 'additionalProperties' => false ],
+			// Client consent must cover the enabled write catalog; the dispatcher still enforces each operation's exact scope and target.
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => array_merge( [ SCOPE ], githubScopes( $config ) ) ] ] ]
+		)->addTool(
+			handler: static fn ( RequestContext $context, string $operation, array $parameters ): array =>
+				executeGithubInspection( $operation, $parameters, $context->getAccessToken(), $config, $githubInspect, $githubReceipt ),
+			name: GITHUB_INSPECT,
+			description: 'Read repository metadata, classic default-branch protection, active rules, ruleset inventory, or an own-operation audit receipt. No GitHub repository mutation. Discover available operations first. Receipts require the corresponding GitHub operation scope.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'operation' => [ 'type' => 'string', 'enum' => array_keys( githubInspectionCatalog() ) ],
+				'parameters' => [ 'type' => 'object' ],
+			], 'required' => [ 'operation', 'parameters' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		);
+	}
+	$toolScopes = $config->githubRepositoryCreationEnabled ? [ GITHUB_EXECUTE => [ GitHubRepositoryCreation::WRITE_SCOPE ] ] : [];
+	if ( $config->wikidebiaEnabled ) {
+		wdiaRegister( $server, $config, $wikidebiaDirectory );
+		foreach ( WDIA_TOOLS as $name ) {
+			$toolScopes[$name] = [ SCOPE, WDIA_SCOPE ];
+		}
+	}
+	$server = $server->build();
+	mirrorOAuthToolDescriptors( $registry );
+	$transport = new StreamableHttpTransport(
+		request: $request,
+		responseFactory: $factory,
+		streamFactory: $factory,
+		middleware: [
+			new DnsRebindingProtectionMiddleware( allowedHosts: [ HOST ] ),
+			new ProtectedResourceMetadataMiddleware( $metadata ),
+			new AuthorizationMiddleware( $validator, $metadata, new ScopePolicy( default: [ SCOPE ],
+				tools: $toolScopes ),
+				maxBodyBytes: $bodyLimit ),
+		],
+		maxBodyBytes: $bodyLimit
+	);
+	return privateResponse( $server->run( $transport ) );
+}
+
+/** Resolve only existing paths inside the specified canonical directory. */
+function gitPathWithin( string $root, string $path ): ?string {
+	$resolved = @realpath( $path );
+	return $resolved !== false &&
+		( $resolved === $root || str_starts_with( $resolved, $root . '/' ) )
+		? $resolved : null;
+}
+
+function readGitMetadata( string $root, string $path, int $limit ): ?string {
+	$file = gitPathWithin( $root, $path );
+	if ( $file === null || !@is_file( $file ) ) {
+		return null;
+	}
+	$data = @file_get_contents( $file, false, null, 0, $limit + 1 );
+	return is_string( $data ) && strlen( $data ) <= $limit ? $data : null;
+}
+
+/** Read the installed SHA-1 ref without running any external process. */
+function revision( string $path, string $checkoutRoot = FARM ): ?string {
+	$root = @realpath( $checkoutRoot );
+	if ( $root === false || !@is_dir( $root ) ) {
+		return null;
+	}
+	$worktree = gitPathWithin( $root, $path );
+	if ( $worktree === null || !@is_dir( $worktree ) ) {
+		return null;
+	}
+	$git = gitPathWithin( $root, $worktree . '/.git' );
+	if ( $git === null ) {
+		return null;
+	}
+	if ( !@is_dir( $git ) ) {
+		$pointer = readGitMetadata( $root, $git, 4096 );
+		if ( $pointer === null || !preg_match( '/\Agitdir: ([^\x00\r\n]+)\r?\n?\z/D', $pointer, $match ) ) {
+			return null;
+		}
+		$dir = $match[1];
+		$git = gitPathWithin( $root, str_starts_with( $dir, '/' ) ? $dir : $worktree . '/' . $dir );
+		if ( $git === null || !@is_dir( $git ) ) {
+			return null;
+		}
+	}
+	$head = readGitMetadata( $git, $git . '/HEAD', 1024 );
+	if ( $head === null ) {
+		return null;
+	}
+	if ( preg_match( '/\A[a-f0-9]{40}\r?\n?\z/D', $head ) ) {
+		return rtrim( $head, "\r\n" );
+	}
+	if ( !preg_match( '~\Aref: (refs/heads/[A-Za-z0-9._/-]+)\r?\n?\z~D', $head, $match ) ) {
+		return null;
+	}
+	$ref = $match[1];
+	foreach ( explode( '/', $ref ) as $part ) {
+		if ( $part === '' || str_starts_with( $part, '.' ) || str_ends_with( $part, '.lock' ) ||
+			str_contains( $part, '..' )
+		) {
+			return null;
+		}
+	}
+	$common = $git;
+	if ( @file_exists( $git . '/commondir' ) || @is_link( $git . '/commondir' ) ) {
+		$pointer = readGitMetadata( $git, $git . '/commondir', 4096 );
+		if ( $pointer === null || !preg_match( '/\A([^\x00\r\n]+)\r?\n?\z/D', $pointer, $match ) ) {
+			return null;
+		}
+		$dir = $match[1];
+		$common = gitPathWithin( $root, str_starts_with( $dir, '/' ) ? $dir : $git . '/' . $dir );
+		if ( $common === null || !@is_dir( $common ) ) {
+			return null;
+		}
+	}
+	$loose = $common . '/' . $ref;
+	if ( @file_exists( $loose ) || @is_link( $loose ) ) {
+		$value = readGitMetadata( $common, $loose, 128 );
+		return $value !== null && preg_match( '/\A[a-f0-9]{40}\r?\n?\z/D', $value )
+			? rtrim( $value, "\r\n" ) : null;
+	}
+	$packed = readGitMetadata( $common, $common . '/packed-refs', 4 * 1024 * 1024 );
+	return $packed !== null &&
+		preg_match( '/^([a-f0-9]{40}) ' . preg_quote( $ref, '/' ) . '\r?$/m', $packed, $match )
+		? $match[1] : null;
+}
+
+/** Read only a bounded, typed deployment receipt; never expose raw logs or paths. */
+function deploymentReceipt( string $directory = InstallationProfile::DEPLOY_REQUEST_DIRECTORY ): ?array {
+	$path = $directory . '/status.json';
+	clearstatcache( true );
+	$dir = @lstat( $directory );
+	$st = @lstat( $path );
+	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
+		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
+		$st['nlink'] !== 1 || $st['size'] < 2 || $st['size'] > 8192 ) {
+		return null;
+	}
+	$f = @fopen( $path, 'rb' );
+	if ( !$f ) { return null; }
+	try {
+		$s = fstat( $f );
+		if ( !$s || $s['dev'] !== $st['dev'] || $s['ino'] !== $st['ino'] ||
+			$s['mode'] !== $st['mode'] || $s['uid'] !== $st['uid'] ||
+			$s['nlink'] !== 1 || $s['size'] !== $st['size'] ) {
+			return null;
+		}
+		$raw = stream_get_contents( $f, 8193 );
+	} finally {
+		fclose( $f );
+	}
+	$d = is_string( $raw ) && strlen( $raw ) <= 8192 ? json_decode( $raw, true, 8 ) : null;
+	if ( !is_array( $d ) || ( $d['schema'] ?? null ) !== 1 ||
+		!jobHex( $d['request_sha'] ?? null, 40 ) ||
+		!in_array( $d['state'] ?? null, [ 'idle', 'running', 'succeeded', 'blocked' ], true ) ||
+		!is_int( $d['updated_at'] ?? null ) || $d['updated_at'] <= 0 ||
+		$d['updated_at'] > time() + 60 ) {
+		return null;
+	}
+	$out = [ 'request_sha' => $d['request_sha'], 'state' => $d['state'], 'updated_at' => $d['updated_at'] ];
+	foreach ( [ 'target_farm', 'target_core', 'farm_head', 'core_head' ] as $key ) {
+		$out[$key] = jobHex( $d[$key] ?? null, 40 ) ? $d[$key] : null;
+	}
+	$reasons = [ 'idle', 'reviewing', 'complete', 'invalid_request', 'expired_request',
+		'installed_release_changed', 'pending_existing_deployment', 'wrong_branch', 'tracked_checkout_dirty',
+		'server_load', 'main_changed_or_unprotected', 'pr_not_exact_merged', 'reviewed_tree_changed',
+		'missing_target_tree', 'missing_target_pin', 'target_pin_changed', 'coordinator_gate_missing',
+		'ci_incomplete', 'ci_provenance', 'ci_required_missing', 'ci_required_not_green', 'ci_not_green',
+		'updater_check_failed', 'updater_not_complete', 'installed_pin_changed', 'updater_log_limit',
+		'operation_failed', 'mailbox_changed', 'mailbox_not_data_only', 'request_size', 'github_redirect',
+		'github_unavailable', 'github_response_limit', 'invalid_api_path', 'unsafe_directory',
+		'unsafe_file', 'receipt_limit', 'mailbox_unavailable', 'interrupted_previous_request' ];
+	$out['reason'] = in_array( $d['reason'] ?? null, $reasons, true ) ? $d['reason'] : 'unavailable';
+	return $out;
+}
+
+function installationStatus(): array {
+	$source = @file_get_contents( FARM . '/includes/Defines.php', false, null, 0, 262144 );
+	$version = is_string( $source ) &&
+		preg_match( '/define\s*\(\s*[\x27\x22]MW_VERSION[\x27\x22]\s*,\s*[\x27\x22](1\.43\.[0-9]+)[\x27\x22]/', $source, $match )
+		? $match[1] : null;
+	return [
+		'php' => PHP_VERSION,
+		'mediawiki' => $version,
+		'farm_head' => revision( FARM ),
+		'core_head' => revision( FARM . '/extensions/Wikidebates' ),
+		'read_only' => true,
+		'deployment' => deploymentReceipt(),
+	];
+}

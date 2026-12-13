@@ -1,0 +1,16 @@
+<?php
+declare( strict_types = 1 );
+
+// Private example only. Never copy to a web document root.
+return [
+	'enabled' => false,
+	'github_repository_creation_enabled' => false,
+	'wikidebia_enabled' => false,
+	// Empty disables settings writes; keyed by explicitly approved immutable repository ID.
+	'github_repository_settings_targets' => [],
+	// Requires the exact Minerva ID/name in the settings allowlist and settings OAuth scope.
+	'github_minerva_protection_enabled' => false,
+	'issuer' => '',
+	'allowed_subject_sha256' => '',
+	'allowed_client_id' => '',
+];

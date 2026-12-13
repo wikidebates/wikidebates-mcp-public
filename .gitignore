@@ -1,0 +1,14 @@
+
+/vendor/
+/installation.local.php
+/config.php
+/.unprovisioned-fixture/
+/.fixture-*/
+/.wdia-test-*/
+/.github-audit-test-*/
+/.minerva-lock-test-*/
+__pycache__/
+*.pem
+*.key
+.env
+.env.*

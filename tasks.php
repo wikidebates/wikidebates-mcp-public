@@ -1,0 +1,597 @@
+<?php
+declare( strict_types = 1 );
+
+namespace Wikidebates\Mcp;
+
+use Closure;
+use DirectoryIterator;
+use Throwable;
+
+require_once __DIR__ . '/installation.php';
+
+const REPORT_DIRECTORY = InstallationProfile::PRIVATE_ROOT . '/reports';
+const REPORT_MAX_AGE = 300;
+
+/** Reviewed catalog: new tasks do not require new MCP tool definitions. */
+function taskCatalog(): array {
+	return [
+		'installation' => [ 'scopes' => [ 'all' ], 'description' => 'Installed PHP, MediaWiki and Git revisions.' ],
+		'components' => [ 'scopes' => [ 'all' ], 'description' => 'Declared submodules and their installed revisions; no Git configuration or remote URLs.' ],
+		'maintenance_inventory' => [ 'scopes' => [ 'farm', 'core' ], 'description' => 'Names of installed maintenance programs, 50 per page. Listing is NOT authorization to execute a program.', 'paginated' => true ],
+		'runtime' => [ 'scopes' => [ 'all' ], 'description' => 'PHP runtime and filesystem capacity, without environment variables or process arguments.' ],
+		'deployment_diagnostics' => [ 'scopes' => [ 'all' ], 'description' => 'Observe the pending update pointer, terminal receipt and allowlisted updater markers/error class; never raw logs or paths.' ],
+		'cache_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest bounded cache-queue, last parallel run and sampled failure-code counts; not cache coverage.' ],
+		'cache_policy' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Bounded CLI cache configuration inventory, not FPM or cache generation approval.' ],
+		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
+		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
+	];
+}
+
+function discoverTasks(): array {
+	$result = [];
+	foreach ( taskCatalog() as $id => $entry ) {
+		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
+	}
+	return [ 'catalog_version' => 4, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+		'filesystem' => discoverSourceRoots(),
+		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
+}
+
+/** No caller-controlled path, command, executable, SQL, URL or dynamic callable. */
+function executeTask( string $task, string $scope, int $page, Closure $diagnostics,
+	string $farm = FARM, string $reports = REPORT_DIRECTORY, ?int $clock = null
+): array {
+	$entry = taskCatalog()[$task] ?? null;
+	if ( $entry === null || !in_array( $scope, $entry['scopes'], true ) ||
+		$page < 1 || $page > 10 || ( $page !== 1 && !( $entry['paginated'] ?? false ) ) ) {
+		return [ 'status' => 'invalid_request', 'read_only' => true, 'hint' => 'Call wikidebates_discover for valid tasks, scopes and pagination.' ];
+	}
+	$now = $clock ?? time();
+	try {
+		$data = match ( $task ) {
+			'installation' => $diagnostics(),
+			'components' => componentInventory( $farm ),
+			'maintenance_inventory' => maintenanceInventory( $farm, $scope, $page ),
+			'runtime' => runtimeInventory( $farm ),
+			'deployment_diagnostics' => deploymentDiagnostics(),
+			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
+		};
+		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
+	} catch ( Throwable ) {
+		// Never echo an exception, arbitrary path or environment information.
+		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'status' => 'unavailable' ];
+	}
+}
+
+
+/** Return only known updater markers and a finite error class, never log lines. */
+function projectDeploymentLog( string $raw ): array {
+	$markers = [];
+	foreach ( [
+		'check_available' => 'UPDATE=AVAILABLE',
+		'check_current' => 'UPDATE=UP_TO_DATE',
+		'check_pending' => 'UPDATE=PENDING',
+		'preparation_complete' => 'PREPARATION=COMPLETE',
+		'deployment_complete' => 'DEPLOYMENT=COMPLETE',
+	] as $key => $line ) {
+		$markers[$key] = preg_match( '~(?:\A|\n)' . preg_quote( $line, '~' ) . '\r?(?:\n|\z)~D', $raw ) === 1;
+	}
+	// The updater prints STOP followed by its error. Only reviewed prefixes
+	// are projected; an unknown message must not leak private paths or SQL.
+	$stop = null;
+	$pos = strrpos( "\n" . $raw, "\nSTOP: " );
+	if ( $pos !== false ) {
+		$line = substr( "\n" . $raw, $pos + 7, 512 );
+		$line = rtrim( explode( "\n", $line, 2 )[0], "\r" );
+		$stop = 'other';
+		foreach ( [
+			'Schema, vendor tree, symlink or gitmodule change requires separate release' => 'unsupported_release_delta',
+			'Deploy coordinator changes separately:' => 'coordinator_transition',
+			'Deploy native launcher changes separately' => 'launcher_transition',
+			'Finish recorded target first' => 'pending_target',
+			'Frozen updater differs' => 'frozen_runner_drift',
+			'Farm must be on main' => 'wrong_branch',
+			'Unexpected Farm checkout' => 'checkout_drift',
+			'Unexpected submodule checkout:' => 'checkout_drift',
+			'Predecessor review differs:' => 'predecessor_review',
+			'Predecessor changed during review' => 'predecessor_review',
+			'Configuration changed since approval' => 'config_drift',
+			'Both certificates must be published' => 'graph_certificate',
+			'Exact revocation failed' => 'graph_revocation',
+			'HTTP acceptance failed:' => 'http_acceptance',
+			'Missing durable acceptance' => 'missing_acceptance',
+			'Target handoff incomplete' => 'handoff_incomplete',
+			'Finish the pending release before rehearsal' => 'pending_target',
+			'Installed target without accepted receipt' => 'missing_acceptance',
+			'Predecessor runtime changed before hold' => 'predecessor_review',
+			'Target checkout differs' => 'checkout_drift',
+			'CalledProcessError' => 'child_process',
+			'TimeoutExpired' => 'timeout',
+			'[Errno 11] Resource temporarily unavailable' => 'lock_busy',
+		] as $prefix => $reason ) {
+			if ( $line === $prefix || str_starts_with( $line, $prefix . ' ' ) ) {
+				$stop = $reason;
+				break;
+			}
+		}
+		// The updater's run(label, ...) uses a fixed suffix on child-process failure.
+		if ( $stop === 'other' && str_ends_with( $line, ' failed; inspect private log' ) ) {
+			$stop = 'child_process';
+		}
+	}
+	return [ 'markers' => $markers, 'stop_reason' => $stop,
+		'farm_lock_busy' => preg_match( '~(?:\A|\n)Farm deployment/maintenance lock busy; no command executed\.\r?(?:\n|\z)~D', $raw ) === 1 ];
+}
+
+/** Observe the fixed pending pointer, without trusting it as an approval. */
+function projectPendingDeployment( mixed $pointer ): array {
+	$invalid = [ 'status' => 'unavailable', 'reason' => 'invalid_pointer' ];
+	if ( !is_array( $pointer ) || !in_array( $pointer['kind'] ?? null, [ 'static', 'reviewed' ], true ) ||
+		!is_string( $pointer['folder'] ?? null ) ||
+		!preg_match( '/\A([a-f0-9]{40})-([a-f0-9]{40})\z/D', $pointer['folder'], $match ) ||
+		!is_array( $pointer['runner'] ?? null ) || count( $pointer['runner'] ) < 1 ||
+		count( $pointer['runner'] ) > 32
+	) {
+		return $invalid;
+	}
+	foreach ( $pointer['runner'] as $name => $digest ) {
+		if ( !is_string( $name ) || !preg_match( '/\A[A-Za-z][A-Za-z0-9_-]{0,80}\.(?:py|php)\z/D', $name ) ||
+			!jobHex( $digest, 64 )
+		) {
+			return $invalid;
+		}
+	}
+	$expected = $pointer['kind'] === 'static' ? [ 'kind', 'folder', 'runner', 'from', 'target' ] :
+		[ 'kind', 'folder', 'runner', 'approval' ];
+	if ( $pointer['kind'] === 'static' && array_key_exists( 'neutral', $pointer ) ) {
+		$expected[] = 'neutral';
+		if ( !jobHex( $pointer['neutral'], 64 ) ) {
+			return $invalid;
+		}
+	}
+	if ( count( $pointer ) !== count( $expected ) || array_diff( array_keys( $pointer ), $expected ) ||
+		( $pointer['kind'] === 'static' &&
+			( ( $pointer['from'] ?? null ) !== $match[1] || ( $pointer['target'] ?? null ) !== $match[2] ) ) ||
+		( $pointer['kind'] === 'reviewed' && !jobHex( $pointer['approval'] ?? null, 64 ) )
+	) {
+		return $invalid;
+	}
+	return [ 'status' => 'observed', 'kind' => $pointer['kind'],
+		'from_farm' => $match[1], 'target_farm' => $match[2] ];
+}
+
+/** No path from MCP input; a missing observation is not permission to deploy. */
+function pendingDeploymentState( string $directory = InstallationProfile::UPDATE_DIRECTORY ): array {
+	$unavailable = [ 'status' => 'unavailable' ];
+	$path = $directory . '/pending.json';
+	clearstatcache( true );
+	$dir = @lstat( $directory );
+	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
+		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory
+	) {
+		return $unavailable;
+	}
+	$st = @lstat( $path );
+	if ( !$st ) {
+		return [ 'status' => 'not_observed' ];
+	}
+	$limit = 65536;
+	if ( ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
+		$st['nlink'] !== 1 || $st['size'] < 2 || $st['size'] > $limit
+	) {
+		return $unavailable;
+	}
+	$same = static function ( $s ) use ( $st ): bool {
+		foreach ( [ 'dev', 'ino', 'mode', 'uid', 'nlink', 'size', 'mtime', 'ctime' ] as $key ) {
+			if ( !$s || $s[$key] !== $st[$key] ) {
+				return false;
+			}
+		}
+		return true;
+	};
+	$f = @fopen( $path, 'rb' );
+	if ( !$f ) {
+		return $unavailable;
+	}
+	try {
+		if ( !$same( fstat( $f ) ) ) {
+			return $unavailable;
+		}
+		$raw = stream_get_contents( $f, $limit + 1 );
+		if ( !is_string( $raw ) || strlen( $raw ) !== $st['size'] || !$same( fstat( $f ) ) ) {
+			return $unavailable;
+		}
+	} finally {
+		fclose( $f );
+	}
+	clearstatcache( true );
+	if ( !$same( @lstat( $path ) ) ) {
+		return [ 'status' => 'unavailable', 'reason' => 'observation_changed' ];
+	}
+	return projectPendingDeployment( json_decode( $raw, true, 8 ) );
+}
+
+/** Fixed private worker directory, terminal receipt only, bounded read, no caller-controlled filename. */
+function deploymentDiagnostics( string $directory = InstallationProfile::DEPLOY_REQUEST_DIRECTORY,
+	string $updateDirectory = InstallationProfile::UPDATE_DIRECTORY
+): array {
+	$pending = pendingDeploymentState( $updateDirectory );
+	$receipt = deploymentReceipt( $directory );
+	if ( $receipt === null ) {
+		return [ 'status' => 'unavailable', 'pending' => $pending ];
+	}
+	$result = [ 'receipt' => $receipt, 'log_status' => 'unavailable', 'pending' => $pending ];
+	if ( !in_array( $receipt['state'], [ 'blocked', 'succeeded' ], true ) ) {
+		return [ 'status' => 'observed' ] + $result;
+	}
+	// The request SHA has already been validated by deploymentReceipt().
+	$path = $directory . '/deployment-' . $receipt['request_sha'] . '.log';
+	clearstatcache( true );
+	$st = @lstat( $path );
+	$dir = @lstat( $directory );
+	$limit = 4 * 1024 * 1024;
+	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
+		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
+		$st['nlink'] !== 1 || $st['size'] < 1 || $st['size'] > $limit
+	) {
+		return [ 'status' => 'observed' ] + $result;
+	}
+	$f = @fopen( $path, 'rb' );
+	if ( !$f ) {
+		return [ 'status' => 'observed' ] + $result;
+	}
+	try {
+		$same = static function ( $s ) use ( $st ): bool {
+			foreach ( [ 'dev', 'ino', 'mode', 'uid', 'nlink', 'size', 'mtime', 'ctime' ] as $key ) {
+				if ( !$s || $s[$key] !== $st[$key] ) {
+					return false;
+				}
+			}
+			return true;
+		};
+		if ( !$same( fstat( $f ) ) ) {
+			return [ 'status' => 'observed' ] + $result;
+		}
+		$raw = stream_get_contents( $f, $limit + 1 );
+		if ( !is_string( $raw ) || strlen( $raw ) !== $st['size'] || !$same( fstat( $f ) ) ) {
+			return [ 'status' => 'observed' ] + $result;
+		}
+	} finally {
+		fclose( $f );
+	}
+	clearstatcache( true );
+	if ( !$same( @lstat( $path ) ) || deploymentReceipt( $directory ) !== $receipt ) {
+		return [ 'status' => 'unavailable', 'reason' => 'observation_changed' ];
+	}
+	$result['log_status'] = 'observed';
+	$result['log'] = projectDeploymentLog( $raw );
+	return [ 'status' => 'observed' ] + $result;
+}
+
+function componentInventory( string $farm ): array {
+	$root = @realpath( $farm );
+	if ( $root === false ) {
+		return [ 'status' => 'unavailable' ];
+	}
+	$text = readGitMetadata( $root, $root . '/.gitmodules', 65536 );
+	if ( $text === null ) {
+		return [ 'status' => 'unavailable' ];
+	}
+	$components = [];
+	foreach ( preg_split( '/\r?\n/', $text ) as $line ) {
+		if ( !preg_match( '/^\s*path\s*=\s*(.+?)\s*$/D', $line, $match ) ) {
+			continue;
+		}
+		$path = $match[1];
+		if ( !preg_match( '~\A(?:extensions|skins)/[A-Za-z0-9][A-Za-z0-9_-]{0,79}(?:/[A-Za-z0-9][A-Za-z0-9_-]{0,79})?\z~D', $path ) ||
+			isset( $components[$path] ) || count( $components ) >= 100 ) {
+			return [ 'status' => 'unavailable' ];
+		}
+		$sha = revision( $root . '/' . $path, $root );
+		$components[$path] = [ 'component' => $path, 'installed_head' => $sha, 'head_readable' => $sha !== null ];
+	}
+	ksort( $components, SORT_STRING );
+	return [ 'status' => 'observed', 'count' => count( $components ), 'components' => array_values( $components ),
+		'note' => 'Actual installed HEADs, not an expected gitlink or worktree integrity check.' ];
+}
+
+function maintenanceInventory( string $farm, string $scope, int $page ): array {
+	$root = @realpath( $farm );
+	if ( $root === false || !in_array( $scope, [ 'farm', 'core' ], true ) || $page < 1 || $page > 10 ) {
+		return [ 'status' => 'unavailable' ];
+	}
+	$relative = $scope === 'core' ? 'extensions/Wikidebates/maintenance' : 'maintenance';
+	$directory = gitPathWithin( $root, $root . '/' . $relative );
+	if ( $directory !== $root . '/' . $relative || !@is_dir( $directory ) ) {
+		return [ 'status' => 'unavailable' ];
+	}
+	$programs = [];
+	$scanned = 0;
+	foreach ( new DirectoryIterator( $directory ) as $file ) {
+		if ( ++$scanned > 1000 ) {
+			return [ 'status' => 'unavailable' ];
+		}
+		$name = $file->getFilename();
+		if ( !$file->isLink() && $file->isFile() &&
+			preg_match( '/\A[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.(?:php|py|sh|cjs)\z/D', $name ) ) {
+			$programs[] = $name;
+		}
+	}
+	sort( $programs, SORT_STRING );
+	return [ 'status' => 'observed', 'directory' => $relative, 'total' => count( $programs ),
+		'page' => $page, 'page_size' => 50, 'more' => $page * 50 < count( $programs ),
+		'programs' => array_slice( $programs, ( $page - 1 ) * 50, 50 ), 'execution_authorized' => false ];
+}
+
+function runtimeInventory( string $farm ): array {
+	$root = @realpath( $farm );
+	$free = $root === false ? false : @disk_free_space( $root );
+	$total = $root === false ? false : @disk_total_space( $root );
+	$load = function_exists( 'sys_getloadavg' ) ? @sys_getloadavg() : false;
+	return [ 'php' => PHP_VERSION, 'sapi' => PHP_SAPI,
+		'farm_volume_free_bytes' => $free === false ? null : (int)$free,
+		'farm_volume_total_bytes' => $total === false ? null : (int)$total,
+		'load_average' => is_array( $load ) ? array_map( static fn ( $n ) => round( (float)$n, 2 ), array_slice( $load, 0, 3 ) ) : null,
+		'note' => 'Filesystem capacity, not hosting-account quota.' ];
+}
+
+/** Fixed public diagnostic vocabulary: never relay a raw ledger reason or page identity. */
+function cacheFailureReasonCodes(): array {
+	return [
+		'REJECTED_SHORT_OUTPUT', 'RETRY_PUBLIC_IDENTITY_CHANGED', 'RETRY_PAGE_CHANGED',
+		'WRITE_FAILED', 'RETRY_MISSING_TOC', 'RETRY_LEGACY_SHORTDESC',
+		'RETRY_REVIEWED_LEGACY_OPTIONS', 'RETRY_REVIEWED_DISABLED', 'RETRY_REVIEWED_ORIGIN',
+		'RETRY_REVIEWED_TRANSPORT', 'RETRY_REVIEWED_RESPONSE', 'RETRY_REVIEWED_COOKIE_CHRONOLOGY',
+		'RETRY_REVIEWED_COOKIE_OTHER', 'RETRY_REVIEWED_COOKIE_UNOBSERVED', 'RETRY_REVIEWED_GRAPH_PROOF',
+		'RETRY_REVIEWED_PARSER_PROOF', 'RETRY_REVIEWED_PARSER_EXPIRY', 'RETRY_REVIEWED_NOT_STORED',
+		'RETRY_REVIEWED_NO_HEADER', 'RETRY_REVIEWED_BYPASS', 'invalid-vector-report',
+		'empty-vector-status', 'invalid-reading-report', 'invalid-reading-count',
+		'reading-not-prepared', 'deferred-reviewed-html', 'invalid-minerva-report',
+		'invalid-minerva-json', 'invalid-minerva-count', 'minerva-not-prepared',
+		'NO_HEADER', 'UNKNOWN_HEADER', 'BYPASS-invalid-reason',
+		'BYPASS-storage-error', 'BYPASS-busy', 'BYPASS-mobile-profile',
+		'BYPASS-not-stored', 'BYPASS-not-public', 'BYPASS-parser-expiry',
+		'BYPASS-parser-proof-missing', 'BYPASS-parser-revision',
+		'BYPASS-header-set-cookie', 'BYPASS-headers-sent', 'BYPASS-http-status',
+		'BYPASS-response', 'BYPASS-extension-veto', 'BYPASS-page',
+		'BYPASS-redirect', 'BYPASS-query', 'BYPASS-session',
+		'BYPASS-cookie', 'BYPASS-request-headers', 'BYPASS-variant',
+		'BYPASS-method', 'subprocess-unavailable', 'subprocess-output-too-large',
+		'subprocess-time-limit', 'subprocess-exit', 'command-exit',
+		'HTTP_1xx', 'HTTP_2xx', 'HTTP_3xx',
+		'HTTP_4xx', 'HTTP_5xx', 'retry',
+		'retry-page-changed', 'public-identity-changed', 'invalid-outcome',
+		'graph-deferred', 'interrupted', 'superseded',
+		'BYPASS-html', 'BYPASS-nonce', 'BYPASS-header-connection',
+		'BYPASS-cache-control', 'BYPASS-vary', 'BYPASS-csp-nonce',
+		'BYPASS-transport', 'BYPASS-content-type', 'BYPASS-unapproved-header',
+		'prior-success-state',
+	];
+}
+
+/** Reuse the existing bounded ledger sample; no second scan, writes or retries. */
+function summarizeCacheFailureReasons( array $errors ): array {
+	$open = $errors['open'] ?? null;
+	$recent = $errors['recent'] ?? null;
+	if ( !is_int( $open ) || $open < 0 || !is_array( $recent ) ||
+		count( $recent ) !== min( $open, 30 ) ) {
+		throw new \RuntimeException( 'Incomplete cache failure sample' );
+	}
+	$allowed = array_fill_keys( cacheFailureReasonCodes(), true );
+	$counts = [];
+	$unknown = 0;
+	foreach ( $recent as $record ) {
+		$reason = is_array( $record ) ? ( $record['reason'] ?? null ) : null;
+		if ( is_string( $reason ) && preg_match( '/\AHTTP_([1-5])[0-9]{2}\z/D', $reason, $m ) ) {
+			$reason = 'HTTP_' . $m[1] . 'xx';
+		} elseif ( is_string( $reason ) && preg_match( '/\A(subprocess-exit|command-exit)--?[0-9]{1,3}\z/D', $reason, $m ) ) {
+			$reason = $m[1];
+		}
+		// Native response policy can derive a reason from a header name.
+		// Expose the rejection class only, never the header itself.
+		if ( is_string( $reason ) && !isset( $allowed[$reason] ) &&
+			preg_match( '/\ABYPASS-header-[a-z0-9-]{1,50}\z/D', $reason ) ) {
+			$reason = 'BYPASS-unapproved-header';
+		} elseif ( is_string( $reason ) && in_array( $reason, [
+			'CREATED', 'REUSED', 'LOCAL_HIT', 'HTTP_HIT', 'HIT', 'MISS',
+			'created', 'already-valid', 'skipped', 'not-cacheable', 'deferred-no-html',
+			'not-an-argument', 'skipped-cache-policy',
+		], true ) ) {
+			// safeFailureReason prefers the last phase, even when it succeeded.
+			// Do not mistake this observation for the root cause of a failure.
+			$reason = 'prior-success-state';
+		}
+		if ( !is_string( $reason ) || !isset( $allowed[$reason] ) ) {
+			$unknown++;
+			continue;
+		}
+		$counts[$reason] = ( $counts[$reason] ?? 0 ) + 1;
+	}
+	// Count descending, then fixed lexical tie-break, independent of record order.
+	uksort( $counts, static fn ( $a, $b ) => ( $counts[$b] <=> $counts[$a] ) ?: strcmp( $a, $b ) );
+	$result = [
+		'errors_recent_sampled' => count( $recent ),
+		'errors_recent_unknown' => $unknown,
+		'errors_recent_unlisted' => array_sum( array_slice( $counts, 5 ) ),
+	];
+	$i = 0;
+	foreach ( array_slice( $counts, 0, 5, true ) as $reason => $count ) {
+		$i++;
+		$result['errors_reason_' . $i] = $reason;
+		$result['errors_reason_' . $i . '_count'] = $count;
+	}
+	return $result;
+}
+
+/** Configured store family, never a backend probe or a raw configuration export.
+ * CACHE_ANYTHING is resolved by MediaWiki's own factory in the CLI collector.
+ */
+function describeConfiguredCacheBackend( mixed $selector, mixed $anything, array $stores, array $ids ): array {
+	$unknown = [ 'backend' => 'unknown', 'keyspace_override' => null ];
+	if ( $selector === $ids['anything'] ) {
+		$selector = $anything;
+	}
+	if ( !( is_int( $selector ) || is_string( $selector ) ) || $selector === $ids['anything'] ) {
+		return $unknown;
+	}
+	if ( !array_key_exists( $selector, $stores ) ) {
+		$kind = match ( $selector ) {
+			$ids['none'] => 'disabled',
+			$ids['hash'] => 'hash',
+			$ids['accel'], 'wincache' => 'local-auto',
+			default => 'unknown',
+		};
+		return [ 'backend' => $kind, 'keyspace_override' => $kind === 'unknown' ? null : false ];
+	}
+	$spec = $stores[$selector];
+	if ( !is_array( $spec ) ) {
+		return $unknown;
+	}
+	$class = $spec['class'] ?? null;
+	$kind = array_key_exists( 'factory', $spec ) ? 'custom' : match ( $class ) {
+		'SqlBagOStuff', 'Wikimedia\ObjectCache\SqlBagOStuff' => 'sql',
+		'Wikimedia\ObjectCache\EmptyBagOStuff' => 'disabled',
+		'Wikimedia\ObjectCache\HashBagOStuff' => 'hash',
+		'Wikimedia\ObjectCache\APCUBagOStuff' => 'apcu',
+		'Wikimedia\ObjectCache\MemcachedPeclBagOStuff', 'Wikimedia\ObjectCache\MemcachedPhpBagOStuff' => 'memcached',
+		'RedisBagOStuff', 'Wikimedia\ObjectCache\RedisBagOStuff' => 'redis',
+		'Wikimedia\ObjectCache\MultiWriteBagOStuff' => 'multi',
+		'Wikimedia\ObjectCache\RESTBagOStuff' => 'rest',
+		default => is_string( $class ) ? 'custom' : 'unknown',
+	};
+	// Presence of an override, not its value or a guarantee about the actual key.
+	return [ 'backend' => $kind, 'keyspace_override' => array_key_exists( 'keyspace', $spec ) ];
+}
+
+/** Only these scalar fields can cross the CLI-to-MCP report boundary. */
+function snapshotFields(): array {
+	return [
+		'cache_status' => [
+			'queue_total' => 'count', 'schema_1' => 'count', 'schema_2' => 'count',
+			'legacy_ready' => 'count', 'legacy_blocked' => 'count', 'disappeared' => 'count',
+			'backfill_state' => [ 'running', 'paused', 'stopped', 'complete', 'failed', 'retired', 'trial-ended', 'no_checkpoint', 'unknown' ],
+			'backfill_completed' => 'count', 'backfill_skipped' => 'count', 'backfill_deferred' => 'count',
+			'errors_open' => 'count', 'errors_resolved' => 'count',
+			'errors_recent_sampled' => 'count', 'errors_recent_unknown' => 'count', 'errors_recent_unlisted' => 'count',
+			'errors_reason_1' => cacheFailureReasonCodes(), 'errors_reason_1_count' => 'count',
+			'errors_reason_2' => cacheFailureReasonCodes(), 'errors_reason_2_count' => 'count',
+			'errors_reason_3' => cacheFailureReasonCodes(), 'errors_reason_3_count' => 'count',
+			'errors_reason_4' => cacheFailureReasonCodes(), 'errors_reason_4_count' => 'count',
+			'errors_reason_5' => cacheFailureReasonCodes(), 'errors_reason_5_count' => 'count',
+		],
+		'cache_policy' => [
+			'main_backend' => [ 'disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown' ], 'main_keyspace_override' => 'bool',
+			'parser_backend' => [ 'disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown' ], 'parser_keyspace_override' => 'bool',
+			'message_backend' => [ 'disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown' ], 'message_keyspace_override' => 'bool',
+			'session_backend' => [ 'disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown' ], 'session_keyspace_override' => 'bool',
+			'stash_backend' => [ 'disabled', 'sql', 'memcached', 'redis', 'apcu', 'hash', 'local-auto', 'multi', 'rest', 'custom', 'unknown' ], 'stash_keyspace_override' => 'bool',
+			'cache_prefix_explicit' => 'bool',
+			'wan_cache_override' => 'bool',
+			'wan_options_present' => 'bool',
+			'database_messages' => 'bool',
+			'local_message_cache' => 'bool',
+			'sidebar_cache' => 'bool',
+			'site_css' => 'bool',
+			'site_js' => 'bool',
+			'user_css' => 'bool',
+			'user_js' => 'bool',
+			'parent_retention' => 'bool',
+			'indirect_requested' => 'bool',
+			'independent_deadline_requested' => 'bool',
+			'standard_mobile' => 'bool',
+			'standard_vector' => 'bool',
+			'profile_transition_requested' => 'bool',
+			'file_replay_mode' => [ 'disabled', 'scoped', 'global', 'invalid' ], 'file_replay_scope_count' => 'count',
+		],
+		'graph_status' => [
+			'reader_enabled' => 'bool', 'configured_contract_valid' => 'bool', 'epoch' => 'count',
+			'checkpoint' => 'count', 'valid_until' => 'count', 'contract_matches' => 'bool',
+			'pending' => 'count', 'quarantine' => 'bool', 'fence_matches' => 'bool',
+		],
+		'job_queue_status' => [ 'queued' => 'count' ],
+	];
+}
+
+/** Rebuild the public result from a strict scalar schema. Never relay raw reports. */
+function selectSnapshotFields( string $task, array $report ): array {
+	$schema = snapshotFields()[$task] ?? [];
+	$result = [];
+	foreach ( $schema as $name => $type ) {
+		$value = $report[$name] ?? null;
+		$result[$name] = match ( $type ) {
+			'count' => is_int( $value ) && $value >= 0 ? $value : null,
+			'bool' => is_bool( $value ) ? $value : null,
+			default => is_array( $type ) && is_string( $value ) && in_array( $value, $type, true ) ? $value : null,
+		};
+	}
+	return $result;
+}
+
+/** Read one bounded private file, rejecting symlinks, hardlinks and races. */
+function loadSnapshot( string $directory, string $lang ): ?array {
+	if ( !in_array( $lang, [ 'fr', 'en' ], true ) || @realpath( $directory ) !== $directory ) {
+		return null;
+	}
+	$parent = @lstat( $directory );
+	$path = $directory . '/' . $lang . '.json';
+	$before = @lstat( $path );
+	if ( !$parent || ( $parent['mode'] & 0170777 ) !== 0040700 ||
+		!$before || ( $before['mode'] & 0170777 ) !== 0100600 ||
+		$before['uid'] !== $parent['uid'] || $before['nlink'] !== 1 ||
+		$before['size'] < 2 || $before['size'] > 8192 ) {
+		return null;
+	}
+	$handle = @fopen( $path, 'rb' );
+	if ( !$handle ) {
+		return null;
+	}
+	try {
+		$opened = fstat( $handle );
+		if ( !$opened || $opened['dev'] !== $before['dev'] || $opened['ino'] !== $before['ino'] ||
+			$opened['mode'] !== $before['mode'] || $opened['uid'] !== $before['uid'] ||
+			$opened['nlink'] !== 1 || $opened['size'] !== $before['size'] ) {
+			return null;
+		}
+		$text = stream_get_contents( $handle, 8193 );
+		$value = is_string( $text ) && strlen( $text ) <= 8192 ? json_decode( $text, true, 12 ) : null;
+		return is_array( $value ) && ( $value['schema'] ?? null ) === 1 &&
+			( $value['wiki'] ?? null ) === $lang && is_int( $value['observed_at'] ?? null ) ? $value : null;
+	} finally {
+		fclose( $handle );
+	}
+}
+
+function snapshotTask( string $task, string $scope, string $farm, string $directory, int $now ): array {
+	$farmSha = revision( $farm, $farm );
+	$coreSha = revision( $farm . '/extensions/Wikidebates', $farm );
+	$result = [];
+	foreach ( $scope === 'all' ? [ 'fr', 'en' ] : [ $scope ] as $lang ) {
+		$record = loadSnapshot( $directory, $lang );
+		$section = $record['sections'][$task] ?? null;
+		if ( $record === null || !is_array( $section ) || $record['observed_at'] > $now ||
+			$farmSha === null || $coreSha === null || ( $record['farm_head'] ?? null ) !== $farmSha ||
+			( $record['core_head'] ?? null ) !== $coreSha ) {
+			$result[$lang] = [ 'status' => 'unavailable' ];
+			continue;
+		}
+		$age = $now - $record['observed_at'];
+		$status = $section['status'] ?? null;
+		if ( !in_array( $status, [ 'observed', 'partial', 'unavailable' ], true ) ) {
+			$status = 'unavailable';
+		}
+		$values = selectSnapshotFields( $task, $section );
+		if ( $status === 'unavailable' ) {
+			$values = selectSnapshotFields( $task, [] );
+		}
+		$result[$lang] = [ 'status' => $age > REPORT_MAX_AGE ? 'stale' : $status,
+			'collection_status' => $status, 'observed_at' => $record['observed_at'], 'age_seconds' => $age, 'values' => $values ];
+		if ( $task === 'graph_status' && $values['valid_until'] !== null ) {
+			$result[$lang]['checkpoint_seconds_remaining'] = $values['valid_until'] - $now;
+		}
+	}
+	return [ 'source' => 'private_cli_snapshot', 'wikis' => $result,
+		'note' => 'Historical observations, not live queries. An expired or stale observation cannot establish current readiness.' .
+			( $task === 'cache_status' ? ' Parallel counters describe the last checkpoint, not unique pages or current cache coverage; trial-ended and retired are not complete sweeps. Failure reasons cover at most the 30 most recent open records, with up to five known codes and separate unknown and unlisted counts.' : '' ) .
+			( $task === 'cache_policy' ? ' Configured CLI store families only: no backend access, keyspace values, source provenance, FPM parity, drain or activation proof.' : '' ) ];
+}

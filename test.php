@@ -1,0 +1,1001 @@
+<?php
+declare( strict_types = 1 );
+
+namespace Wikidebates\Mcp;
+
+use Closure;
+use Firebase\JWT\JWT;
+use Nyholm\Psr7\ServerRequest;
+use RuntimeException;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\HttpClient\MockHttpClient;
+use Symfony\Component\HttpClient\Psr18Client;
+use Symfony\Component\HttpClient\Response\MockResponse;
+
+require_once __DIR__ . '/test-installation.php';
+require __DIR__ . '/bootstrap.php';
+
+function check( bool $value, string $label ): void {
+	if ( !$value ) {
+		throw new RuntimeException( 'Failed: ' . $label );
+	}
+	echo "PASS ", $label, PHP_EOL;
+}
+$sample = summarizeCacheFailureReasons( [
+	'open' => 7, 'recent' => array_map( static fn ( $reason ) => [
+		'reason' => $reason, 'page_id' => 123, 'revision_id' => 456,
+	], [ 'RETRY_REVIEWED_GRAPH_PROOF', 'RETRY_REVIEWED_GRAPH_PROOF', 'HTTP_503', 'HTTP_504',
+		'subprocess-exit-1', 'BYPASS-storage-error', 'private-marker' ] ),
+] );
+check( $sample['errors_recent_sampled'] === 7 && $sample['errors_recent_unknown'] === 1 &&
+	$sample['errors_recent_unlisted'] === 0 && $sample['errors_reason_1'] === 'HTTP_5xx' &&
+	$sample['errors_reason_1_count'] === 2 && $sample['errors_reason_2'] === 'RETRY_REVIEWED_GRAPH_PROOF' &&
+	$sample['errors_reason_3'] === 'BYPASS-storage-error' && $sample['errors_reason_4'] === 'subprocess-exit' &&
+	!isset( $sample['errors_reason_5'] ) && !str_contains( json_encode( $sample ), 'private-marker' ) &&
+	!str_contains( json_encode( $sample ), 'page_id' ), 'bounded failure reason counts without identities or unknown strings' );
+$classes = summarizeCacheFailureReasons( [
+	'open' => 6, 'recent' => array_map( static fn ( $reason ) => [ 'reason' => $reason ], [
+		'graph-deferred', 'BYPASS-header-private-marker', 'BYPASS-header-set-cookie',
+		'CREATED', 'LOCAL_HIT', 'BYPASS-nonce',
+	] ),
+] );
+check( $classes['errors_recent_unknown'] === 0 &&
+	$classes['errors_reason_1'] === 'prior-success-state' &&
+	$classes['errors_reason_1_count'] === 2 &&
+	in_array( 'BYPASS-unapproved-header', $classes, true ) &&
+	in_array( 'graph-deferred', $classes, true ) &&
+	!str_contains( json_encode( $classes ), 'private-marker' ),
+	'known graph deferral and response rejection classes, no header identity or false success cause' );
+// Exact historical production outcomes: report counts, never infer a current cause.
+$historical = summarizeCacheFailureReasons( [
+	'open' => 22, 'recent' => array_map( static fn ( $reason ) => [
+		'reason' => $reason, 'page_id' => 123,
+	], array_merge( array_fill( 0, 19, 'BYPASS-parser-revision' ),
+		array_fill( 0, 3, 'BYPASS-parser-proof-missing' ) ) ),
+] );
+$projected = selectSnapshotFields( 'cache_status', $historical );
+check( $projected['errors_recent_sampled'] === 22 && $projected['errors_recent_unknown'] === 0 &&
+	$projected['errors_reason_1'] === 'BYPASS-parser-revision' &&
+	$projected['errors_reason_1_count'] === 19 &&
+	$projected['errors_reason_2'] === 'BYPASS-parser-proof-missing' &&
+	$projected['errors_reason_2_count'] === 3 && !isset( $projected['page_id'] ),
+	'historical parser output refusal codes are counted at both boundaries' );
+$many = summarizeCacheFailureReasons( [
+	'open' => 31, 'recent' => array_map( static fn ( $reason ) => [ 'reason' => $reason ],
+		array_slice( cacheFailureReasonCodes(), 0, 30 ) ),
+] );
+check( $many['errors_recent_sampled'] === 30 && $many['errors_recent_unknown'] === 0 &&
+	$many['errors_recent_unlisted'] === 25 && $many['errors_reason_5_count'] === 1,
+	'failure sample bound and unlisted counts' );
+$empty = summarizeCacheFailureReasons( [ 'open' => 0, 'recent' => [] ] );
+check( $empty['errors_recent_sampled'] === 0 && $empty['errors_recent_unknown'] === 0 &&
+	!isset( $empty['errors_reason_1'] ), 'empty failure sample is explicit' );
+try {
+	summarizeCacheFailureReasons( [ 'open' => 2, 'recent' => [] ] );
+	throw new \LogicException( 'Incomplete sample accepted' );
+} catch ( RuntimeException $e ) {
+	check( true, 'incomplete failure sample rejected' );
+}
+$selected = selectSnapshotFields( 'cache_status', [
+	'errors_reason_1' => 'private-marker', 'errors_reason_1_count' => -1,
+	'errors_reason_2' => 'HTTP_5xx', 'errors_reason_2_count' => 2, 'page_id' => 123,
+] );
+check( $selected['errors_reason_1'] === null && $selected['errors_reason_1_count'] === null &&
+	$selected['errors_reason_2'] === 'HTTP_5xx' && $selected['errors_reason_2_count'] === 2 &&
+	!isset( $selected['page_id'] ), 'failure counts independently validated at public boundary' );
+
+$ids = [ 'anything' => 1, 'none' => 0, 'hash' => 'hash', 'accel' => 2 ];
+$stores = [
+	'secret-selector' => [ 'class' => 'SqlBagOStuff', 'keyspace' => 'never-emit' ],
+	'custom' => [ 'class' => 'SqlBagOStuff', 'factory' => 'never-call' ],
+	'malformed' => false,
+];
+check( describeConfiguredCacheBackend( 1, 'secret-selector', $stores, $ids ) ===
+	[ 'backend' => 'sql', 'keyspace_override' => true ], 'native anything resolution and explicit keyspace observation' );
+check( describeConfiguredCacheBackend( 2, null, $stores, $ids )['backend'] === 'local-auto' &&
+	describeConfiguredCacheBackend( 0, null, $stores, $ids )['backend'] === 'disabled' &&
+	describeConfiguredCacheBackend( 'custom', null, $stores, $ids )['backend'] === 'custom' &&
+	describeConfiguredCacheBackend( 1, 1, $stores, $ids )['backend'] === 'unknown' &&
+	describeConfiguredCacheBackend( 'malformed', null, $stores, $ids )['backend'] === 'unknown',
+	'unknown factory, malformed, recursive and local selector are not effective-backend proofs' );
+$policy = selectSnapshotFields( 'cache_policy', [
+	'parser_backend' => 'sql', 'parser_keyspace_override' => true, 'session_backend' => 'never-emit',
+	'file_replay_mode' => 'scoped', 'file_replay_scope_count' => 16, 'standard_mobile' => 'true',
+	'secret_key' => 'never-emit', 'wan_cache_override' => false,
+] );
+check( $policy['parser_backend'] === 'sql' && $policy['parser_keyspace_override'] === true &&
+	$policy['session_backend'] === null && $policy['standard_mobile'] === null &&
+	$policy['file_replay_mode'] === 'scoped' && $policy['file_replay_scope_count'] === 16 &&
+	!str_contains( json_encode( $policy ), 'never-emit' ), 'cache policy output is bounded and strictly typed' );
+
+$issuer = 'https://wikidebates-test.eu.auth0.com/';
+$config = new Config( $issuer, hash( 'sha256', 'auth0|test-user' ), 'test-client' );
+check( Config::fromArray( [ 'enabled' => false ] ) === null, 'disabled configuration' );
+$parsed = Config::fromArray( [
+	'enabled' => true, 'issuer' => $issuer,
+	'allowed_subject_sha256' => hash( 'sha256', 'auth0|test-user' ),
+	'allowed_client_id' => 'test-client',
+] );
+check( $parsed !== null && $parsed->subjectSha256 === $config->subjectSha256, 'hashed principal config' );
+try {
+	new Config( $issuer, 'auth0|test-user', 'test-client' );
+	throw new \LogicException( 'Raw subject accepted' );
+} catch ( RuntimeException ) {
+	check( true, 'raw subject refused' );
+}
+foreach ( [ 'http://example.test/', 'https://auth0.com.evil.example/', 'https://x.auth0.com/other' ] as $invalid ) {
+	try {
+		new Config( $invalid, hash( 'sha256', 'auth0|test-user' ), 'test-client' );
+		throw new \LogicException( 'Invalid issuer accepted' );
+	} catch ( RuntimeException ) {
+		check( true, 'invalid issuer refused' );
+	}
+}
+
+$key = openssl_pkey_new( [ 'private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA ] );
+if ( $key === false || !openssl_pkey_export( $key, $private ) ) {
+	throw new RuntimeException( 'Fixture key generation failed' );
+}
+$rsa = openssl_pkey_get_details( $key )['rsa'];
+$jwks = [ 'keys' => [ [
+	'kty' => 'RSA', 'kid' => 'fixture', 'alg' => 'RS256', 'use' => 'sig',
+	'n' => JWT::urlsafeB64Encode( $rsa['n'] ), 'e' => JWT::urlsafeB64Encode( $rsa['e'] ),
+] ] ];
+$fetches = [];
+$mock = new MockHttpClient( static function ( string $method, string $url ) use ( $issuer, $jwks, &$fetches ) {
+	$fetches[] = $url;
+	if ( $url === $issuer . '.well-known/oauth-authorization-server' ||
+		$url === $issuer . '.well-known/openid-configuration' ) {
+		return new MockResponse( json_encode( [
+			'issuer' => $issuer, 'jwks_uri' => $issuer . '.well-known/jwks.json',
+			'authorization_endpoint' => $issuer . 'authorize', 'token_endpoint' => $issuer . 'oauth/token',
+		], JSON_THROW_ON_ERROR ) );
+	}
+	if ( $url === $issuer . '.well-known/jwks.json' ) {
+		return new MockResponse( json_encode( $jwks, JSON_THROW_ON_ERROR ) );
+	}
+	throw new RuntimeException( 'Unexpected outbound request' );
+} );
+$validator = buildValidator( $config, new ArrayAdapter(), new Psr18Client( $mock ) );
+$claims = [
+	'iss' => $issuer, 'aud' => RESOURCE, 'sub' => 'auth0|test-user',
+	'client_id' => $config->client, 'scope' => SCOPE,
+	'iat' => time(), 'exp' => time() + 300, 'jti' => 'test-only',
+];
+$sign = static fn ( array $overrides = [], string $type = 'at+jwt' ): string =>
+	JWT::encode( array_replace( $claims, $overrides ), $private, 'RS256', 'fixture', [ 'typ' => $type ] );
+$calls = 0;
+$status = static function () use ( &$calls ): array {
+	$calls++;
+	return [ 'fixture' => 'safe-read-only' ];
+};
+$send = static function ( ?string $token, array $rpc = [], string $path = '/mcp',
+	string $method = 'POST', array $extra = [] ) use ( $config, $validator, $status ) {
+	$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json' ];
+	if ( $token !== null ) {
+		$headers['Authorization'] = 'Bearer ' . $token;
+	}
+	$request = new ServerRequest( $method, 'https://' . HOST . $path,
+		array_replace( $headers, $extra ), $rpc === [] ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) );
+	return serve( $request, $config, $validator, $status );
+};
+$message = static fn ( string $method, array $params = [] ): array =>
+	[ 'jsonrpc' => '2.0', 'id' => 1, 'method' => $method, 'params' => (object)$params ];
+$init = $message( 'initialize', [
+	'protocolVersion' => '2025-11-25', 'capabilities' => new \stdClass(),
+	'clientInfo' => [ 'name' => 'isolated-test', 'version' => '1' ],
+] );
+check( serve( new ServerRequest( 'POST', RESOURCE ), null, null, $status )->getStatusCode() === 503,
+	'disabled server fails closed' );
+$metadata = $send( null, [], METADATA_PATH, 'GET' );
+check( $metadata->getStatusCode() === 200 &&
+	json_decode( (string)$metadata->getBody(), true )['resource'] === RESOURCE,
+	'public resource metadata' );
+check( $fetches === [], 'unauthenticated metadata does not contact issuer' );
+check( $send( null, $init )->getStatusCode() === 401, 'unauthenticated initialize refused' );
+check( $send( $sign(), $init )->getStatusCode() === 200, 'real SDK discovery and fixture JWKS signature accepted' );
+check( in_array( $issuer . '.well-known/jwks.json', $fetches, true ), 'JWKS loaded from configured issuer' );
+foreach ( [
+	[ 'sub' => 'auth0|other' ], [ 'client_id' => 'other-client' ],
+	[ 'sub' => null ], [ 'client_id' => null ],
+	[ 'aud' => 'https://other.example.test' ], [ 'iss' => 'https://other.example.test/' ],
+	[ 'exp' => time() - 5 ], [ 'nbf' => time() + 3600 ],
+] as $i => $overrides ) {
+	check( $send( $sign( $overrides ), $init )->getStatusCode() === 401, 'bad claims denied ' . $i );
+}
+check( $send( $sign( [], 'JWT' ), $init )->getStatusCode() === 401, 'non access-token type denied' );
+check( $send( $sign( [ 'scope' => 'other' ] ), $init )->getStatusCode() === 403, 'scope denied' );
+check( $send( $sign(), $init, '/mcp', 'POST', [ 'Origin' => 'https://other.example.test' ] )->getStatusCode() === 403,
+	'foreign origin denied' );
+check( $send( $sign(), $init, '/mcp?x=1' )->getStatusCode() === 403, 'query route denied' );
+check( $send( $sign(), $init, '/other' )->getStatusCode() === 404, 'unknown route denied' );
+check( $send( $sign(), $init, '/mcp', 'POST', [ 'Host' => 'other.example.test' ] )->getStatusCode() === 403,
+	'other host denied' );
+$headers = [ 'MCP-Protocol-Version' => '2025-11-25' ];
+$call = $message( 'tools/call', [ 'name' => 'wikidebates_installation_status', 'arguments' => new \stdClass() ] );
+$bad = $message( 'tools/call', [ 'name' => 'wikidebates_installation_status', 'arguments' => [ 'command' => 'forbidden' ] ] );
+$send( $sign(), $bad, '/mcp', 'POST', $headers );
+$send( $sign( [ 'sub' => 'auth0|other' ] ), $call, '/mcp', 'POST', $headers );
+check( $calls === 0, 'extra args and wrong identity never invoke diagnostics' );
+$good = $send( $sign(), $call, '/mcp', 'POST', $headers );
+check( $good->getStatusCode() === 200 && str_contains( (string)$good->getBody(), 'safe-read-only' ) && $calls === 1,
+	'allowed read-only call' );
+check( str_contains( $good->getHeaderLine( 'Cache-Control' ), 'no-store' ), 'diagnostics cannot be cached' );
+$oversize = new ServerRequest( 'POST', RESOURCE, [ 'Authorization' => 'Bearer ' . $sign() ], str_repeat( 'x', MAX_BODY + 1 ) );
+check( serve( $oversize, $config, $validator, $status )->getStatusCode() === 413, 'request size cap' );
+check( handleWebRequest( [], __DIR__ . '/not-configured' )->getStatusCode() === 503, 'missing private config fails closed' );
+
+/** Fixtures are private, bounded, and do not require Git or an external process. */
+function checkRevisionFixtures(): void {
+	$fixture = __DIR__ . '/revision-test-' . bin2hex( random_bytes( 8 ) );
+	if ( !mkdir( $fixture, 0700 ) ) {
+		throw new RuntimeException( 'Cannot create revision fixture' );
+	}
+	try {
+		$root = $fixture . '/checkout';
+		$git = $root . '/.git';
+		$a = str_repeat( 'a', 40 );
+		$b = str_repeat( 'b', 40 );
+		mkdir( $git . '/refs/heads/nested', 0700, true );
+		check( revision( $root, $root ) === null, 'missing HEAD fails closed' );
+		file_put_contents( $git . '/HEAD', $a . "\n" );
+		check( revision( $root, $root ) === $a, 'detached HEAD' );
+		file_put_contents( $git . '/HEAD', "ref: refs/heads/nested/main\n" );
+		file_put_contents( $git . '/refs/heads/nested/main', $a . "\n" );
+		file_put_contents( $git . '/packed-refs', "# pack-refs\n$a refs/heads/nested/main-other\n$b refs/heads/nested/main\n" );
+		check( revision( $root, $root ) === $a, 'loose reference takes precedence' );
+		unlink( $git . '/refs/heads/nested/main' );
+		check( revision( $root, $root ) === $b, 'packed reference exact match' );
+		file_put_contents( $git . '/refs/heads/nested/main', "bad-ref\n" );
+		check( revision( $root, $root ) === null, 'malformed loose reference does not fall back' );
+		unlink( $git . '/refs/heads/nested/main' );
+		file_put_contents( $git . '/HEAD', "ref: refs/heads/../../HEAD\n" );
+		check( revision( $root, $root ) === null, 'reference traversal refused' );
+		file_put_contents( $git . '/HEAD', "ref: refs/heads/nested/main\n" );
+		$core = $root . '/extensions/Wikidebates';
+		mkdir( $core, 0700, true );
+		mkdir( $git . '/modules/extensions/Wikidebates', 0700, true );
+		file_put_contents( $core . '/.git', "gitdir: ../../.git/modules/extensions/Wikidebates\n" );
+		file_put_contents( $git . '/modules/extensions/Wikidebates/HEAD', $a . "\n" );
+		check( revision( $core, $root ) === $a, 'relative submodule gitdir' );
+		$linked = $root . '/linked';
+		mkdir( $linked, 0700 );
+		mkdir( $git . '/worktrees/linked', 0700, true );
+		file_put_contents( $linked . '/.git', 'gitdir: ' . $git . "/worktrees/linked\n" );
+		file_put_contents( $git . '/worktrees/linked/commondir', "../..\n" );
+		file_put_contents( $git . '/worktrees/linked/HEAD', "ref: refs/heads/nested/main\n" );
+		check( revision( $linked, $root ) === $b, 'absolute gitdir and shared worktree refs' );
+		mkdir( $fixture . '/outside', 0700 );
+		file_put_contents( $fixture . '/outside/HEAD', $a . "\n" );
+		file_put_contents( $core . '/.git', 'gitdir: ' . $fixture . "/outside\n" );
+		check( revision( $core, $root ) === null, 'external gitdir refused' );
+		symlink( $fixture . '/outside/HEAD', $git . '/refs/heads/nested/main' );
+		check( revision( $root, $root ) === null, 'external reference symlink refused' );
+		unlink( $git . '/refs/heads/nested/main' );
+		file_put_contents( $git . '/HEAD', str_repeat( 'x', 1025 ) );
+		check( revision( $root, $root ) === null, 'oversized metadata refused' );
+	} finally {
+		$iterator = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator( $fixture, \FilesystemIterator::SKIP_DOTS ),
+			\RecursiveIteratorIterator::CHILD_FIRST
+		);
+		foreach ( $iterator as $entry ) {
+			if ( $entry->isDir() && !$entry->isLink() ) {
+				rmdir( $entry->getPathname() );
+			} else {
+				unlink( $entry->getPathname() );
+			}
+		}
+		rmdir( $fixture );
+	}
+}
+
+checkRevisionFixtures();
+
+$catalog = $message( 'tools/call', [ 'name' => 'wikidebates_discover', 'arguments' => new \stdClass() ] );
+$tools = $send( $sign(), $message( 'tools/list' ), '/mcp', 'POST', $headers );
+check( $tools->getStatusCode() === 200 && str_contains( (string)$tools->getBody(), 'wikidebates_discover' ) &&
+	str_contains( (string)$tools->getBody(), 'wikidebates_execute' ) &&
+	str_contains( (string)$tools->getBody(), 'wikidebates_installation_status' ) &&
+	str_contains( (string)$tools->getBody(), 'wikidebates_submit' ) &&
+	str_contains( (string)$tools->getBody(), 'wikidebates_process' ) &&
+	str_contains( (string)$tools->getBody(), 'wikidebates_filesystem' ), 'all six MCP tools discoverable' );
+check( $send( null, $catalog, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'anonymous catalog refused' );
+check( $send( $sign( [ 'scope' => 'other' ] ), $catalog, '/mcp', 'POST', $headers )->getStatusCode() === 403, 'catalog scope enforced' );
+$discovery = $send( $sign(), $catalog, '/mcp', 'POST', $headers );
+check( $discovery->getStatusCode() === 200 && str_contains( (string)$discovery->getBody(), 'graph_status' ), 'catalog returned through SDK' );
+$generic = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => 'wikidebates_execute', 'arguments' => $args ] );
+$genericResult = $send( $sign(), $generic( [ 'task' => 'installation' ] ), '/mcp', 'POST', $headers );
+check( $genericResult->getStatusCode() === 200 && str_contains( (string)$genericResult->getBody(), 'safe-read-only' ) && $calls === 2, 'generic read-only dispatch through SDK' );
+$send( $sign(), $generic( [ 'task' => 'installation', 'command' => 'forbidden' ] ), '/mcp', 'POST', $headers );
+$send( $sign(), $generic( [ 'task' => 'installation', 'scope' => 'fr' ] ), '/mcp', 'POST', $headers );
+$send( $sign(), $generic( [ 'task' => 'installation', 'page' => 0 ] ), '/mcp', 'POST', $headers );
+$send( $sign(), $generic( [ 'task' => 'installation', 'page' => 2 ] ), '/mcp', 'POST', $headers );
+$send( $sign(), $generic( [ 'task' => 'exec' ] ), '/mcp', 'POST', $headers );
+$send( $sign( [ 'sub' => 'auth0|other' ] ), $generic( [ 'task' => 'installation' ] ), '/mcp', 'POST', $headers );
+check( $calls === 2, 'unknown tasks, extra arguments, invalid scope/page and wrong identity never invoke diagnostics' );
+check( executeTask( '../../config.php', 'all', 1, $status )['status'] === 'invalid_request', 'path is not a task' );
+
+function checkTaskFixtures(): void {
+	$root = __DIR__ . '/tasks-test-' . bin2hex( random_bytes( 8 ) );
+	mkdir( $root, 0700 );
+	try {
+		$farm = $root . '/farm';
+		$reports = $root . '/reports';
+		$core = $farm . '/extensions/Wikidebates';
+		$a = str_repeat( 'a', 40 );
+		$b = str_repeat( 'b', 40 );
+		mkdir( $farm . '/.git', 0700, true );
+		mkdir( $core . '/.git', 0700, true );
+		mkdir( $core . '/maintenance', 0700 );
+		mkdir( $reports, 0700 );
+		file_put_contents( $farm . '/.git/HEAD', $a );
+		file_put_contents( $core . '/.git/HEAD', $b );
+		file_put_contents( $farm . '/.gitmodules', "[submodule \"core\"]\n\tpath = extensions/Wikidebates\n\turl = secret-remote-marker\n" );
+		file_put_contents( $core . '/maintenance/Audit.php', '<?php /* contents-not-exposed */' );
+		file_put_contents( $root . '/private.php', '<?php /* secret */' );
+		symlink( $root . '/private.php', $core . '/maintenance/Linked.php' );
+		$components = componentInventory( $farm );
+		check( $components['count'] === 1 && $components['components'][0]['installed_head'] === $b &&
+			!str_contains( json_encode( $components ), 'secret-remote-marker' ), 'component inventory excludes remote URLs' );
+		$inventory = maintenanceInventory( $farm, 'core', 1 );
+		check( $inventory['programs'] === [ 'Audit.php' ] && !$inventory['execution_authorized'], 'inventory excludes symlinks and never authorizes execution' );
+		check( maintenanceInventory( $farm, '../private', 1 )['status'] === 'unavailable', 'inventory rejects other directories' );
+		$record = [ 'schema' => 1, 'wiki' => 'fr', 'observed_at' => 1000, 'farm_head' => $a, 'core_head' => $b,
+			'sections' => [ 'graph_status' => [ 'status' => 'observed', 'epoch' => 12, 'valid_until' => 1150,
+				'fence_matches' => true, 'pending' => -5, 'secret' => 'never-emit' ] ] ];
+		$write = static function ( array $record ) use ( $reports ): void {
+			file_put_contents( $reports . '/fr.json', json_encode( $record ) );
+			chmod( $reports . '/fr.json', 0600 );
+		};
+		$write( $record );
+		$snapshot = snapshotTask( 'graph_status', 'all', $farm, $reports, 1100 )['wikis'];
+		check( $snapshot['fr']['status'] === 'observed' && $snapshot['fr']['checkpoint_seconds_remaining'] === 50 &&
+			$snapshot['fr']['values']['pending'] === null && $snapshot['en']['status'] === 'unavailable' &&
+			!str_contains( json_encode( $snapshot ), 'never-emit' ), 'snapshot strict fields, scope and expiration' );
+		check( snapshotTask( 'graph_status', 'fr', $farm, $reports, 1400 )['wikis']['fr']['status'] === 'stale', 'stale snapshot marked' );
+		check( snapshotTask( 'graph_status', 'fr', $farm, $reports, 999 )['wikis']['fr']['status'] === 'unavailable', 'future snapshot rejected' );
+		foreach ( [ 'complete', 'retired', 'trial-ended', 'failed', 'private-marker' ] as $state ) {
+			$record['sections']['cache_status'] = [
+				'status' => 'observed', 'backfill_state' => $state, 'backfill_completed' => 17
+			];
+			$write( $record );
+			$cache = snapshotTask( 'cache_status', 'fr', $farm, $reports, 1100 );
+			$values = $cache['wikis']['fr']['values'];
+			check( $values['backfill_state'] === ( $state === 'private-marker' ? null : $state ) &&
+				$values['backfill_completed'] === 17 && str_contains( $cache['note'], 'not complete sweeps' ),
+				'parallel checkpoint state stays distinct and bounded: ' . $state );
+		}
+		$record['core_head'] = $a;
+		$write( $record );
+		check( snapshotTask( 'graph_status', 'fr', $farm, $reports, 1100 )['wikis']['fr']['status'] === 'unavailable', 'wrong deployment snapshot rejected' );
+		chmod( $reports . '/fr.json', 0644 );
+		check( loadSnapshot( $reports, 'fr' ) === null, 'nonprivate snapshot rejected' );
+		unlink( $reports . '/fr.json' );
+		symlink( $root . '/private.php', $reports . '/fr.json' );
+		check( loadSnapshot( $reports, 'fr' ) === null, 'snapshot symlink rejected' );
+		check( loadSnapshot( $reports, '../private' ) === null, 'snapshot scope traversal rejected' );
+	} finally {
+		$iterator = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( $root, \FilesystemIterator::SKIP_DOTS ),
+			\RecursiveIteratorIterator::CHILD_FIRST );
+		foreach ( $iterator as $entry ) {
+			if ( $entry->isDir() && !$entry->isLink() ) {
+				rmdir( $entry->getPathname() );
+			} else {
+				unlink( $entry->getPathname() );
+			}
+		}
+		rmdir( $root );
+	}
+}
+checkTaskFixtures();
+$submit = $message( 'tools/call', [ 'name' => 'wikidebates_submit', 'arguments' => [ 'task' => 'shell', 'wiki' => 'fr' ] ] );
+check( $send( null, $submit, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'anonymous submit denied' );
+check( $send( $sign( [ 'scope' => 'other' ] ), $submit, '/mcp', 'POST', $headers )->getStatusCode() === 403, 'submit scope enforced' );
+$invalidJob = $send( $sign(), $submit, '/mcp', 'POST', $headers );
+check( $invalidJob->getStatusCode() === 200 && str_contains( (string)$invalidJob->getBody(), 'invalid_request' ), 'unregistered task rejected through SDK' );
+$badProcess = $message( 'tools/call', [ 'name' => 'wikidebates_process', 'arguments' => [ 'action' => 'status', 'id' => '../config.php' ] ] );
+check( $send( $sign( [ 'sub' => 'auth0|other' ] ), $badProcess, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'wrong principal cannot query jobs' );
+check( str_contains( (string)$send( $sign(), $badProcess, '/mcp', 'POST', $headers )->getBody(), 'invalid_request' ), 'invalid process ID rejected through SDK' );
+check( count( discoverJobs() ) === 5 && !str_contains( json_encode( discoverJobs() ), 'maintenance/' ), 'maintenance catalog lists capabilities not executable paths' );
+
+$fsCall = $message( 'tools/call', [ 'name' => 'wikidebates_filesystem', 'arguments' => [
+	'action' => 'stat', 'scope' => 'farm', 'path' => 'LocalSettings.php' ] ] );
+check( $send( null, $fsCall, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'anonymous filesystem denied' );
+check( $send( $sign( [ 'scope' => 'other' ] ), $fsCall, '/mcp', 'POST', $headers )->getStatusCode() === 403, 'filesystem scope enforced' );
+check( str_contains( (string)$send( $sign(), $fsCall, '/mcp', 'POST', $headers )->getBody(), 'invalid_request' ), 'private settings refused through SDK' );
+function checkFilesystemFixtures(): void {
+	$fixture = __DIR__ . '/filesystem-test-' . bin2hex( random_bytes( 8 ) );
+	mkdir( $fixture, 0700 );
+	try {
+		$core = $fixture . '/extensions/Wikidebates';
+		mkdir( $core . '/src', 0700, true );
+		mkdir( $core . '/.git', 0700 );
+		mkdir( $fixture . '/maintenance', 0700 );
+		file_put_contents( $core . '/.git/HEAD', str_repeat( 'a', 40 ) );
+		$body = '<?php /* private fixture content */';
+		file_put_contents( $core . '/src/Example.php', $body );
+		file_put_contents( $core . '/src/credentials.json', 'private-marker' );
+		file_put_contents( $fixture . '/LocalSettings.php', 'private-marker' );
+		file_put_contents( $core . '/src/huge.php', str_repeat( 'x', SOURCE_HASH_LIMIT + 1 ) );
+		file_put_contents( $core . '/src/.env', 'private-marker' );
+		symlink( $fixture . '/LocalSettings.php', $core . '/src/Linked.php' );
+		link( $fixture . '/LocalSettings.php', $core . '/src/Hard.php' );
+		symlink( $fixture . '/maintenance', $core . '/src/linked-directory' );
+		$r = exploreSource( 'stat', 'core', 'src/Example.php', 1, $fixture );
+		check( $r['status'] === 'observed' && $r['installed_head'] === str_repeat( 'a', 40 ) &&
+			$r['entry']['git_blob_sha1'] === sha1( 'blob ' . strlen( $body ) . "\0" . $body ) &&
+			!str_contains( json_encode( $r ), 'private fixture content' ), 'bounded source fingerprint without content' );
+		$list = exploreSource( 'list', 'core', 'src', 1, $fixture );
+		check( array_column( $list['entries'], 'name' ) === [ 'Example.php', 'huge.php' ], 'source list excludes links, hardlinks, credentials and hidden files' );
+		check( exploreSource( 'stat', 'core', 'src/huge.php', 1, $fixture )['entry']['git_blob_sha1'] === null, 'oversize source not hashed' );
+		foreach ( [ '../LocalSettings.php', 'src/../LocalSettings.php', '/etc/passwd', 'src/.env',
+			'src//Example.php', 'src/credentials.json', 'src/%2e%2e', '.git/HEAD', 'src\\Example.php' ] as $path ) {
+			check( exploreSource( 'stat', 'core', $path, 1, $fixture )['status'] === 'invalid_request', 'invalid source path refused' );
+		}
+		foreach ( [ 'src/Linked.php', 'src/Hard.php', 'src/linked-directory' ] as $path ) {
+			check( exploreSource( 'stat', 'core', $path, 1, $fixture )['status'] === 'unavailable', 'linked source refused' );
+		}
+		check( exploreSource( 'stat', 'farm', 'LocalSettings.php', 1, $fixture )['status'] === 'invalid_request', 'farm root settings not exposed' );
+		check( exploreSource( 'stat', 'core', 'src/Example.php', 2, $fixture )['status'] === 'invalid_request', 'stat rejects pagination' );
+		check( exploreSource( 'list', 'core', 'src', 41, $fixture )['status'] === 'invalid_request', 'pagination limit' );
+		for ( $i = 0; $i < 51; $i++ ) { file_put_contents( $core . '/src/F' . str_pad( (string)$i, 3, '0', STR_PAD_LEFT ) . '.php', '' ); }
+		$first = exploreSource( 'list', 'core', 'src', 1, $fixture );
+		$second = exploreSource( 'list', 'core', 'src', 2, $fixture );
+		check( $first['total'] === 53 && count( $first['entries'] ) === 50 && $first['more'] &&
+			count( $second['entries'] ) === 3 && !$second['more'], 'bounded sorted source pagination' );
+	} finally {
+		$iterator = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( $fixture, \FilesystemIterator::SKIP_DOTS ),
+			\RecursiveIteratorIterator::CHILD_FIRST );
+		foreach ( $iterator as $item ) {
+			if ( $item->isDir() && !$item->isLink() ) { rmdir( $item->getPathname() ); }
+			else { unlink( $item->getPathname() ); }
+		}
+		rmdir( $fixture );
+	}
+}
+checkFilesystemFixtures();
+
+if ( in_array( '--production', $_SERVER['argv'], true ) ) {
+	$installed = installationStatus();
+	check( $installed['farm_head'] !== null && $installed['core_head'] !== null &&
+		$installed['mediawiki'] !== null && str_starts_with( $installed['php'], '8.4.' ),
+		'production fixed diagnostics' );
+	echo 'INSTALLATION_STATUS=', json_encode( $installed ), PHP_EOL;
+}
+
+/** Exercise the real transport, validated JWT, scope policy and dispatcher with no external GitHub calls. */
+function checkGithubIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, true );
+	$calls = [];
+	$entries = [];
+	$failAudit = false;
+	$failEnd = false;
+	$create = static function ( string $name, string $description, bool $private, bool $autoInit ) use ( &$calls ): array {
+		$calls[] = [ $name, $description, $private, $autoInit ];
+		return [ 'status' => 'created', 'id' => 123, 'token_revoked' => true, 'raw' => 'never-emit' ];
+	};
+	$audit = static function ( array $entry ) use ( &$entries, &$failAudit, &$failEnd ): void {
+		if ( $failAudit || ( $failEnd && $entry['event'] === 'finished' ) ) {
+			throw new RuntimeException( 'fixture audit failure' );
+		}
+		$entries[] = $entry;
+	};
+	$inspectionCalls = [];
+	$inspect = static function ( string $name, bool $rules, bool $protection = false ) use ( &$inspectionCalls ): array {
+		$inspectionCalls[] = [ $name, $rules, $protection ];
+		return [ 'status' => 'observed' ];
+	};
+	$receipt = static fn ( string $id, string $principal, string $operation = 'repository.create' ): array =>
+		[ 'status' => 'completed', 'operation_id' => $id, 'operation' => $operation ];
+	$settingsCalls = [];
+	$apply = static function ( string $name, int $id, array $expected, array $desired ) use ( &$settingsCalls ): array {
+		$settingsCalls[] = [ $name, $id, $expected, $desired ];
+		return [ 'status' => 'updated', 'patch_attempted' => true, 'before' => $expected,
+			'after' => $desired, 'token_revoked' => true, 'raw' => 'never-emit' ];
+	};
+	$protectionCalls = [];
+	$protectMinerva = static function ( string $head ) use ( &$protectionCalls ): array {
+		$protectionCalls[] = $head;
+		return [ 'status' => 'created', 'write_attempted' => true, 'ruleset_id' => 999,
+			'token_revoked' => true, 'raw' => 'never-emit' ];
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp',
+		string $method = 'POST' ) use ( $validator, $status, $create, $audit, $inspect, $receipt, $apply, $protectMinerva ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) {
+			$headers['Authorization'] = 'Bearer ' . $token;
+		}
+		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, $create, $audit, $inspect, $receipt, $apply, WDIA_DIRECTORY, $protectMinerva );
+	};
+	$read = $sign();
+	$write = $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE ] );
+	$rpc = static fn ( array $parameters, string $operation = 'repository.create' ): array =>
+		$message( 'tools/call', [ 'name' => GITHUB_EXECUTE, 'arguments' => [
+			'operation' => $operation, 'parameters' => (object)$parameters,
+		] ] );
+	$listing = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $write, $listing )->getBody(), GITHUB_EXECUTE ), 'GitHub writes hidden by default' );
+	check( str_contains( (string)$send( $enabled, $read, $listing )->getBody(), GITHUB_EXECUTE ), 'enabled generic GitHub tool discoverable' );
+	$metadata = $send( $enabled, null, [], METADATA_PATH, 'GET' );
+	check( in_array( GitHubRepositoryCreation::WRITE_SCOPE,
+		json_decode( (string)$metadata->getBody(), true )['scopes_supported'], true ), 'enabled metadata advertises write scope' );
+	$discovery = $message( 'tools/call', [ 'name' => GITHUB_DISCOVER, 'arguments' => new \stdClass() ] );
+	check( str_contains( (string)$send( $enabled, $read, $discovery )->getBody(), 'repository.create' ), 'read-only discovery' );
+	// Assert the actual JSON-RPC wire descriptors, not merely tool names in a response.
+	$wire = json_decode( (string)$send( $enabled, $read, $listing )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	$tools = array_column( $wire['result']['tools'], null, 'name' );
+	$expectedNames = [ 'wikidebates_installation_status', 'wikidebates_discover', 'wikidebates_execute',
+		'wikidebates_submit', 'wikidebates_process', 'wikidebates_filesystem', GITHUB_DISCOVER, GITHUB_EXECUTE, GITHUB_INSPECT ];
+	check( count( $tools ) === count( $expectedNames ) && array_diff( $expectedNames, array_keys( $tools ) ) === [] &&
+		!isset( $wire['result']['nextCursor'] ), 'all nine tools visible with diagnostic token alone' );
+	foreach ( $tools as $name => $tool ) {
+		$expectedScopes = $name === GITHUB_EXECUTE ? [ SCOPE, GitHubRepositoryCreation::WRITE_SCOPE ] : [ SCOPE ];
+		$schemes = [ [ 'type' => 'oauth2', 'scopes' => $expectedScopes ] ];
+		check( ( $tool['securitySchemes'] ?? null ) === $schemes &&
+			( $tool['_meta']['securitySchemes'] ?? null ) === $schemes,
+			'root and compatibility OAuth metadata: ' . $name );
+	}
+	check( $tools[GITHUB_EXECUTE]['annotations']['readOnlyHint'] === false &&
+		$tools[GITHUB_DISCOVER]['annotations']['readOnlyHint'] === true, 'write classification preserved' );
+	$challenge = $send( $enabled, null, $listing );
+	check( $challenge->getStatusCode() === 401 &&
+		str_contains( $challenge->getHeaderLine( 'WWW-Authenticate' ), GitHubRepositoryCreation::WRITE_SCOPE ) &&
+		str_contains( $challenge->getHeaderLine( 'WWW-Authenticate' ), SCOPE ), 'initial OAuth challenge announces both scopes' );
+	$installation = $message( 'tools/call', [ 'name' => 'wikidebates_installation_status', 'arguments' => new \stdClass() ] );
+	foreach ( [ [ $read, false ], [ $write, true ] ] as [ $token, $granted ] ) {
+		$wire = json_decode( (string)$send( $enabled, $token, $installation )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+		$actual = $wire['result']['structuredContent']['authorization'];
+		check( $actual === [ 'server_version' => SERVER_VERSION, 'github_catalog_enabled' => true,
+			'diagnostics_read_granted' => true, 'github_repository_create_granted' => $granted,
+			'github_repository_settings_enabled' => false, 'github_repository_settings_granted' => false,
+			'github_minerva_protection_enabled' => false,
+			'wikidebia_enabled' => false, 'wikidebia_granted' => false ],
+			'validated scope observation without revealing credentials' );
+	}
+	$authorize = $message( 'tools/call', [ 'name' => GITHUB_DISCOVER, 'arguments' => [ 'check_authorization' => true ] ] );
+	$wire = json_decode( (string)$send( $enabled, $read, $authorize )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	$error = $wire['result'];
+	check( $error['isError'] === true &&
+		str_contains( $error['_meta']['mcp/www_authenticate'][0], 'error="insufficient_scope"' ) &&
+		str_contains( $error['_meta']['mcp/www_authenticate'][0], SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE ),
+		'non-mutating tool challenge requests both OAuth scopes' );
+	$wire = json_decode( (string)$send( $enabled, $write, $authorize )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	check( $wire['result']['structuredContent']['authorization']['github_repository_create_granted'] === true &&
+		$wire['result']['isError'] === false, 'authorized discovery needs no further consent' );
+	check( $calls === [] && $entries === [], 'scope inspection and challenge never create or audit a repository' );
+	$inspection = static fn ( string $operation, array $parameters ): array =>
+		$message( 'tools/call', [ 'name' => GITHUB_INSPECT, 'arguments' => [
+			'operation' => $operation, 'parameters' => (object)$parameters,
+		] ] );
+	$readRepo = $inspection( 'repository.inspect', [ 'name' => 'fixture-repo', 'rules' => true ] );
+	check( $send( $enabled, null, $readRepo )->getStatusCode() === 401, 'inspection anonymous refused' );
+	check( $send( $enabled, $sign( [ 'scope' => 'other' ] ), $readRepo )->getStatusCode() === 403, 'inspection scope required' );
+	check( str_contains( (string)$send( $enabled, $read, $readRepo )->getBody(), 'observed' ) &&
+		$inspectionCalls === [ [ 'fixture-repo', true, false ] ], 'diagnostics grant sufficient for metadata inspection' );
+	check( str_contains( (string)$send( $enabled, $read, $inspection( 'repository.inspect',
+		[ 'name' => '../escape' ] ) )->getBody(), 'invalid_request' ) &&
+		count( $inspectionCalls ) === 1, 'invalid repo never inspected' );
+	$protection = $inspection( 'repository.protection', [ 'name' => 'fixture-repo' ] );
+	check( $send( $enabled, null, $protection )->getStatusCode() === 401, 'protection anonymous denied' );
+	check( str_contains( (string)$send( $enabled, $read, $protection )->getBody(), 'observed' ) &&
+		$inspectionCalls[1] === [ 'fixture-repo', true, true ], 'read-only protection dispatched' );
+	check( str_contains( (string)$send( $enabled, $read, $inspection( 'repository.protection',
+		[ 'name' => 'fixture-repo', 'branch' => 'other' ] ) )->getBody(), 'invalid_request' ) &&
+		count( $inspectionCalls ) === 2, 'arbitrary protection arguments refused' );
+	$receiptCall = $inspection( 'operation.receipt', [ 'operation_id' => str_repeat( 'a', 32 ) ] );
+	check( str_contains( (string)$send( $enabled, $read, $receiptCall )->getBody(), 'denied' ),
+		'diagnostics-only grant cannot read GitHub write receipts' );
+	check( str_contains( (string)$send( $enabled, $write, $receiptCall )->getBody(), 'completed' ),
+		'authorized principal can read receipt' );
+	check( $calls === [] && $entries === [], 'inspection never invokes repository creation or writes audit' );
+	$call = $rpc( [ 'name' => 'fixture-repo' ] );
+	$denied = $send( $enabled, $read, $call );
+	check( $denied->getStatusCode() === 403 && str_contains( $denied->getHeaderLine( 'WWW-Authenticate' ),
+		GitHubRepositoryCreation::WRITE_SCOPE ), 'diagnostic scope cannot create; HTTP step-up challenge preserved' );
+	check( $send( $enabled, $sign( [ 'permissions' => [ SCOPE, GitHubRepositoryCreation::WRITE_SCOPE ] ] ), $call )->getStatusCode() === 403,
+		'assigned permissions alone never replace the actual OAuth scope' );
+	check( $send( $enabled, null, $call )->getStatusCode() === 401, 'anonymous creation refused' );
+	check( $send( $enabled, $sign( [ 'scope' => GitHubRepositoryCreation::WRITE_SCOPE ] ), $call )->getStatusCode() === 403, 'write scope alone insufficient' );
+	check( $send( $enabled, $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE,
+		'sub' => 'auth0|other' ] ), $call )->getStatusCode() === 401, 'wrong principal refused' );
+	check( $send( $enabled, $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE,
+		'client_id' => 'other-client' ] ), $call )->getStatusCode() === 401, 'wrong client refused' );
+	$send( $config, $write, $call );
+	$send( $enabled, $read, [ $call ] );
+	$notification = $call;
+	unset( $notification['id'] );
+	$send( $enabled, $read, $notification );
+	foreach ( [
+		$rpc( [ 'name' => '../escape' ] ),
+		$rpc( [ 'name' => 'fixture-repo', 'organization' => 'other' ] ),
+		$rpc( [ 'name' => 'fixture-repo', 'private' => 'false' ] ),
+		$rpc( [ 'name' => 'fixture-repo', 'description' => null ] ),
+		$rpc( [ 'name' => 'fixture-repo' ], 'repository.delete' ),
+	] as $invalid ) {
+		$send( $enabled, $write, $invalid );
+	}
+	check( $calls === [] && $entries === [], 'disabled, unauthorized and invalid requests never mutate or journal' );
+	$failAudit = true;
+	$failed = $send( $enabled, $write, $call );
+	check( str_contains( (string)$failed->getBody(), 'audit_unavailable' ) && $calls === [], 'audit precondition fails closed' );
+	$failAudit = false;
+	$good = $send( $enabled, $write, $call );
+	$body = (string)$good->getBody();
+	check( $good->getStatusCode() === 200 && str_contains( $body, 'created' ) && !str_contains( $body, 'never-emit' ) &&
+		$calls === [ [ 'fixture-repo', '', true, false ] ], 'authorized tool executes exactly one private creation' );
+	check( count( $entries ) === 2 && $entries[0]['event'] === 'started' && $entries[1]['event'] === 'finished' &&
+		$entries[0]['id'] === $entries[1]['id'] && $entries[1]['outcome'] === 'created', 'correlated start and completion audit' );
+	$failEnd = true;
+	$endFailure = (string)$send( $enabled, $write, $rpc( [ 'name' => 'second-fixture' ] ) )->getBody();
+	check( str_contains( $endFailure, 'created' ) && str_contains( $endFailure, 'audit_completed' ) &&
+		count( $calls ) === 2, 'journal completion failure preserves result without retry' );
+
+	// Settings activation and authorization are independent of repository creation.
+	$settingsConfig = new Config( $config->issuer, $config->subjectSha256, $config->client, true, [ 123 => 'fixture-repo' ] );
+	$allScopes = SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE . ' ' . GitHubRepositoryCreation::SETTINGS_SCOPE;
+	$settingsToken = $sign( [ 'scope' => $allScopes ] );
+	$settingsOnly = $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::SETTINGS_SCOPE ] );
+	$expected = [ 'allow_merge_commit' => true, 'allow_squash_merge' => true, 'allow_rebase_merge' => false ];
+	$desired = [ 'allow_merge_commit' => false, 'allow_squash_merge' => true, 'allow_rebase_merge' => false ];
+	$change = [ 'name' => 'fixture-repo', 'repository_id' => 123, 'expected' => $expected, 'desired' => $desired ];
+	$settingsRpc = static fn ( array $params ): array => $rpc( $params, 'repository.merge_methods.set' );
+	$entries = [];
+	$failEnd = false;
+	check( !str_contains( (string)$send( $enabled, $settingsToken, $listing )->getBody(), '"repository.merge_methods.set"' ) &&
+		!in_array( GitHubRepositoryCreation::SETTINGS_SCOPE,
+			json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true )['scopes_supported'], true ),
+		'settings write hidden and scope not advertised without private targets' );
+	$metadata = json_decode( (string)$send( $settingsConfig, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $metadata['scopes_supported'] === [ SCOPE, GitHubRepositoryCreation::WRITE_SCOPE, GitHubRepositoryCreation::SETTINGS_SCOPE ],
+		'settings scope advertised only with explicitly enabled targets' );
+	$settingsListing = json_decode( (string)$send( $settingsConfig, $read, $listing )->getBody(), true );
+	$settingsTools = array_column( $settingsListing['result']['tools'], null, 'name' );
+	$settingsSchemes = [ [ 'type' => 'oauth2',
+		'scopes' => [ SCOPE, GitHubRepositoryCreation::WRITE_SCOPE, GitHubRepositoryCreation::SETTINGS_SCOPE ] ] ];
+	check( $settingsTools[GITHUB_EXECUTE]['securitySchemes'] === $settingsSchemes &&
+		$settingsTools[GITHUB_EXECUTE]['_meta']['securitySchemes'] === $settingsSchemes,
+		'enabled write descriptor advertises all supported write scopes in both locations' );
+	$plain = json_decode( (string)$send( $settingsConfig, $write, $discovery )->getBody(), true )['result'];
+	check( $plain['isError'] === false && $plain['structuredContent']['authorization']['github_repository_settings_granted'] === false,
+		'ordinary discovery never forces step-up' );
+	$legacyCheck = json_decode( (string)$send( $settingsConfig, $write, $authorize )->getBody(), true )['result'];
+	check( $legacyCheck['isError'] === true &&
+		str_contains( $legacyCheck['_meta']['mcp/www_authenticate'][0], 'scope="' . $allScopes . '"' ),
+		'legacy boolean authorization check requests all enabled scopes' );
+	$allGranted = json_decode( (string)$send( $settingsConfig, $settingsToken, $authorize )->getBody(), true )['result'];
+	check( $allGranted['isError'] === false, 'all enabled scopes already granted' );
+	$creationOnly = $message( 'tools/call', [ 'name' => GITHUB_DISCOVER, 'arguments' => [
+		'check_authorization' => true, 'authorization_operation' => 'repository.create',
+	] ] );
+	$creationCheck = json_decode( (string)$send( $settingsConfig, $write, $creationOnly )->getBody(), true )['result'];
+	check( $creationCheck['isError'] === false &&
+		$creationCheck['structuredContent']['authorization']['github_repository_settings_granted'] === false,
+		'explicit creation check still needs only the creation scope' );
+	check( $settingsCalls === [] && $entries === [], 'all authorization checks are non-mutating' );
+	$authorizeSettings = $message( 'tools/call', [ 'name' => GITHUB_DISCOVER, 'arguments' => [
+		'check_authorization' => true, 'authorization_operation' => 'repository.merge_methods.set',
+	] ] );
+	$error = json_decode( (string)$send( $settingsConfig, $write, $authorizeSettings )->getBody(), true )['result'];
+	check( $error['isError'] === true && str_contains( $error['_meta']['mcp/www_authenticate'][0], $allScopes ),
+		'settings step-up requests dedicated scope without changing the existing creation scope' );
+	$good = json_decode( (string)$send( $settingsConfig, $settingsToken, $authorizeSettings )->getBody(), true )['result'];
+	check( $good['structuredContent']['authorization']['github_repository_settings_granted'] === true &&
+		$good['structuredContent']['authorization']['github_repository_settings_enabled'] === true &&
+		isset( $good['structuredContent']['operations']['repository.merge_methods.set'] ), 'settings discovery and authorization' );
+	check( $send( $settingsConfig, null, $settingsRpc( $change ) )->getStatusCode() === 401 &&
+		$send( $settingsConfig, $settingsOnly, $settingsRpc( $change ) )->getStatusCode() === 403,
+		'settings preserves existing transport identity and creation scope gate' );
+	check( str_contains( (string)$send( $settingsConfig, $write, $settingsRpc( $change ) )->getBody(), 'denied' ),
+		'creation scope alone cannot change settings' );
+	$send( $enabled, $settingsToken, $settingsRpc( $change ) );
+	foreach ( [
+		array_replace( $change, [ 'repository_id' => 124 ] ),
+		array_replace( $change, [ 'name' => 'other-repo' ] ),
+		$change + [ 'private' => false ],
+		array_replace( $change, [ 'desired' => array_fill_keys( array_keys( $desired ), false ) ] ),
+	] as $invalid ) {
+		$send( $settingsConfig, $settingsToken, $settingsRpc( $invalid ) );
+	}
+	check( $settingsCalls === [] && $entries === [], 'disabled, unauthorized and invalid settings requests never invoke adapter or journal' );
+	$failAudit = true;
+	check( str_contains( (string)$send( $settingsConfig, $settingsToken, $settingsRpc( $change ) )->getBody(), 'audit_unavailable' ) &&
+		$settingsCalls === [], 'settings refuses writes when audit unavailable' );
+	$failAudit = false;
+	$good = (string)$send( $settingsConfig, $settingsToken, $settingsRpc( $change ) )->getBody();
+	check( str_contains( $good, 'updated' ) && !str_contains( $good, 'never-emit' ) &&
+		$settingsCalls === [ [ 'fixture-repo', 123, $expected, $desired ] ] &&
+		count( $entries ) === 2 && $entries[0]['event'] === 'started' && $entries[1]['event'] === 'finished' &&
+		$entries[0]['id'] === $entries[1]['id'] && $entries[1]['outcome'] === 'updated' &&
+		$entries[1]['before'] === $expected && $entries[1]['after'] === $desired, 'authorized settings write with correlated projected audit' );
+	$settingsReceipt = $inspection( 'operation.settings_receipt', [ 'operation_id' => str_repeat( 'b', 32 ) ] );
+	check( str_contains( (string)$send( $settingsConfig, $write, $settingsReceipt )->getBody(), 'denied' ) &&
+		str_contains( (string)$send( $settingsConfig, $settingsToken, $settingsReceipt )->getBody(), 'repository.merge_methods.set' ),
+		'settings receipt requires its own scope' );
+	$failEnd = true;
+	$body = json_decode( (string)$send( $settingsConfig, $settingsToken, $settingsRpc( $change ) )->getBody(), true )['result']['structuredContent'];
+	check( $body['status'] === 'updated' && $body['audit_completed'] === false && count( $settingsCalls ) === 2,
+		'settings completion audit failure preserves result without retry' );
+	$failEnd = false;
+
+	// Protection uses the already granted settings scope, plus a separate private feature switch and fixed ID.
+	$minervaId = MinervaInitialProtection::REPOSITORY_ID;
+	$minervaConfig = new Config( $config->issuer, $config->subjectSha256, $config->client, true,
+		[ $minervaId => 'MinervaNeue' ], false, true );
+	$disabledMinerva = new Config( $config->issuer, $config->subjectSha256, $config->client, true,
+		[ $minervaId => 'MinervaNeue' ] );
+	$wrongMinerva = new Config( $config->issuer, $config->subjectSha256, $config->client, true,
+		[ $minervaId => 'other' ], false, true );
+	$minervaHead = str_repeat( 'd', 40 );
+	$protectRpc = static fn ( array $params ): array => $rpc( $params, 'repository.minerva_protection.create' );
+	$entries = [];
+	check( isset( githubOperationCatalog( $minervaConfig )['repository.minerva_protection.create'] ) &&
+		!isset( githubOperationCatalog( $disabledMinerva )['repository.minerva_protection.create'] ) &&
+		!isset( githubOperationCatalog( $wrongMinerva )['repository.minerva_protection.create'] ),
+		'protection requires explicit feature switch and fixed approved repository' );
+	check( githubScopes( $minervaConfig ) === githubScopes( $disabledMinerva ), 'no broader OAuth scope' );
+	$send( $disabledMinerva, $settingsToken, $protectRpc( [ 'expected_main' => $minervaHead ] ) );
+	$send( $wrongMinerva, $settingsToken, $protectRpc( [ 'expected_main' => $minervaHead ] ) );
+	$send( $minervaConfig, $write, $protectRpc( [ 'expected_main' => $minervaHead ] ) );
+	$send( $minervaConfig, $read, $protectRpc( [ 'expected_main' => $minervaHead ] ) );
+	$send( $minervaConfig, $settingsToken, $protectRpc( [ 'expected_main' => 'main' ] ) );
+	$send( $minervaConfig, $settingsToken, $protectRpc( [ 'expected_main' => $minervaHead, 'rules' => [] ] ) );
+	check( $entries === [] && $protectionCalls === [], 'disabled, unauthorized and arbitrary protection input never writes' );
+	$failAudit = true;
+	check( str_contains( (string)$send( $minervaConfig, $settingsToken,
+		$protectRpc( [ 'expected_main' => $minervaHead ] ) )->getBody(), 'audit_unavailable' ) &&
+		$protectionCalls === [], 'protection cannot write without audit' );
+	$failAudit = false;
+	$body = json_decode( (string)$send( $minervaConfig, $settingsToken,
+		$protectRpc( [ 'expected_main' => $minervaHead ] ) )->getBody(), true )['result']['structuredContent'];
+	check( $body['status'] === 'created' && $body['ruleset_id'] === 999 && $body['audit_completed'] &&
+		$protectionCalls === [ $minervaHead ] && count( $entries ) === 2 &&
+		$entries[0]['event'] === 'started' && $entries[1]['event'] === 'finished' &&
+		$entries[0]['id'] === $entries[1]['id'] && $entries[1]['outcome'] === 'created' &&
+		!str_contains( json_encode( $body ), 'never-emit' ), 'authorized fixed protection and correlated audit' );
+	$protectionReceipt = $inspection( 'operation.minerva_protection_receipt', [ 'operation_id' => $body['operation_id'] ] );
+	check( str_contains( (string)$send( $minervaConfig, $write, $protectionReceipt )->getBody(), 'denied' ) &&
+		str_contains( (string)$send( $minervaConfig, $settingsToken, $protectionReceipt )->getBody(),
+			'repository.minerva_protection.create' ), 'protection receipt scope' );
+	$failEnd = true;
+	$body = json_decode( (string)$send( $minervaConfig, $settingsToken,
+		$protectRpc( [ 'expected_main' => $minervaHead ] ) )->getBody(), true )['result']['structuredContent'];
+	check( $body['status'] === 'created' && $body['audit_completed'] === false && count( $protectionCalls ) === 2,
+		'protection audit completion failure preserves result without retry' );
+	$failEnd = false;
+	$dir = __DIR__ . '/.github-audit-test-' . bin2hex( random_bytes( 8 ) );
+	mkdir( $dir, 0700 );
+	try {
+		$path = $dir . '/github-operations.jsonl';
+		touch( $path );
+		chmod( $path, 0600 );
+		appendGithubAudit( $dir, [ 'event' => 'fixture' ] );
+		check( json_decode( file_get_contents( $path ), true ) === [ 'event' => 'fixture' ], 'private audit file appends JSON' );
+		file_put_contents( $path, '' );
+		$id = str_repeat( 'a', 32 );
+		$row = [ 'id' => $id, 'principal_sha256' => $config->subjectSha256, 'operation' => 'repository.create',
+			'repository' => 'wikidebates/fixture-repo', 'private' => true, 'auto_init' => true,
+			'at' => '2026-12-09T21:39:05+00:00', 'secret' => 'never-emit' ];
+		appendGithubAudit( $dir, $row + [ 'event' => 'started' ] );
+		check( readGithubAuditReceipt( $dir, $id, $config->subjectSha256 )['status'] === 'started_only',
+			'incomplete journal not falsely reported complete' );
+		appendGithubAudit( $dir, $row + [ 'event' => 'finished', 'outcome' => 'created', 'token_revoked' => true ] );
+		$receipt = readGithubAuditReceipt( $dir, $id, $config->subjectSha256 );
+		check( $receipt['status'] === 'completed' && $receipt['outcome'] === 'created' && $receipt['token_revoked'] === true &&
+			!str_contains( json_encode( $receipt ), 'never-emit' ) &&
+			!str_contains( json_encode( $receipt ), $config->subjectSha256 ), 'matched projected audit receipt' );
+		check( readGithubAuditReceipt( $dir, $id, str_repeat( 'b', 64 ) )['status'] === 'not_found',
+			'other principal receipts unavailable' );
+		appendGithubAudit( $dir, $row + [ 'event' => 'finished', 'outcome' => 'created' ] );
+		check( readGithubAuditReceipt( $dir, $id, $config->subjectSha256 )['status'] === 'unavailable',
+			'duplicate event refused' );
+		file_put_contents( $path, '' );
+		$id = str_repeat( 'c', 32 );
+		$row = [ 'id' => $id, 'principal_sha256' => $config->subjectSha256,
+			'operation' => 'repository.merge_methods.set', 'repository' => 'wikidebates/fixture-repo',
+			'repository_id' => 123, 'expected' => $expected, 'desired' => $desired,
+			'at' => '2026-12-09T21:40:00+00:00', 'secret' => 'never-emit' ];
+		appendGithubAudit( $dir, $row + [ 'event' => 'started' ] );
+		appendGithubAudit( $dir, $row + [ 'event' => 'finished', 'outcome' => 'updated',
+			'before' => $expected, 'after' => $desired, 'patch_attempted' => true, 'token_revoked' => true ] );
+		$receipt = readGithubAuditReceipt( $dir, $id, $config->subjectSha256, 'repository.merge_methods.set' );
+		check( $receipt['status'] === 'completed' && $receipt['outcome'] === 'updated' &&
+			$receipt['before'] === $expected && $receipt['after'] === $desired &&
+			!str_contains( json_encode( $receipt ), 'never-emit' ) &&
+			!str_contains( json_encode( $receipt ), $config->subjectSha256 ) &&
+			readGithubAuditReceipt( $dir, $id, $config->subjectSha256 )['status'] === 'not_found' &&
+			readGithubAuditReceipt( $dir, $id, str_repeat( 'd', 64 ), 'repository.merge_methods.set' )['status'] === 'not_found',
+			'persisted settings receipt projects only the intended operation and principal' );
+		file_put_contents( $path, '' );
+		$id = str_repeat( 'e', 32 );
+		$row = [ 'id' => $id, 'principal_sha256' => $config->subjectSha256,
+			'operation' => 'repository.minerva_protection.create', 'repository' => MinervaInitialProtection::REPOSITORY,
+			'repository_id' => MinervaInitialProtection::REPOSITORY_ID, 'expected_main' => $minervaHead,
+			'at' => '2026-12-09T21:40:00+00:00', 'secret' => 'never-emit' ];
+		appendGithubAudit( $dir, $row + [ 'event' => 'started' ] );
+		appendGithubAudit( $dir, $row + [ 'event' => 'finished', 'outcome' => 'created',
+			'ruleset_id' => 999, 'write_attempted' => true, 'token_revoked' => true ] );
+		$receipt = readGithubAuditReceipt( $dir, $id, $config->subjectSha256, 'repository.minerva_protection.create' );
+		check( $receipt['status'] === 'completed' && $receipt['ruleset_id'] === 999 &&
+			$receipt['expected_main'] === $minervaHead && $receipt['write_attempted'] === true &&
+			!str_contains( json_encode( $receipt ), 'never-emit' ) &&
+			readGithubAuditReceipt( $dir, $id, $config->subjectSha256 )['status'] === 'not_found',
+			'persisted fixed protection receipt is operation-bound' );
+		unlink( $path );
+		symlink( __FILE__, $path );
+		try {
+			appendGithubAudit( $dir, [ 'event' => 'forbidden' ] );
+			throw new \LogicException( 'symlink audit accepted' );
+		} catch ( RuntimeException ) {
+			check( true, 'symlink audit refused' );
+		}
+	} finally {
+		@unlink( $dir . '/github-operations.jsonl' );
+		@rmdir( $dir );
+	}
+}
+
+checkGithubIntegration( $config, $validator, $sign, $status, $message );
+
+$receiptDir = __DIR__ . '/receipt-test-' . bin2hex( random_bytes( 8 ) );
+mkdir( $receiptDir, 0700 );
+try {
+	$pendingFile = $receiptDir . '/pending.json';
+	$a = str_repeat( 'a', 40 );
+	$b = str_repeat( 'b', 40 );
+	$runner = [ 'updateWikidebates.py' => str_repeat( 'c', 64 ) ];
+	$pointer = [ 'kind' => 'static', 'folder' => $a . '-' . $b, 'runner' => $runner,
+		'from' => $a, 'target' => $b ];
+	$writePending = static function ( array $data ) use ( $pendingFile ): void {
+		file_put_contents( $pendingFile, json_encode( $data, JSON_THROW_ON_ERROR ) );
+		chmod( $pendingFile, 0600 );
+	};
+	check( pendingDeploymentState( $receiptDir )['status'] === 'not_observed', 'absent pending pointer not observed' );
+	$writePending( $pointer );
+	check( pendingDeploymentState( $receiptDir ) === [ 'status' => 'observed', 'kind' => 'static',
+		'from_farm' => $a, 'target_farm' => $b ], 'project only static pending endpoints' );
+	$writePending( $pointer + [ 'neutral' => str_repeat( 'd', 64 ) ] );
+	check( pendingDeploymentState( $receiptDir )['status'] === 'observed', 'neutral static pointer accepted' );
+	$reviewed = [ 'kind' => 'reviewed', 'folder' => $a . '-' . $b, 'runner' => $runner,
+		'approval' => str_repeat( 'e', 64 ) ];
+	$writePending( $reviewed );
+	check( pendingDeploymentState( $receiptDir ) === [ 'status' => 'observed', 'kind' => 'reviewed',
+		'from_farm' => $a, 'target_farm' => $b ], 'reviewed pending endpoints without approval or runner digests' );
+	foreach ( [ $pointer + [ 'secret' => 'never-emit' ], array_replace( $pointer, [ 'target' => $a ] ),
+		array_replace( $pointer, [ 'folder' => '../never-emit' ] ),
+		array_replace( $pointer, [ 'runner' => [ 'invalid' => 'never-emit' ] ] ),
+		$reviewed + [ 'from' => $a ], array_replace( $reviewed, [ 'approval' => 'never-emit' ] ),
+	] as $badPointer ) {
+		$writePending( $badPointer );
+		check( pendingDeploymentState( $receiptDir ) === [ 'status' => 'unavailable', 'reason' => 'invalid_pointer' ],
+			'malformed pending pointer rejected without raw data' );
+	}
+	$writePending( $pointer );
+	chmod( $pendingFile, 0644 );
+	check( pendingDeploymentState( $receiptDir )['status'] === 'unavailable', 'nonprivate pending pointer refused' );
+	chmod( $pendingFile, 0600 );
+	link( $pendingFile, $receiptDir . '/pending-hardlink' );
+	check( pendingDeploymentState( $receiptDir )['status'] === 'unavailable', 'hardlinked pending pointer refused' );
+	unlink( $receiptDir . '/pending-hardlink' );
+	unlink( $pendingFile );
+	symlink( __FILE__, $pendingFile );
+	check( pendingDeploymentState( $receiptDir )['status'] === 'unavailable', 'symlink pending pointer refused' );
+	unlink( $pendingFile );
+	file_put_contents( $pendingFile, str_repeat( 'x', 65537 ) );
+	chmod( $pendingFile, 0600 );
+	check( pendingDeploymentState( $receiptDir )['status'] === 'unavailable', 'oversized pending pointer refused' );
+	unlink( $pendingFile );
+	$receiptFile = $receiptDir . '/status.json';
+	$row = [ 'schema' => 1, 'request_sha' => str_repeat( 'a', 40 ), 'state' => 'succeeded',
+		'reason' => 'complete', 'updated_at' => time(), 'target_farm' => str_repeat( 'b', 40 ),
+		'farm_head' => str_repeat( 'b', 40 ), 'secret' => 'never-emit' ];
+	check( deploymentReceipt( $receiptDir ) === null, 'absent deployment receipt unavailable' );
+	$writeReceipt = static function ( array $row ) use ( $receiptFile ): void {
+		file_put_contents( $receiptFile, json_encode( $row, JSON_THROW_ON_ERROR ) );
+		chmod( $receiptFile, 0600 );
+	};
+	$writeReceipt( $row );
+	$r = deploymentReceipt( $receiptDir );
+	check( $r['state'] === 'succeeded' && $r['target_farm'] === str_repeat( 'b', 40 ) &&
+		$r['reason'] === 'complete' && !str_contains( json_encode( $r ), 'never-emit' ),
+		'deployment receipt scalar projection' );
+	$logFile = $receiptDir . '/deployment-' . $row['request_sha'] . '.log';
+	$writeReceipt( array_replace( $row, [ 'state' => 'blocked', 'reason' => 'updater_not_complete' ] ) );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['log_status'] === 'unavailable', 'missing deployment log unavailable' );
+	file_put_contents( $logFile, "PRIVATE_LOGS=/private/never-emit\nUPDATE=AVAILABLE\nPREPARATION=COMPLETE\nSTOP: HTTP acceptance failed: never-emit\n" );
+	chmod( $logFile, 0600 );
+	$diagnostic = deploymentDiagnostics( $receiptDir, $receiptDir );
+	check( $diagnostic['log_status'] === 'observed' && $diagnostic['log']['stop_reason'] === 'http_acceptance' &&
+		$diagnostic['log']['markers']['preparation_complete'] &&
+		!$diagnostic['log']['markers']['deployment_complete'] &&
+		!str_contains( json_encode( $diagnostic ), 'never-emit' ), 'project terminal log without private text' );
+	file_put_contents( $logFile, "NOT_UPDATE=AVAILABLE\nDEPLOYMENT=COMPLETE\nSTOP: unexpected private text\n" );
+	check( projectDeploymentLog( file_get_contents( $logFile ) )['stop_reason'] === 'other' &&
+		!projectDeploymentLog( file_get_contents( $logFile ) )['markers']['check_available'] &&
+		projectDeploymentLog( file_get_contents( $logFile ) )['markers']['deployment_complete'], 'exact markers and unknown stop' );
+	$pendingLog = projectDeploymentLog( "UPDATE=PENDING\r\nSTOP: Missing durable acceptance\r\n" );
+	check( $pendingLog['markers']['check_pending'] && $pendingLog['stop_reason'] === 'missing_acceptance',
+		'pending marker and CRLF stop class' );
+	check( projectDeploymentLog( "STOP: never-emit failed; inspect private log\n" )['stop_reason'] === 'child_process',
+		'child error classification does not expose the private label' );
+	chmod( $logFile, 0644 );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['log_status'] === 'unavailable', 'nonprivate deployment log refused' );
+	chmod( $logFile, 0600 );
+	link( $logFile, $receiptDir . '/log-hardlink' );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['log_status'] === 'unavailable', 'hardlinked deployment log refused' );
+	unlink( $receiptDir . '/log-hardlink' );
+	unlink( $logFile );
+	symlink( __FILE__, $logFile );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['log_status'] === 'unavailable', 'symlink deployment log refused' );
+	unlink( $logFile );
+	$writeReceipt( array_replace( $row, [ 'state' => 'running' ] ) );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['log_status'] === 'unavailable', 'running receipt does not read logs' );
+	$writeReceipt( array_replace( $row, [ 'reason' => 'never-emit' ] ) );
+	check( deploymentReceipt( $receiptDir )['reason'] === 'unavailable', 'deployment reason allowlist' );
+	foreach ( [ [ 'schema' => 2 ], [ 'state' => 'unknown' ], [ 'request_sha' => 'not-a-sha' ],
+		[ 'updated_at' => time() + 600 ], [ 'updated_at' => -1 ] ] as $bad ) {
+		$writeReceipt( array_replace( $row, $bad ) );
+		check( deploymentReceipt( $receiptDir ) === null, 'invalid deployment receipt rejected' );
+	}
+	$writeReceipt( $row );
+	chmod( $receiptFile, 0644 );
+	check( deploymentReceipt( $receiptDir ) === null, 'nonprivate deployment receipt refused' );
+	chmod( $receiptFile, 0600 );
+	link( $receiptFile, $receiptDir . '/hardlink' );
+	check( deploymentReceipt( $receiptDir ) === null, 'hardlinked deployment receipt refused' );
+	unlink( $receiptDir . '/hardlink' );
+	unlink( $receiptFile );
+	symlink( __FILE__, $receiptFile );
+	check( deploymentReceipt( $receiptDir ) === null, 'symlink deployment receipt refused' );
+} finally {
+	@unlink( $receiptDir . '/hardlink' );
+	@unlink( $receiptDir . '/pending-hardlink' );
+	@unlink( $receiptDir . '/pending.json' );
+	@unlink( $receiptDir . '/log-hardlink' );
+	@unlink( $receiptDir . '/deployment-' . str_repeat( 'a', 40 ) . '.log' );
+	@unlink( $receiptDir . '/status.json' );
+	rmdir( $receiptDir );
+}
+
+
+
+/** Verify the new capability at the real transport boundary with signed fixture JWTs. */
+function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, false, [], true );
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp', string $method = 'POST' )
+		use ( $validator, $status ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, wikidebiaDirectory: __DIR__ . '/not-provisioned-wdia' );
+	};
+	$read = $sign();
+	$operate = $sign( [ 'scope' => SCOPE . ' ' . WDIA_SCOPE ] );
+	$list = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $operate, $list )->getBody(), WDIA_DISCOVER ), 'Wikidebia disabled by default' );
+	$wire = json_decode( (string)$send( $enabled, $read, $list )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	$tools = array_column( $wire['result']['tools'], null, 'name' );
+	check( count( $tools ) === 10, 'four generic Wikidebia tools' );
+	foreach ( WDIA_TOOLS as $name ) {
+		$schemes = [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, WDIA_SCOPE ] ] ];
+		check( $tools[$name]['securitySchemes'] === $schemes && $tools[$name]['_meta']['securitySchemes'] === $schemes,
+			'Wikidebia OAuth descriptor ' . $name );
+	}
+	$metadata = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $metadata['scopes_supported'] === [ SCOPE, WDIA_SCOPE ], 'Wikidebia scope advertised' );
+	$call = $message( 'tools/call', [ 'name' => WDIA_DISCOVER, 'arguments' => new \stdClass() ] );
+	$denied = $send( $enabled, $read, $call );
+	check( $denied->getStatusCode() === 403, 'diagnostic scope cannot operate Wikidebia' );
+	check( $send( $enabled, $sign( [ 'scope' => WDIA_SCOPE ] ), $call )->getStatusCode() === 403, 'Wikidebia alone cannot bypass diagnostic identity scope' );
+	$allowed = $send( $enabled, $operate, $call );
+	check( $allowed->getStatusCode() === 200 && str_contains( (string)$allowed->getBody(), 'unavailable' ), 'authorized tool fails closed without worker' );
+}
+
+checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
+
+echo "MCP_SERVICE_TEST=PASS\n";
