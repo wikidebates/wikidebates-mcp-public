@@ -1,0 +1,15 @@
+{
+	"account": "example",
+	"farm": "/srv/example/wiki",
+	"lock": "/srv/example/private/deployment.lock",
+	"wikis": {
+		"fr": {
+			"database": "example_fr",
+			"wiki_id": "example-fr"
+		},
+		"en": {
+			"database": "example_en",
+			"wiki_id": "example-en"
+		}
+	}
+}

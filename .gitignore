@@ -14,3 +14,5 @@ __pycache__/
 .env.*
 
 /worker.local.json
+
+/collector.local.json
