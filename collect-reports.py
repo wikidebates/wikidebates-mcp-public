@@ -708,16 +708,19 @@ def read_monitor_source(fd, name, maximum, modes):
 			or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) not in modes
 			or not 0 <= before.st_size <= maximum):
 		raise ValueError('unsafe monitor source')
-	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
-		opened = os.fstat(stream.fileno())
-		if stable_source_stat(opened) != stable_source_stat(before):
-			raise ValueError('monitor source changed')
-		data = stream.read(before.st_size + 1)
-		after = os.fstat(stream.fileno())
-		named = os.stat(name, dir_fd=fd, follow_symlinks=False)
-		if (len(data) != before.st_size or stable_source_stat(after) != stable_source_stat(before)
-				or stable_source_stat(named) != stable_source_stat(before)):
-			raise ValueError('monitor source changed')
+	try:
+		with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+			opened = os.fstat(stream.fileno())
+			if stable_source_stat(opened) != stable_source_stat(before):
+				raise ValueError('monitor source changed')
+			data = stream.read(before.st_size + 1)
+			after = os.fstat(stream.fileno())
+			named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+			if (len(data) != before.st_size or stable_source_stat(after) != stable_source_stat(before)
+					or stable_source_stat(named) != stable_source_stat(before)):
+				raise ValueError('monitor source changed')
+	except FileNotFoundError:
+		raise ValueError('monitor source disappeared during observation') from None
 	return data, stat.S_IMODE(before.st_mode)
 
 

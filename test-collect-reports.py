@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('collector', Path(__file__).with_name('collect-reports.py'))
 collector = importlib.util.module_from_spec(spec)
@@ -280,6 +281,17 @@ class FpmSourceTests(unittest.TestCase):
 		self.shell.unlink()
 		os.mkfifo(self.shell, 0o600)
 		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['status'], 'unavailable')
+
+	def test_disappearing_source_is_not_initial_absence(self):
+		fd = os.open(self.deploy, os.O_RDONLY | os.O_DIRECTORY)
+		try:
+			with mock.patch.object(collector.os, 'open', side_effect=FileNotFoundError):
+				with self.assertRaises(ValueError):
+					collector.read_monitor_source(fd, self.shell.name, 65536, (0o600,))
+			with self.assertRaises(FileNotFoundError):
+				collector.read_monitor_source(fd, 'missing.py', 65536, (0o600,))
+		finally:
+			os.close(fd)
 
 	def test_directory_safety_and_atomic_publication(self):
 		self.deploy.chmod(0o755)
