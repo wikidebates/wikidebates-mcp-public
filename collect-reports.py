@@ -3,6 +3,7 @@
 import datetime
 import fcntl
 from functools import partial
+import hashlib
 import ipaddress
 import json
 import os
@@ -683,6 +684,104 @@ def refresh_incident_reports(directory, archive, now):
 		publish_private_report(directory, f'incidents-{slot}.json', report, INCIDENT_REPORT_LIMIT)
 
 
+
+# Fixed source names only: this observation never runs or returns a script.
+FPM_SOURCE_FILES = {
+	'collector': ('collect_fpm_diagnostic.sh', 65536),
+	'health_probe': ('health_probe.py', 262144),
+	'incident_agent': ('incident_agent.py', 262144),
+	'acl_helper': ('ensure_fpm_log_acls.sh', 65536),
+	'workload_collector': ('collect_internal_workload.py', 65536),
+	'workload_probe': ('internal_workload_probe.py', 131072),
+}
+
+
+def stable_source_stat(info):
+	return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+		info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_monitor_source(fd, name, maximum, modes):
+	"""Bounded regular owner-only file; compare descriptor and named entry."""
+	before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+	if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+			or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) not in modes
+			or not 0 <= before.st_size <= maximum):
+		raise ValueError('unsafe monitor source')
+	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+		opened = os.fstat(stream.fileno())
+		if stable_source_stat(opened) != stable_source_stat(before):
+			raise ValueError('monitor source changed')
+		data = stream.read(before.st_size + 1)
+		after = os.fstat(stream.fileno())
+		named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+		if (len(data) != before.st_size or stable_source_stat(after) != stable_source_stat(before)
+				or stable_source_stat(named) != stable_source_stat(before)):
+			raise ValueError('monitor source changed')
+	return data, stat.S_IMODE(before.st_mode)
+
+
+def observe_fpm_sources(cache, now):
+	"""Observe the fixed account-owned FPM deployment directory, not its execution."""
+	def unavailable(status):
+		return {'schema': 1, 'observed_at': now, 'directory_status': status,
+			'sources': {role: {'status': 'unavailable'} for role in FPM_SOURCE_FILES},
+			'opt_in': 'unavailable'}
+
+	result = unavailable('unavailable')
+	try:
+		parent = cache.lstat()
+		if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+				or stat.S_IMODE(parent.st_mode) & 0o022 or cache.resolve() != cache):
+			return result
+		target = cache / 'wikidebates-fpm-deploy'
+		try:
+			private_dir(target)
+		except FileNotFoundError:
+			return unavailable('absent')
+		fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+		try:
+			opened = os.fstat(fd)
+			if (stable_source_stat(opened) != stable_source_stat(target.lstat())
+					or not stat.S_ISDIR(opened.st_mode) or opened.st_uid != os.geteuid()
+					or stat.S_IMODE(opened.st_mode) != 0o700):
+				return result
+			rows = {}
+			for role, (name, maximum) in FPM_SOURCE_FILES.items():
+				try:
+					data, mode = read_monitor_source(fd, name, maximum, (0o600, 0o700))
+					if not data:
+						raise ValueError('empty monitor source')
+					rows[role] = {'status': 'observed', 'bytes': len(data),
+						'mode': format(mode, '03o'), 'sha256': hashlib.sha256(data).hexdigest(),
+						'git_blob': hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data).hexdigest()}
+				except FileNotFoundError:
+					rows[role] = {'status': 'absent'}
+				except (OSError, ValueError):
+					rows[role] = {'status': 'unavailable'}
+			try:
+				data, _ = read_monitor_source(fd, 'internal-workload.enabled', 11, (0o600,))
+				opt_in = 'enabled' if data == b'observe-v1\n' else 'invalid'
+			except FileNotFoundError:
+				opt_in = 'absent'
+			except (OSError, ValueError):
+				opt_in = 'unavailable'
+			# Reject a directory replacement or membership change during observation.
+			if (stable_source_stat(os.fstat(fd)) != stable_source_stat(opened)
+					or stable_source_stat(target.lstat()) != stable_source_stat(opened)):
+				return result
+			parent_after = cache.lstat()
+			if (parent.st_dev, parent.st_ino, parent.st_uid, parent.st_mode) != (
+					parent_after.st_dev, parent_after.st_ino, parent_after.st_uid, parent_after.st_mode):
+				return result
+			return {'schema': 1, 'observed_at': now, 'directory_status': 'observed',
+				'sources': rows, 'opt_in': opt_in}
+		finally:
+			os.close(fd)
+	except (OSError, ValueError):
+		return result
+
+
 def publish(directory, lang, report):
 	if lang not in ('fr', 'en'):
 		raise ValueError('invalid wiki')
@@ -690,7 +789,7 @@ def publish(directory, lang, report):
 
 
 def publish_private_report(directory, filename, report, maximum):
-	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10))\.json', filename):
+	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources)\.json', filename):
 		raise ValueError('invalid private report name')
 	private_dir(directory)
 	target = directory / filename
@@ -757,6 +856,13 @@ def main():
 		except (OSError, ValueError, RuntimeError):
 			# Incident observation must never interrupt the established collector.
 			print('MCP_INCIDENT_REPORT_UNAVAILABLE', flush=True)
+		try:
+			cache = Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.cache'
+			publish_private_report(directory, 'fpm-sources.json',
+				observe_fpm_sources(cache, int(time.time())), 4096)
+		except (OSError, ValueError, RuntimeError):
+			# Optional source observation cannot stop established collection or queued jobs.
+			print('MCP_FPM_SOURCE_REPORT_UNAVAILABLE', flush=True)
 		try:
 			state = maintenance_jobs.run_one( private / 'jobs-v1', farm, heads, run, current_heads, fd,
 				lambda: (private / 'current').resolve() == release )

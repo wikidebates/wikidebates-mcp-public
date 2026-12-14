@@ -26,6 +26,25 @@ The `cache_policy` diagnostic reports two independent, strictly typed Reading co
 
 The read-only `incident_windows` task uses the existing `wikidebates_execute` schema: scope `all`, page 1 for the current UTC calendar day, page 2 for yesterday, through page 10. The account-owned CLI collector reads only bounded, private `incident-…-alert.json` and `incident-…-update.json` archives in the fixed incident cache under the operating-system account's home. It publishes only allowlisted aggregate fields into the existing private report directory, at most once per five minutes. The ordinary window response contains no text diagnostics, request identities, URLs, credentials or command arguments. The separate `incident_requests` task uses the same day pagination and returns bounded request-family observations from the matching private text diagnostics. It preserves top-15 dynamic-URL counts (not all requests and not only successful responses), distinct IP maxima for a single listed URL, separately labeled recent-line samples with method/status and sample IP counts, and fixed Apache scoreboard/path-group aggregates. Only finite route/action/namespace labels, pagination/revision flags and counts cross the collector and PHP boundaries; no titles, arbitrary parameter values, IPs, hosts, raw log lines or incident IDs are exposed. A local scan prioritizes active-pressure windows over recent-saturation-only windows, capped at 100 paired files, 32 MiB and three seconds per refresh; missing, truncated, partial and uncollected details stay explicit. Historical special-page names do not prove an extension is currently installed, and neither samples nor cumulative origin latency establish per-family PHP-FPM cost or authenticated client origin. The web service re-projects those reports and never scans the archive or launches a process. Missing, partial, stale and scan-limited observations are explicit; overlapping windows and traffic coincidences do not establish causality. A result containing no pressure windows is not proof of uninterrupted availability. No new schedule, authentication scope, dependency, private profile or deployment permission is required.
 
+### FPM monitoring source identity
+
+The read-only `fpm_collector_sources` task (scope all, page 1) uses the
+existing CLI collector tick to observe six fixed source files in the
+account-owned FPM deployment cache directory, and the optional workload
+marker. It reads no other filenames, follows no symlinks, accepts only
+bounded owner-only regular files without hardlinks, checks file identity
+before and after each read, and publishes one atomic private report.
+Only finite availability states, byte sizes, owner-only modes, SHA-256
+and Git blob SHA-1 fingerprints, observation time and marker state are
+returned. The web service independently validates the report and refuses
+stale fingerprints after 300 seconds. Missing/unsafe files are not zeros
+or evidence that a cron is inactive. The marker alone does not establish
+that the optional hook is executing, and matching fingerprints are not
+proof of causality or notification policy. No script is executed or
+changed, no new schedule, permissions, source inventory or OAuth scope.
+The private report is optional and cannot interrupt the existing
+collector or queued maintenance processing.
+
 ## Approved workflow dispatch (disabled by default)
 
 The existing GitHub operation catalog optionally supports `workflow.dispatch`.
