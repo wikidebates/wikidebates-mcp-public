@@ -225,5 +225,60 @@ class CollectorTests(unittest.TestCase):
 			collector.bounded([sys.executable, '-c', 'raise SystemExit(2)'], 3, cwd=cwd, farm=cwd)
 
 
+
+class IncidentReportTests(unittest.TestCase):
+	def test_archive_projection_and_publication(self):
+		with tempfile.TemporaryDirectory() as name:
+			root = Path(name).resolve()
+			archive = root / 'archive'
+			archive.mkdir(mode=0o700)
+			reports = root / 'reports'
+			reports.mkdir(mode=0o700)
+			now = int(collector.datetime.datetime.fromisoformat('2026-12-14T09:00:00+00:00').timestamp())
+			def record(stamp, event='alert', pressure=True, recent=False):
+				eid = stamp + '-abcdef012345'
+				path = archive / ('incident-' + eid + '-' + stamp + '-deadbeef-' + event + '.json')
+				at = collector.datetime.datetime.strptime(stamp, '%Y%m%d%H%M%S').replace(tzinfo=collector.datetime.timezone.utc)
+				data = {'schema': 1, 'event': event, 'incident_id': eid, 'observed_utc': at.isoformat(),
+					'window_minutes': 5, 'pressure_active': pressure,
+					'issues': [{'type': 'php-fpm-max-children-increase' if recent else 'php-fpm-active', 'private': 'private-marker'}],
+					'server': {'phpFpmActive': 21, 'secret': 'private-marker'},
+					'wikis': {'FR': {'dynamicRequests': 99, 'uniqueIps': 20, 'url': 'private-marker'},
+						'private-marker': {'uniqueIps': 9}},
+					'fpm_probe': {'completed': 0, 'p95_ms': 123.4, 'sources': {'fpm_access': 'truncated'},
+						'access_diagnostic': {'state': 'partial_format'},
+						'slow_groups': [{'site': 'Autre', 'endpoint': 'Autre PHP', 'count': 1, 'max_ms': 4000, 'url': 'private-marker'},
+							{'site': 'private-marker', 'endpoint': 'Autre PHP'}]}}
+				path.write_text(json.dumps(data))
+				path.chmod(0o600)
+				return path
+			record('20261213080000')
+			record('20261213081500', 'update', False, True)
+			record('20261213083000', 'update', False)
+			record('20261101080000')
+			record('20261213100000', 'recovery')
+			(archive / 'incident-20261213090000-abcdef012345-20261213090000-deadbeef-alert.json').symlink_to(record('20261213091000'))
+			result = collector.collect_incident_reports(archive, now)
+			self.assertEqual(len(result), 10)
+			self.assertEqual(result[1]['day'], '2026-12-13')
+			self.assertEqual(result[1]['snapshots'], 4)
+			self.assertEqual(len(result[1]['windows']), 3)
+			self.assertEqual(result[1]['status'], 'partial')
+			self.assertGreater(result[1]['scan_invalid'], 0)
+			row = result[1]['windows'][0]
+			self.assertEqual(row['wikis']['FR']['dynamicRequests'], 99)
+			self.assertEqual(row['fpm']['access_source'], 'truncated')
+			self.assertEqual(row['fpm']['completed'], 0)
+			self.assertEqual(len(row['fpm']['slow_groups']), 1)
+			self.assertNotIn('private-marker', json.dumps(result))
+			self.assertNotIn('incident_id', json.dumps(result))
+			self.assertTrue(result[1]['windows'][1]['recent_saturation'])
+			collector.refresh_incident_reports(reports, archive, now)
+			published = reports / 'incidents-2.json'
+			self.assertEqual(json.loads(published.read_text()), result[1])
+			self.assertEqual(published.stat().st_mode & 0o777, 0o600)
+			self.assertEqual(collector.collect_incident_reports(root / 'missing', now)[0]['status'], 'unavailable')
+
+
 if __name__ == '__main__':
 	unittest.main(verbosity=2)
