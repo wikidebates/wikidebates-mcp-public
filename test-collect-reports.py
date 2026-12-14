@@ -280,5 +280,67 @@ class IncidentReportTests(unittest.TestCase):
 			self.assertEqual(collector.collect_incident_reports(root / 'missing', now)[0]['status'], 'unavailable')
 
 
+	def test_request_detail_projection_and_bounds(self):
+		with tempfile.TemporaryDirectory() as name:
+			archive = Path(name).resolve()
+			now = int(collector.datetime.datetime.fromisoformat('2026-12-14T09:00:00+00:00').timestamp())
+			stamp = '20261213080000'
+			eid = stamp + '-abcdef012345'
+			path = archive / ('incident-' + eid + '-' + stamp + '-deadbeef-alert.json')
+			path.write_text(json.dumps({'schema': 1, 'event': 'alert', 'incident_id': eid,
+				'observed_utc': '2026-12-13T08:00:00+00:00', 'window_minutes': 5, 'pressure_active': True,
+				'issues': [], 'wikis': {'FR': {'dynamicRequests': 99, 'rawTotalRequests': 105, 'totalRequests': 99}}}))
+			path.chmod(0o600)
+			details = path.with_suffix('.txt')
+			details.write_text("""Instantané au déclenchement
+Scoreboard mod_status : W=7, K=19, _=2
+Requêtes Apache en cours — regroupées par vhost et chemin :
+	5 worker(s) | wiki=FR | private-host | GET /w/index.php | modes=W=1, K=4 | clients=3
+Diagnostic détaillé
+===================
+### FR ###
+URL dynamiques les plus demandées
+---------------------------------
+
+25 requête(s) | 4 IP | /w/index.php?title=Sp%C3%A9cial%3AAjouterDonn%C3%A9es%2Fprivate-marker&token=private-marker
+10 requête(s) | 2 IP | /wiki/Special:RunQuery/private-marker
+5 requête(s) | 1 IP | /w/index.php?title=Attribut:private-marker&offset=2
+4 requête(s) | 2 IP | /w/index.php?title=private-marker&action=history
+3 requête(s) | 2 IP | /w/index.php?title=Special:private-marker
+
+Requêtes pertinentes récentes
+-----------------------------
+
+2026-12-13 08:59:51 CET | IP=192.0.2.1 | GET /w/index.php?title=Special:FormEdit/private-marker | HTTP=200 | bytes=123 | UA=private-marker
+2026-12-13 08:59:52 CET | IP=192.0.2.1 | GET /w/index.php?title=Special:FormEdit/private-marker | HTTP=200 | bytes=123 | UA=private-marker
+2026-12-13 08:59:53 CET | IP=192.0.2.2 | GET /w/index.php?title=Special:FormEdit/private-marker | HTTP=429 | bytes=123 | UA=private-marker
+""")
+			details.chmod(0o600)
+			report = collector.collect_incident_reports(archive, now)[1]
+			result = report['windows'][0]['request_details']
+			self.assertEqual(result['status'], 'observed')
+			self.assertEqual(result['scoreboard_modes']['K'], 19)
+			self.assertEqual(result['apache_groups'][0]['modes']['W'], 1)
+			row = result['wikis']['FR']
+			self.assertEqual(row['top_url_requests'], 47)
+			self.assertEqual(row['recognized_internal_excluded'], 6)
+			self.assertEqual(row['top_groups'][0]['special'], 'form-edit')
+			self.assertEqual(row['top_groups'][2]['namespace'], 'property')
+			self.assertTrue(row['top_groups'][2]['pagination'])
+			self.assertEqual(row['top_groups'][3]['action'], 'history')
+			self.assertEqual(row['top_groups'][4]['special'], 'other')
+			self.assertEqual(row['sample_groups'][0]['sample_lines'], 2)
+			self.assertEqual(row['sample_groups'][0]['sample_distinct_ips'], 1)
+			self.assertEqual(row['sample_groups'][1]['http_status'], 429)
+			self.assertNotIn('private-marker', json.dumps(result))
+			self.assertNotIn('private-host', json.dumps(result))
+			self.assertNotIn('192.0.2.', json.dumps(result))
+			details.chmod(0o644)
+			self.assertEqual(collector.collect_incident_reports(archive, now)[1]['windows'][0]['request_details']['status'], 'unavailable')
+			details.unlink()
+			details.symlink_to(path)
+			self.assertEqual(collector.collect_incident_reports(archive, now)[1]['windows'][0]['request_details']['status'], 'unavailable')
+
+
 if __name__ == '__main__':
 	unittest.main(verbosity=2)
