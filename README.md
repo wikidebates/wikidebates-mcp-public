@@ -105,6 +105,22 @@ rotation, truncation and gaps remain possible. Missing measurements
 are null, not zero. Up to 288 nonoverlapping windows per UTC start day
 in 14 private daily slots; page 1 becomes stale after 720 seconds.
 The web reader independently validates aggregates and totals.
+
+New ten-column rows add two independent, exhaustive partitions of the
+matched CPU and count: fixed path/script families (with the subset of
+HTTP 403/418/429 responses) and Apache connection classes. The latter
+use the logged effective client and actual connection peer only to
+distinguish both-loopback, loopback-peer/other-client, non-loopback-peer
+and unknown. No IP, username, URL or raw identity is exported. Neither
+axis is authentication or proof of a particular protection extension.
+FPM %r omits query parameters; index_uri is not proof of an ordinary
+page, and wiki_other_title may contain other namespaces/actions. The
+existing API GET/POST subset must be consistent with the api family.
+Both axes describe the same treatments and must never be added
+together. Legacy nine-column rows remain readable with details absent;
+no retroactive classification is fabricated. Daily report size is
+bounded at 4 MiB; validation rejects inconsistent partition totals.
+
 No new schedule, permissions, source files, origin proof or notification
 changes. Missing or unsafe logs do not block existing collection.
 

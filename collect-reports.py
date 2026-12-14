@@ -1188,16 +1188,21 @@ def refresh_cgroup_reports(directory, snapshot=None):
 # Fixed, local request accounting. Raw log data and identifiers never leave
 # this CLI process. Windows are assigned by PHP completion, not CPU accrual.
 REQUEST_CPU_LIMIT = 8 * 1024 * 1024
-REQUEST_CPU_BYTES = 524288
+REQUEST_CPU_BYTES = 4 * 1024 * 1024
 REQUEST_CPU_WINDOW = 300
 REQUEST_CPU_LAG = 30
 REQUEST_CPU_WIKIS = ('FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHEQUE')
+# Classification is limited to the URI path seen by FPM and script suffixes.
+# In particular, %r does not prove a request is query-free.
+REQUEST_CPU_FAMILIES = ('api', 'rest', 'load', 'wiki_special', 'wiki_property',
+	'wiki_category', 'wiki_other_title', 'index_uri', 'index_other_uri', 'other_php', 'unknown')
+REQUEST_CPU_TRANSPORTS = ('both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown')
 REQUEST_CPU_COUNTS = ('old_format', 'invalid_token', 'no_id', 'ambiguous',
 	'unmatched', 'inconsistent', 'matched', 'other_script')
 REQUEST_ID = rb'[A-Za-z0-9_@-]{16,128}'
 REQUEST_DECIMAL = rb'[0-9]{1,12}(?:\.[0-9]{1,6})?'
-APACHE_REQUEST_RE = re.compile(rb'(' + REQUEST_ID + rb') (\d{15,17}) (\d{15,17}) (\S+) \S+ \S+ ([A-Z]+) (\d{3}) ".*"')
-FPM_REQUEST_RE = re.compile(rb'(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}) (\S+) "([A-Z]+) .*?" (\d{3}) (' + REQUEST_DECIMAL + rb')ms \d+KB (.+)')
+APACHE_REQUEST_RE = re.compile(rb'(' + REQUEST_ID + rb') (\d{15,17}) (\d{15,17}) (\S+) (\S+) (\S+) ([A-Z]+) (\d{3}) ".*"')
+FPM_REQUEST_RE = re.compile(rb'(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}) (\S+) "([A-Z]+) (.*?)" (\d{3}) (' + REQUEST_DECIMAL + rb')ms \d+KB (.+)')
 FPM_CPU_RE = re.compile(rb'(-|' + REQUEST_ID + rb')\|(' + REQUEST_DECIMAL + rb')')
 REQUEST_MONTHS = (b'Jan', b'Feb', b'Mar', b'Apr', b'May', b'Jun',
 	b'Jul', b'Aug', b'Sep', b'Oct', b'Nov', b'Dec')
@@ -1263,6 +1268,58 @@ def request_wiki(host, scope):
 	return None
 
 
+def request_cpu_family(uri, script):
+	"""Fixed path/script labels; never return a URL, title or query value."""
+	if script.endswith(b'/api.php'):
+		return 0
+	if script.endswith(b'/rest.php'):
+		return 1
+	if script.endswith(b'/load.php'):
+		return 2
+	if not script.endswith(b'/index.php'):
+		return 9
+	if len(uri) > 8192 or not uri.startswith(b'/') or uri.startswith(b'//') or any(c < 32 or c == 127 for c in uri):
+		return 10
+	try:
+		# Deliberately discard any query rather than treat absent %q as evidence.
+		path = urllib.parse.unquote(urllib.parse.urlsplit(uri.decode('utf-8')).path, errors='strict')
+	except (ValueError, UnicodeError):
+		return 10
+	if path in ('/w/index.php', '/index.php'):
+		return 7
+	if not path.startswith('/wiki/'):
+		return 8
+	title = path[6:]
+	if not title:
+		return 10
+	prefix = detail_alias(title.split(':', 1)[0]) if ':' in title else ''
+	if prefix in ('special', 'spécial', 'especial', 'speciale', 'spezial'):
+		return 3
+	if prefix in ('attribut', 'property', 'attributo', 'propiedad', 'propriedade', 'eigenschaft'):
+		return 4
+	if prefix in ('catégorie', 'category', 'categoría', 'categoria', 'kategorie'):
+		return 5
+	# Not a proof of an ordinary article: unknown namespaces and query actions
+	# can be present in this group.
+	return 6
+
+
+def request_cpu_transport(client, peer):
+	"""Connection evidence only. Even loopback is not a trusted user."""
+	def loopback(raw):
+		if not 1 <= len(raw) <= 64 or b'%' in raw:
+			raise ValueError('invalid address')
+		address = ipaddress.ip_address(raw.decode('ascii'))
+		if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+			address = address.ipv4_mapped
+		return address.is_loopback
+	try:
+		peer_local, client_local = loopback(peer), loopback(client)
+	except (ValueError, UnicodeError):
+		return 3
+	return (0 if client_local else 1) if peer_local else 2
+
+
 def project_request_cpu(apache_log, fpm_log, start, end, now):
 	"""Join unique IDs only within the bounded inputs; never infer origin."""
 	ap_lines, ap_bytes, ap_truncated = apache_log
@@ -1274,7 +1331,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if not match:
 			ap_invalid += 1
 			continue
-		rid, began, finished, host, method, status = match.groups()
+		rid, began, finished, host, client, peer, method, status = match.groups()
 		began, finished = int(began), int(finished)
 		if began > finished or finished > (now + 5) * 1000000:
 			ap_invalid += 1
@@ -1283,7 +1340,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if rid in apache:
 			duplicates.add(rid)
 		else:
-			apache[rid] = (finished, host.lower(), method, status)
+			apache[rid] = (finished, host.lower(), method, status, request_cpu_transport(client, peer))
 
 	fpm_times, rows, fpm_ids = [], [], set()
 	fpm_invalid = 0
@@ -1293,7 +1350,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if not match:
 			fpm_invalid += 1
 			continue
-		stamp, token, method, status, duration, script = match.groups()
+		stamp, token, method, uri, status, duration, script = match.groups()
 		try:
 			at = request_fpm_stamp(stamp)
 			if not 0 <= at <= now + 5:
@@ -1318,13 +1375,14 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if start <= at < end:
 			scope = ('farm' if b'/farm.wikidebates.org/' in script else
 				'militotheque' if b'/militotheque.org/' in script else 'other')
-			rows.append((at, scope, token == b'-', rid, cpu, method, status, script.endswith(b'/api.php')))
+			rows.append((at, scope, token == b'-', rid, cpu, method, status, request_cpu_family(uri, script)))
 
 	counts = [0] * len(REQUEST_CPU_COUNTS)
 	groups = {}
+	families, transports = {}, {}
 	total_cpu, matched_cpu, other_cpu = None, None, None
 	other_measured = 0
-	for at, scope, legacy, rid, cpu, method, status, api in rows:
+	for at, scope, legacy, rid, cpu, method, status, family in rows:
 		if scope == 'other':
 			counts[7] += 1
 			if cpu is not None:
@@ -1345,7 +1403,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		elif rid not in apache:
 			counts[4] += 1
 		else:
-			finished, host, ap_method, ap_status = apache[rid]
+			finished, host, ap_method, ap_status, transport = apache[rid]
 			wiki = request_wiki(host, scope)
 			if wiki is None or method != ap_method or status != ap_status or abs(finished - at * 1000000) > 3000000:
 				counts[5] += 1
@@ -1355,15 +1413,25 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 			group = groups.setdefault(wiki, [wiki, 0, 0, 0, 0, 0, 0])
 			group[1] += 1
 			group[2] += cpu
-			if api and method in (b'GET', b'POST'):
+			if family == 0 and method in (b'GET', b'POST'):
 				index = 3 if method == b'GET' else 5
 				group[index] += 1
 				group[index + 1] += cpu
+			route = families.setdefault((wiki, family), [wiki, family, 0, 0, 0, 0])
+			route[2] += 1
+			route[3] += cpu
+			if status in (b'403', b'418', b'429'):
+				route[4] += 1
+				route[5] += cpu
+			connection = transports.setdefault((wiki, transport), [wiki, transport, 0, 0])
+			connection[2] += 1
+			connection[3] += cpu
 	ap_meta = request_source_meta(ap_bytes, ap_truncated, ap_times, ap_invalid, len(ap_lines))
 	fpm_meta = request_source_meta(fpm_bytes, fpm_truncated, fpm_times, fpm_invalid, len(fpm_lines))
 	return [start, end, now, 'bracketed' if request_sources_bracket(start, end, ap_meta, fpm_meta) else 'partial',
 		ap_meta, fpm_meta, counts, [total_cpu, matched_cpu, other_cpu, other_measured],
-		[groups[k] for k in sorted(groups)]]
+		[groups[k] for k in sorted(groups)],
+		[[families[k] for k in sorted(families)], [transports[k] for k in sorted(transports)]]]
 
 
 def request_count(value):
@@ -1380,10 +1448,51 @@ def request_source_valid(source, now):
 			or (cgroup_int(first) and cgroup_int(last) and first <= last <= now + 5 and invalid < lines)))
 
 
-def request_cpu_row_valid(row, day, now):
-	if not isinstance(row, list) or len(row) != 9:
+def request_cpu_details_valid(details, groups):
+	if not isinstance(details, list) or len(details) != 2:
 		return False
-	start, end, captured, coverage, apache, fpm, counts, cpu, groups = row
+	# Both axes are independent partitions of the SAME matched treatments.
+	totals = {group[0]: (group[1], group[2]) for group in groups}
+	api_minimum = {group[0]: (group[3] + group[5], group[4] + group[6]) for group in groups}
+	for axis, categories, width in ((details[0], REQUEST_CPU_FAMILIES, 6), (details[1], REQUEST_CPU_TRANSPORTS, 4)):
+		if not isinstance(axis, list) or len(axis) > len(REQUEST_CPU_WIKIS) * len(categories):
+			return False
+		sums = {wiki: [0, 0] for wiki in totals}
+		api = {}
+		last = (-1, -1)
+		for entry in axis:
+			if not isinstance(entry, list) or len(entry) != width:
+				return False
+			wiki, category, count, used = entry[:4]
+			if (not request_count(wiki) or wiki not in totals or not request_count(category)
+					or category >= len(categories) or (wiki, category) <= last
+					or not request_count(count) or count == 0 or not cgroup_int(used)):
+				return False
+			if width == 6:
+				refused, refused_cpu = entry[4:]
+				if (not request_count(refused) or refused > count or not cgroup_int(refused_cpu)
+						or refused_cpu > used or (refused == 0 and refused_cpu != 0)):
+					return False
+				if category == 0:
+					api[wiki] = (count, used)
+			last = (wiki, category)
+			sums[wiki][0] += count
+			sums[wiki][1] += used
+			if sums[wiki][0] > totals[wiki][0] or sums[wiki][1] > totals[wiki][1]:
+				return False
+		if any(tuple(sums[wiki]) != total for wiki, total in totals.items()):
+			return False
+		if width == 6 and any(api.get(wiki, (0, 0))[0] < minimum[0] or api.get(wiki, (0, 0))[1] < minimum[1]
+				for wiki, minimum in api_minimum.items()):
+			return False
+	return True
+
+
+def request_cpu_row_valid(row, day, now):
+	# Keep legacy nine-column rows intact. Absence of detail is not zero.
+	if not isinstance(row, list) or len(row) not in (9, 10):
+		return False
+	start, end, captured, coverage, apache, fpm, counts, cpu, groups = row[:9]
 	if (not all(map(cgroup_int, (start, end, captured))) or not day <= start < day + 86400
 			or start % REQUEST_CPU_WINDOW or end != start + REQUEST_CPU_WINDOW
 			or not end + REQUEST_CPU_LAG <= captured < end + REQUEST_CPU_LAG + REQUEST_CPU_WINDOW
@@ -1411,7 +1520,8 @@ def request_cpu_row_valid(row, day, now):
 				or (get == 0 and get_cpu != 0) or (post == 0 and post_cpu != 0)):
 			return False
 		last, n, used = wiki, n + count, used + value
-	return n == counts[6] and used == (cpu[1] or 0)
+	return (n == counts[6] and used == (cpu[1] or 0)
+		and (len(row) == 9 or request_cpu_details_valid(row[9], groups)))
 
 
 def refresh_request_cpu_reports(directory, now):

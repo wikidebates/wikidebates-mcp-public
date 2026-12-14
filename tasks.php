@@ -25,7 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
-		'request_cpu_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded local Apache and FPM request-ID joins, CPU estimates by wiki and API GET/POST in nonoverlapping completion windows (UTC start day, pages 1–10). Not authenticated origin or exhaustive coverage.', 'paginated' => true ],
+		'request_cpu_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded local Apache and FPM request-ID joins, CPU estimates by wiki, path family, connection class and API GET/POST in nonoverlapping completion windows (UTC start day, pages 1–10). Not authenticated origin or exhaustive coverage.', 'paginated' => true ],
 		'cgroup_cpu_intervals' => [ 'scopes' => [ 'all' ], 'description' => 'Cumulative CPU accounting differences across existing collection ticks, by UTC end day (pages 1–10). Fixed nested cgroup roles; not origin or notification decisions.', 'paginated' => true ],
 		'internal_workload_observations' => [ 'scopes' => [ 'all' ], 'description' => 'Passive CPU samples by UTC day (page 1 today, through page 10); compact rows with column labels and coverage. Not continuous monitoring or attribution.', 'paginated' => true ],
 		'fpm_collector_sources' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded source fingerprints of the FPM monitoring collector and optional workload modules; not proof of execution or activation.' ],
@@ -38,7 +38,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 10, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 11, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -945,6 +945,67 @@ function cgroupCpuIntervals( string $directory, int $page, int $now ): array {
 	] + $missing;
 }
 
+/** Independent fixed-shape validation of both partitions of matched request CPU. */
+function validRequestCpuDetails( mixed $details, array $groups ): bool {
+	$list = static fn ( $v, int $n ): bool => is_array( $v ) && array_is_list( $v ) && count( $v ) === $n;
+	$count = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 200000;
+	$number = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 9007199254740991;
+	if ( !$list( $details, 2 ) ) {
+		return false;
+	}
+	$totals = $apiMinimum = [];
+	foreach ( $groups as $g ) {
+		$totals[$g[0]] = [ $g[1], $g[2] ];
+		$apiMinimum[$g[0]] = [ $g[3] + $g[5], $g[4] + $g[6] ];
+	}
+	foreach ( [ [ $details[0], 11, 6 ], [ $details[1], 4, 4 ] ] as [ $axis, $categories, $width ] ) {
+		if ( !is_array( $axis ) || !array_is_list( $axis ) || count( $axis ) > 9 * $categories ) {
+			return false;
+		}
+		$sums = array_fill_keys( array_keys( $totals ), [ 0, 0 ] );
+		$last = -1;
+		$api = [];
+		foreach ( $axis as $entry ) {
+			if ( !$list( $entry, $width ) ) {
+				return false;
+			}
+			[ $wiki, $category, $n, $used ] = $entry;
+			if ( !$count( $wiki ) || !isset( $totals[$wiki] ) || !$count( $category ) || $category >= $categories ||
+				$wiki * $categories + $category <= $last || !$count( $n ) || $n === 0 || !$number( $used ) ) {
+				return false;
+			}
+			if ( $width === 6 ) {
+				[ , , , , $refused, $refusedCpu ] = $entry;
+				if ( !$count( $refused ) || $refused > $n || !$number( $refusedCpu ) || $refusedCpu > $used ||
+					( $refused === 0 && $refusedCpu !== 0 ) ) {
+					return false;
+				}
+				if ( $category === 0 ) {
+					$api[$wiki] = [ $n, $used ];
+				}
+			}
+			$last = $wiki * $categories + $category;
+			$sums[$wiki][0] += $n;
+			$sums[$wiki][1] += $used;
+			if ( $sums[$wiki][0] > $totals[$wiki][0] || $sums[$wiki][1] > $totals[$wiki][1] ) {
+				return false;
+			}
+		}
+		if ( $sums !== $totals ) {
+			return false;
+		}
+		if ( $width === 6 ) {
+			foreach ( $apiMinimum as $wiki => $min ) {
+				$value = $api[$wiki] ?? [ 0, 0 ];
+				if ( $value[0] < $min[0] || $value[1] < $min[1] ) {
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
 /** Read normalized aggregates only; raw logs and request identifiers stay in CLI memory. */
 function requestCpuWindows( string $directory, int $page, int $now ): array {
 	if ( $page < 1 || $page > 10 ) {
@@ -953,7 +1014,7 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 	$day = intdiv( $now, 86400 ) * 86400 - ( $page - 1 ) * 86400;
 	$missing = [ 'status' => 'unavailable', 'day_utc' => gmdate( 'Y-m-d', $day ), 'windows' => [],
 		'attribution' => 'not_established', 'notification_policy' => 'unchanged' ];
-	$record = readPrivateReport( $directory, 'request-cpu-' . ( intdiv( $day, 86400 ) % 14 ) . '.json', 524288 );
+	$record = readPrivateReport( $directory, 'request-cpu-' . ( intdiv( $day, 86400 ) % 14 ) . '.json', 4 * 1024 * 1024 );
 	if ( !is_array( $record ) || ( $record['schema'] ?? null ) !== 1 || ( $record['day'] ?? null ) !== $day ||
 		!is_array( $record['windows'] ?? null ) || !array_is_list( $record['windows'] ) || count( $record['windows'] ) > 288 ) {
 		return $missing;
@@ -971,7 +1032,7 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 	$safe = [];
 	$last = null;
 	foreach ( $record['windows'] as $row ) {
-		if ( !$list( $row, 9 ) ) {
+		if ( !$list( $row, 9 ) && !$list( $row, 10 ) ) {
 			return $missing;
 		}
 		[ $start, $end, $captured, $coverage, $ap, $fpm, $counts, $cpu, $groups ] = $row;
@@ -1020,7 +1081,8 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 			$n += $total;
 			$used += $value;
 		}
-		if ( $n !== $counts[6] || $used !== ( $cpu[1] ?? 0 ) ) {
+		if ( $n !== $counts[6] || $used !== ( $cpu[1] ?? 0 ) ||
+			( count( $row ) === 10 && !validRequestCpuDetails( $row[9], $groups ) ) ) {
 			return $missing;
 		}
 		$safe[] = $row;
@@ -1033,12 +1095,19 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 	return [
 		'status' => $page === 1 ? ( $age > 720 ? 'stale' : 'observed' ) : 'historical',
 		'day_utc' => $missing['day_utc'], 'latest_end_age_seconds' => $age, 'window_count' => count( $safe ), 'windows' => $safe,
-		'columns' => [ 'start_at', 'end_at', 'captured_at', 'coverage', 'apache', 'fpm', 'counts', 'cpu', 'groups' ],
+		'columns' => [ 'start_at', 'end_at', 'captured_at', 'coverage', 'apache', 'fpm', 'counts', 'cpu', 'groups', 'details_optional' ],
 		'source_columns' => [ 'bytes_read', 'tail_truncated', 'first_at', 'last_at', 'unparsed', 'lines' ],
 		'count_order' => [ 'old_format', 'invalid_token', 'no_id', 'ambiguous', 'unmatched', 'inconsistent', 'matched', 'other_script' ],
 		'cpu_columns' => [ 'scoped_measured_usec', 'matched_usec', 'other_script_measured_usec', 'other_script_measured_count' ],
 		'wiki_order' => $wikis,
 		'group_columns' => [ 'wiki_index', 'matched', 'cpu_usec', 'api_get', 'api_get_cpu_usec', 'api_post', 'api_post_cpu_usec' ],
+		'detail_axes' => [ 'path_families', 'connection_classes' ],
+		'family_order' => [ 'api', 'rest', 'load', 'wiki_special', 'wiki_property', 'wiki_category',
+			'wiki_other_title', 'index_uri', 'index_other_uri', 'other_php', 'unknown' ],
+		'family_columns' => [ 'wiki_index', 'family_index', 'matched', 'cpu_usec', 'http_403_418_429_count', 'http_403_418_429_cpu_usec' ],
+		'connection_order' => [ 'both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown' ],
+		'connection_columns' => [ 'wiki_index', 'connection_index', 'matched', 'cpu_usec' ],
+		'detail_note' => 'Legacy nine-column rows have no details. Both axes partition the same matched requests; never sum across axes. FPM URI path and script only, no query parameters or POST body; index_uri may include special pages. wiki_other_title is not proof of an ordinary article. HTTP codes are not proof of a particular extension or fast rejection. Connection classes are not authentication, and a non-loopback peer is not proof of a visitor.',
 		'note' => 'Bounded active-log tails only. Bracketed means parsed timestamps span the window, not complete coverage. Gaps, rotations, late writes, duplicates outside tails and unmatched requests are possible. CPU estimate is duration times CPU percent; full request CPU assigned to its completion window, not CPU consumed only during that interval. API groups use script path, not actions. No authenticated origin or suppression.'
 	] + $missing;
 }

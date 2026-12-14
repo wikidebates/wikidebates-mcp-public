@@ -629,6 +629,22 @@ function checkTaskFixtures(): void {
 			$writeReq( array_replace( $req, [ 'windows' => $bad ] ) );
 			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'malformed request CPU history refused' );
 		}
+		$detailRow = [ ...$reqRow, [ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ] ] ] ];
+		$writeReq( array_replace( $req, [ 'windows' => [ $detailRow ] ] ) );
+		$actual = requestCpuWindows( $reports, $reqPage, $now );
+		check( $actual['windows'] === [ $detailRow ] && count( $actual['family_order'] ) === 11 &&
+			count( $actual['connection_order'] ) === 4 && $actual['attribution'] === 'not_established',
+			'request CPU detail partitions exposed without attribution' );
+		foreach ( [
+			[ [], [ [ 0, 2, 2, 200000 ] ] ],
+			[ [ [ 0, 0, 2, 200000, 0, 1 ] ], [ [ 0, 2, 2, 200000 ] ] ],
+			[ [ [ 0, 3, 2, 200000, 0, 0 ] ], [ [ 0, 2, 2, 200000 ] ] ],
+			[ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 4, 2, 200000 ] ] ],
+			[ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ], [ 0, 2, 2, 200000 ] ] ]
+		] as $bad ) {
+			$writeReq( array_replace( $req, [ 'windows' => [ array_replace( $detailRow, [ 9 => $bad ] ) ] ] ) );
+			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent CPU detail partition refused' );
+		}
 		$writeReq( $req );
 		if ( $reqPage === 1 && $reqEnd + 721 < $day + 86400 ) {
 			check( requestCpuWindows( $reports, 1, $reqEnd + 721 )['status'] === 'stale', 'request CPU freshness' );
