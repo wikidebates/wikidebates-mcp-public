@@ -528,6 +528,40 @@ function checkTaskFixtures(): void {
 		symlink( $root . '/private.php', $monitorPath );
 		check( fpmCollectorSources( $reports, $now )['status'] === 'unavailable', 'linked monitor report refused' );
 
+		$day = intdiv( $now, 86400 ) * 86400;
+		$workPath = $reports . '/workload-' . ( intdiv( $day, 86400 ) % 14 ) . '.json';
+		$group = array_fill( 0, 10, [ 0, 0, null ] );
+		$group[0] = [ 1, 1, 0.75 ];
+		$scan = [ 1, 1, 0, 0, false, false ];
+		$workRow = [ $now - 1, $now, 1.02, [ 12, 1 ], $group, $scan, $scan, [ 0, 0, 0, 0 ] ];
+		$work = [ 'schema' => 1, 'day' => $day, 'limited' => false, 'samples' => [ $workRow ], 'raw' => 'secret-workload' ];
+		$writeWork = static function ( array $data ) use ( $workPath ): void {
+			file_put_contents( $workPath, json_encode( $data, JSON_THROW_ON_ERROR ) );
+			chmod( $workPath, 0600 );
+		};
+		$writeWork( $work );
+		$actual = executeTask( 'internal_workload_observations', 'all', 1, static fn () => [], $farm, $reports, $now )['data'];
+		check( $actual['status'] === 'observed' && $actual['samples'] === [ $workRow ] &&
+			$actual['attribution'] === 'not_established' && $actual['notification_policy'] === 'unchanged' &&
+			!str_contains( json_encode( $actual ), 'secret-workload' ), 'workload samples projected without raw keys' );
+		check( internalWorkloadObservations( $reports, 1, $now + 421 )['status'] === 'stale',
+			'old sample remains stale regardless of report read time' );
+		foreach ( [ [ 'day' => $day - 86400 ], [ 'samples' => [ $workRow, $workRow ] ],
+			[ 'samples' => [ array_replace( $workRow, [ 3 => [ 1, 2 ] ] ) ] ],
+			[ 'samples' => [ array_replace( $workRow, [ 4 => array_replace( $group, [ 0 => [ 1, 0, 0.75 ] ] ) ] ) ] ],
+			[ 'samples' => [ array_replace( $workRow, [ 7 => [ 0, 0, 0, 'secret-workload' ] ] ) ] ] ] as $bad ) {
+			$writeWork( array_replace( $work, $bad ) );
+			check( internalWorkloadObservations( $reports, 1, $now )['status'] === 'unavailable', 'bad workload history refused' );
+		}
+		$writeWork( $work );
+		check( internalWorkloadObservations( $reports, 2, $now + 86400 )['status'] === 'historical',
+			'workload UTC day remains accessible after midnight' );
+		chmod( $workPath, 0644 );
+		check( internalWorkloadObservations( $reports, 1, $now )['status'] === 'unavailable', 'nonprivate workload report refused' );
+		unlink( $workPath );
+		symlink( $root . '/private.php', $workPath );
+		check( internalWorkloadObservations( $reports, 1, $now )['status'] === 'unavailable', 'linked workload report refused' );
+
 		chmod( $incidentPath, 0644 );
 		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'nonprivate incident report refused' );
 		unlink( $incidentPath );
