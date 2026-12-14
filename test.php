@@ -659,6 +659,32 @@ function checkTaskFixtures(): void {
 			$writeReq( array_replace( $req, [ 'windows' => [ $bad ] ] ) );
 			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent original route partition refused' );
 		}
+		$accountRow = $detailRow;
+		$accountRow[9][] = [ [ 0, 1, 2, 200000 ] ];
+		$accountRow[] = [ 'observed', [ 120, 2, 0, 0 ], 1, [ [ 0, 1, 100000 ] ] ];
+		$writeReq( array_replace( $req, [ 'windows' => [ $accountRow ] ] ) );
+		$actual = requestCpuWindows( $reports, $reqPage, $now );
+		check( $actual['windows'] === [ $accountRow ] && $actual['attribution'] === 'not_established' &&
+			$actual['notification_policy'] === 'unchanged', 'technical API positive subset only' );
+		foreach ( [
+			[ 'observed', [ 120, 2, 0, 0 ], 0, [ [ 0, 3, 100000 ] ] ],
+			[ 'observed', [ 120, 2, 0, 0 ], 0, [ [ 0, 1, 200001 ] ] ],
+			[ 'observed', [ 120, 2, 0, 0 ], 2, [ [ 0, 1, 100000 ] ] ],
+			[ 'observed', [ 120, 2, 1, 0 ], 0, [ [ 0, 1, 100000 ] ] ],
+			[ 'observed', [ 120, 2, 0, 0 ], 0, [ [ 8, 1, 100000 ] ] ],
+			[ 'invalid', [ 120, 2, 0, 1 ], 0, [ [ 0, 1, 100000 ] ] ],
+			[ 'absent', null, 0, [ [ 0, 1, 100000 ] ] ],
+			[ 'unavailable', [ 'secret-request-id' ], 0, [] ]
+		] as $bad ) {
+			$writeReq( array_replace( $req, [ 'windows' => [ array_replace( $accountRow, [ 10 => $bad ] ) ] ] ) );
+			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent technical marker subset refused' );
+		}
+		foreach ( [ [ 'empty', [ 0, 0, 0, 0 ], 0, [] ], [ 'absent', null, 0, [] ],
+			[ 'unavailable', null, 0, [] ], [ 'invalid', [ 120, 2, 0, 1 ], 0, [] ] ] as $unknown ) {
+			$expected = array_replace( $accountRow, [ 10 => $unknown ] );
+			$writeReq( array_replace( $req, [ 'windows' => [ $expected ] ] ) );
+			check( requestCpuWindows( $reports, $reqPage, $now )['windows'] === [ $expected ], 'unknown technical marker evidence retained' );
+		}
 		$writeReq( $req );
 		if ( $reqPage === 1 && $reqEnd + 721 < $day + 86400 ) {
 			check( requestCpuWindows( $reports, 1, $reqEnd + 721 )['status'] === 'stale', 'request CPU freshness' );
