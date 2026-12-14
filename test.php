@@ -1491,11 +1491,18 @@ function checkAdministrationPairIntegration( Config $config, $validator, Closure
 	}
 	check( projectAdministrationPair( [ 'status' => 'rejected', 'activation_authorized' => false ], 'fr', $now )['status'] === 'rejected',
 		'broker refusal retained' );
+	$refused = false;
 	try {
 		new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $path,
 			administrationPairSocket: $path );
-		check( false, 'same socket rejected' );
-	} catch ( RuntimeException ) { check( true, 'same socket rejected' ); }
+	} catch ( RuntimeException ) { $refused = true; }
+	check( $refused, 'same socket rejected' );
+	$fromArray = Config::fromArray( [
+		'enabled' => true, 'issuer' => $config->issuer, 'allowed_subject_sha256' => $config->subjectSha256,
+		'allowed_client_id' => $config->client, 'administration_pair_socket' => $path,
+	] );
+	check( $fromArray?->administrationPairSocket === $path && $fromArray->administrationReadSocket === '',
+		'private configuration enables only the selected paired socket' );
 	check( administrationExchange( '/run/example-admin/no-such.sock', [ 'operation' => 'cache.policy_observation' ] ) === null,
 		'missing paired socket fails closed' );
 	// Real local stream framing, no real broker or production service.
