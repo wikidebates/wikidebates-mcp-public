@@ -24,6 +24,7 @@ function taskCatalog(): array {
 		'cache_policy' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Bounded CLI cache configuration inventory, not FPM or cache generation approval.' ],
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
+		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
 	];
 }
 
@@ -32,7 +33,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 4, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 5, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -54,6 +55,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'maintenance_inventory' => maintenanceInventory( $farm, $scope, $page ),
 			'runtime' => runtimeInventory( $farm ),
 			'deployment_diagnostics' => deploymentDiagnostics(),
+			'incident_windows' => incidentWindows( $reports, $page, $now ),
 			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
@@ -581,16 +583,26 @@ function selectSnapshotFields( string $task, array $report ): array {
 
 /** Read one bounded private file, rejecting symlinks, hardlinks and races. */
 function loadSnapshot( string $directory, string $lang ): ?array {
-	if ( !in_array( $lang, [ 'fr', 'en' ], true ) || @realpath( $directory ) !== $directory ) {
+	if ( !in_array( $lang, [ 'fr', 'en' ], true ) ) {
+		return null;
+	}
+	$value = readPrivateReport( $directory, $lang . '.json', 8192 );
+	return is_array( $value ) && ( $value['schema'] ?? null ) === 1 &&
+		( $value['wiki'] ?? null ) === $lang && is_int( $value['observed_at'] ?? null ) ? $value : null;
+}
+
+/** Internal filenames and size limits only. */
+function readPrivateReport( string $directory, string $filename, int $maximum ): ?array {
+	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
 		return null;
 	}
 	$parent = @lstat( $directory );
-	$path = $directory . '/' . $lang . '.json';
+	$path = $directory . '/' . $filename;
 	$before = @lstat( $path );
 	if ( !$parent || ( $parent['mode'] & 0170777 ) !== 0040700 ||
 		!$before || ( $before['mode'] & 0170777 ) !== 0100600 ||
 		$before['uid'] !== $parent['uid'] || $before['nlink'] !== 1 ||
-		$before['size'] < 2 || $before['size'] > 8192 ) {
+		$before['size'] < 2 || $before['size'] > $maximum ) {
 		return null;
 	}
 	$handle = @fopen( $path, 'rb' );
@@ -604,13 +616,100 @@ function loadSnapshot( string $directory, string $lang ): ?array {
 			$opened['nlink'] !== 1 || $opened['size'] !== $before['size'] ) {
 			return null;
 		}
-		$text = stream_get_contents( $handle, 8193 );
-		$value = is_string( $text ) && strlen( $text ) <= 8192 ? json_decode( $text, true, 12 ) : null;
-		return is_array( $value ) && ( $value['schema'] ?? null ) === 1 &&
-			( $value['wiki'] ?? null ) === $lang && is_int( $value['observed_at'] ?? null ) ? $value : null;
+		$text = stream_get_contents( $handle, $maximum + 1 );
+		$value = is_string( $text ) && strlen( $text ) === $opened['size'] ? json_decode( $text, true, 12 ) : null;
+		return is_array( $value ) ? $value : null;
 	} finally {
 		fclose( $handle );
 	}
+}
+
+/** Fixed UTC calendar day, selected only by the existing page number. */
+function incidentWindows( string $directory, int $page, int $now ): array {
+	if ( $page < 1 || $page > 10 ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	$dayStart = intdiv( $now, 86400 ) * 86400 - ( $page - 1 ) * 86400;
+	$day = gmdate( 'Y-m-d', $dayStart );
+	$missing = [ 'status' => 'unavailable', 'day_utc' => $day, 'windows' => [] ];
+	$record = readPrivateReport( $directory, 'incidents-' . $page . '.json', 2 * 1024 * 1024 );
+	if ( !is_array( $record ) || ( $record['schema'] ?? null ) !== 1 || ( $record['day'] ?? null ) !== $day ||
+		!is_int( $record['collected_at'] ?? null ) || $record['collected_at'] < $dayStart || $record['collected_at'] > $now ||
+		!in_array( $record['status'] ?? null, [ 'observed', 'partial', 'unavailable' ], true ) ||
+		!is_array( $record['windows'] ?? null ) || count( $record['windows'] ) > 300 ) {
+		return $missing;
+	}
+	$wikis = [ 'FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHÈQUE' ];
+	$server = [ 'apacheBusyWorkers', 'apacheIdleWorkers', 'https', 'phpFpmActive',
+		'phpFpmListenQueue', 'phpFpmMaxChildrenReached' ];
+	$traffic = [ 'totalRequests', 'rawTotalRequests', 'uniqueIps', 'dynamicRequests', 'dynamicUniqueIps',
+		'ordinaryPageRequests', 'ordinaryPageFileCacheConfirmedRequests', 'fastRejectedRequests', 'http429Requests',
+		'apiGetRequests', 'apiPostRequests', 'traffic_special', 'traffic_index', 'traffic_api', 'traffic_load' ];
+	$signals = [ 'apache-busy', 'https', 'php-fpm-active', 'php-fpm-queue', 'php-fpm-max-children-increase' ];
+	$sites = [ 'Ferme Wikidebates (wikis non distinguables)', 'Militotheque', 'Hyperdebat', 'Autre' ];
+	$endpoints = [ '/w/api.php', '/w/index.php', '/w/load.php', 'Autre PHP' ];
+	$windows = [];
+	$invalid = false;
+	$count = static fn ( $value ) => is_int( $value ) && $value >= 0 && $value <= 9007199254740991 ? $value : null;
+	$counts = static function ( $row, array $keys ) use ( $count ): array {
+		$result = [];
+		if ( is_array( $row ) ) {
+			foreach ( $keys as $key ) {
+				if ( array_key_exists( $key, $row ) ) {
+					$result[$key] = $count( $row[$key] );
+				}
+			}
+		}
+		return $result;
+	};
+	foreach ( $record['status'] === 'unavailable' ? [] : $record['windows'] as $row ) {
+		if ( !is_array( $row ) || !is_int( $row['at'] ?? null ) || $row['at'] < $dayStart ||
+			$row['at'] >= $dayStart + 86400 || $row['at'] > $record['collected_at'] ||
+			!is_int( $row['minutes'] ?? null ) || $row['minutes'] < 1 || $row['minutes'] > 1440 ||
+			!is_bool( $row['pressure_active'] ?? null ) || !is_bool( $row['recent_saturation'] ?? null ) ||
+			( !$row['pressure_active'] && !$row['recent_saturation'] ) ) {
+			$invalid = true;
+			continue;
+		}
+		$safe = [ 'at' => $row['at'], 'minutes' => $row['minutes'],
+			'pressure_active' => $row['pressure_active'], 'recent_saturation' => $row['recent_saturation'],
+			'signals' => array_values( array_filter( $signals, static fn ( $name ) =>
+				is_array( $row['signals'] ?? null ) && in_array( $name, $row['signals'], true ) ) ),
+			'server' => $counts( $row['server'] ?? null, $server ), 'wikis' => [],
+			'apache_active_wikis' => $counts( $row['apache_active_wikis'] ?? null, $wikis ), 'fpm' => null ];
+		foreach ( $wikis as $wiki ) {
+			$source = is_array( $row['wikis'] ?? null ) ? ( $row['wikis'][$wiki] ?? null ) : null;
+			if ( is_array( $source ) ) {
+				$safe['wikis'][$wiki] = $counts( $source, $traffic );
+			}
+		}
+		$probe = $row['fpm'] ?? null;
+		if ( is_array( $probe ) ) {
+			$fpm = $counts( $probe, [ 'completed', 'over_3000ms', 'p95_ms', 'end_at' ] );
+			foreach ( [ 'access_source' => [ 'ok', 'truncated', 'unavailable' ],
+				'access_state' => [ 'recent', 'no_recent_entries', 'empty', 'partial_format', 'unavailable' ] ] as $key => $valid ) {
+				$fpm[$key] = in_array( $probe[$key] ?? null, $valid, true ) ? $probe[$key] : null;
+			}
+			$fpm['slow_groups'] = [];
+			foreach ( array_slice( is_array( $probe['slow_groups'] ?? null ) ? $probe['slow_groups'] : [], 0, 3 ) as $group ) {
+				if ( is_array( $group ) && in_array( $group['site'] ?? null, $sites, true ) &&
+					in_array( $group['endpoint'] ?? null, $endpoints, true ) ) {
+					$fpm['slow_groups'][] = [ 'site' => $group['site'], 'endpoint' => $group['endpoint'] ] +
+						$counts( $group, [ 'count', 'max_ms' ] );
+				}
+			}
+			$safe['fpm'] = $fpm;
+		}
+		$windows[] = $safe;
+	}
+	usort( $windows, static fn ( $a, $b ) => $a['at'] <=> $b['at'] );
+	$age = $now - $record['collected_at'];
+	$status = $invalid && $record['status'] === 'observed' ? 'partial' : $record['status'];
+	return [ 'status' => $age > 900 ? 'stale' : $status, 'collection_status' => $status,
+		'day_utc' => $day, 'collected_at' => $record['collected_at'], 'age_seconds' => $age,
+		'snapshots' => $count( $record['snapshots'] ?? null ), 'scan_invalid' => $count( $record['scan_invalid'] ?? null ),
+		'scan_limited' => ( $record['scan_limited'] ?? null ) === true, 'windows' => $windows,
+		'note' => 'Archived alert/update observations only; missing or omitted wiki data is not zero traffic. No identities, full URLs, raw logs or incident IDs. Windows can overlap; coincidence is not causation. Scan diagnostics cover all ten days.' ];
 }
 
 function snapshotTask( string $task, string $scope, string $farm, string $directory, int $now ): array {

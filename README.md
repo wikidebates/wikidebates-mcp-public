@@ -22,6 +22,10 @@ The bounded `cache_status` diagnostic reports counts for up to five allowlisted 
 
 The `cache_policy` diagnostic reports two independent, strictly typed Reading configuration flags, `reading_fragments` and `reading_shared_requested`. Missing or malformed values are null rather than false. These CLI observations are not proof of effective HTTP admission, PHP-FPM parity, source provenance, producer drain or authorization to enable durable replay. The collector does not request cache generation, retries, purges or policy changes.
 
+### Incident windows
+
+The read-only `incident_windows` task uses the existing `wikidebates_execute` schema: scope `all`, page 1 for the current UTC calendar day, page 2 for yesterday, through page 10. The account-owned CLI collector reads only bounded, private `incident-…-alert.json` and `incident-…-update.json` archives in the fixed incident cache under the operating-system account's home. It publishes only allowlisted aggregate fields into the existing private report directory, at most once per five minutes. It never reads text diagnostics, request identities, URLs, credentials or command arguments. The web service re-projects those reports and never scans the archive or launches a process. Missing, partial, stale and scan-limited observations are explicit; overlapping windows and traffic coincidences do not establish causality. A result containing no pressure windows is not proof of uninterrupted availability. No new schedule, authentication scope, dependency, private profile or deployment permission is required.
+
 ## Test locally
 
 Requires PHP 8.4, Composer, Python 3 and Git. The tests use fictional identity and filesystem fixtures; they do not need a live endpoint or real tokens.

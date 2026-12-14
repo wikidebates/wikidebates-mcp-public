@@ -434,6 +434,38 @@ function checkTaskFixtures(): void {
 		symlink( $root . '/private.php', $reports . '/fr.json' );
 		check( loadSnapshot( $reports, 'fr' ) === null, 'snapshot symlink rejected' );
 		check( loadSnapshot( $reports, '../private' ) === null, 'snapshot scope traversal rejected' );
+
+		$now = 1797238800;
+		$at = $now - 86400;
+		$incident = [ 'schema' => 1, 'day' => gmdate( 'Y-m-d', $at ), 'collected_at' => $now,
+			'status' => 'observed', 'snapshots' => 3, 'scan_invalid' => 0, 'scan_limited' => false,
+			'windows' => [ [ 'at' => $at, 'minutes' => 5, 'pressure_active' => true, 'recent_saturation' => false,
+				'signals' => [ 'php-fpm-active', 'private-marker' ],
+				'server' => [ 'phpFpmActive' => 20, 'secret' => 'private-marker' ],
+				'wikis' => [ 'FR' => [ 'dynamicRequests' => 99, 'url' => 'private-marker' ], 'private-marker' => [ 'uniqueIps' => 2 ] ],
+				'fpm' => [ 'completed' => 0, 'access_source' => 'truncated', 'access_state' => 'partial_format',
+					'slow_groups' => [ [ 'site' => 'Autre', 'endpoint' => 'Autre PHP', 'count' => 1, 'private' => 'private-marker' ],
+						[ 'site' => 'private-marker', 'endpoint' => 'Autre PHP' ] ] ] ] ] ];
+		$incidentPath = $reports . '/incidents-2.json';
+		file_put_contents( $incidentPath, json_encode( $incident ) );
+		chmod( $incidentPath, 0600 );
+		$call = executeTask( 'incident_windows', 'all', 2, static fn () => [], $farm, $reports, $now );
+		$day = $call['data'];
+		check( $day['status'] === 'observed' && $day['windows'][0]['wikis']['FR']['dynamicRequests'] === 99 &&
+			$day['windows'][0]['fpm']['access_source'] === 'truncated' &&
+			count( $day['windows'][0]['fpm']['slow_groups'] ) === 1 &&
+			!str_contains( json_encode( $call ), 'private-marker' ), 'incident windows only expose allowlisted aggregates' );
+		check( incidentWindows( $reports, 2, $now + 901 )['status'] === 'stale', 'incident report freshness' );
+		check( incidentWindows( $reports, 2, $now - 1 )['status'] === 'unavailable', 'future collection refused' );
+		check( executeTask( 'incident_windows', 'fr', 2, static fn () => [], $farm, $reports, $now )['status'] === 'invalid_request',
+			'incident task rejects unsupported scope' );
+		check( incidentWindows( $reports, 11, $now )['status'] === 'invalid_request', 'incident task rejects out of range page' );
+		chmod( $incidentPath, 0644 );
+		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'nonprivate incident report refused' );
+		unlink( $incidentPath );
+		symlink( $root . '/private.php', $incidentPath );
+		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'incident symlink refused' );
+
 	} finally {
 		$iterator = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( $root, \FilesystemIterator::SKIP_DOTS ),
 			\RecursiveIteratorIterator::CHILD_FIRST );

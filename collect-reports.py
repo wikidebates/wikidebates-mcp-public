@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Publish two fixed, aggregate, deployment-bound reports. CLI only."""
+import datetime
 import fcntl
 from functools import partial
 import json
@@ -255,16 +256,202 @@ def normalize(raw, lang, start, now, heads):
 		'core_head': heads[1], 'sections': sections}
 
 
+# Fixed diagnostic projection. Archives remain private; no raw lines, identities,
+# arbitrary paths, URLs or request values enter the report.
+INCIDENT_NAME = re.compile(r'incident-(?P<id>[0-9]{14}-[a-f0-9]{12})-(?P<stamp>[0-9]{14})-[a-f0-9]{8}-(?P<event>alert|update)\.json')
+INCIDENT_WIKIS = ('FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHÈQUE')
+INCIDENT_SERVER = ('apacheBusyWorkers', 'apacheIdleWorkers', 'https', 'phpFpmActive',
+	'phpFpmListenQueue', 'phpFpmMaxChildrenReached')
+INCIDENT_TRAFFIC = ('totalRequests', 'rawTotalRequests', 'uniqueIps', 'dynamicRequests',
+	'dynamicUniqueIps', 'ordinaryPageRequests', 'ordinaryPageFileCacheConfirmedRequests',
+	'fastRejectedRequests', 'http429Requests', 'apiGetRequests', 'apiPostRequests',
+	'traffic_special', 'traffic_index', 'traffic_api', 'traffic_load')
+INCIDENT_SIGNALS = ('apache-busy', 'https', 'php-fpm-active', 'php-fpm-queue',
+	'php-fpm-max-children-increase')
+INCIDENT_SITES = ('Ferme Wikidebates (wikis non distinguables)', 'Militotheque', 'Hyperdebat', 'Autre')
+INCIDENT_ENDPOINTS = ('/w/api.php', '/w/index.php', '/w/load.php', 'Autre PHP')
+INCIDENT_ACCESS_STATES = ('recent', 'no_recent_entries', 'empty', 'partial_format', 'unavailable')
+INCIDENT_SOURCES = ('ok', 'truncated', 'unavailable')
+INCIDENT_DAYS = 10
+INCIDENT_WINDOW_LIMIT = 300
+INCIDENT_REPORT_LIMIT = 2 * 1024 * 1024
+INCIDENT_FILE_LIMIT = 128 * 1024
+INCIDENT_SCAN_BYTES = 32 * 1024 * 1024
+INCIDENT_SCAN_ENTRIES = 20000
+INCIDENT_REFRESH = 300
+
+
+def incident_count(value):
+	return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+
+def incident_counts(row, fields):
+	return {key: incident_count(row.get(key)) for key in fields} if isinstance(row, dict) else {}
+
+
+def incident_ms(value):
+	return int(value) if type(value) in (float, int) and 0 <= value <= 86400000 else None
+
+
+def incident_time(value):
+	if type(value) is not str or len(value) > 40:
+		raise ValueError('invalid incident timestamp')
+	stamp = datetime.datetime.fromisoformat(value)
+	if stamp.tzinfo is None:
+		raise ValueError('incident timestamp requires timezone')
+	return int(stamp.timestamp())
+
+
+def project_incident(raw, match, now):
+	if (not isinstance(raw, dict) or type(raw.get('schema')) is not int or raw['schema'] != 1
+			or raw.get('event') != match['event'] or raw.get('incident_id') != match['id']):
+		raise ValueError('invalid incident identity')
+	at = incident_time(raw.get('observed_utc'))
+	minutes = raw.get('window_minutes')
+	if at > now or type(minutes) is not int or not 1 <= minutes <= 1440 or type(raw.get('pressure_active')) is not bool:
+		raise ValueError('invalid incident window')
+	issues = raw.get('issues')
+	if not isinstance(issues, list) or len(issues) > 10000:
+		raise ValueError('invalid incident issues')
+	signals = [name for name in INCIDENT_SIGNALS if any(isinstance(i, dict) and i.get('type') == name for i in issues)]
+	recent = 'php-fpm-max-children-increase' in signals
+	if not raw['pressure_active'] and not recent:
+		return at, None
+	wikis = raw.get('wikis')
+	active = raw.get('apache_active_wikis')
+	probe = raw.get('fpm_probe')
+	wikis = wikis if isinstance(wikis, dict) else {}
+	active = active if isinstance(active, dict) else {}
+	fpm = None
+	if isinstance(probe, dict) and probe:
+		fpm = incident_counts(probe, ('completed', 'over_3000ms'))
+		fpm['p95_ms'] = incident_ms(probe.get('p95_ms'))
+		for key, valid, section in (('access_source', INCIDENT_SOURCES, ('sources', 'fpm_access')),
+				('access_state', INCIDENT_ACCESS_STATES, ('access_diagnostic', 'state'))):
+			parent = probe.get(section[0])
+			value = parent.get(section[1]) if isinstance(parent, dict) else None
+			fpm[key] = value if value in valid else None
+		try:
+			fpm['end_at'] = incident_time(probe.get('end_utc'))
+		except (ValueError, OverflowError):
+			fpm['end_at'] = None
+		groups = probe.get('slow_groups')
+		fpm['slow_groups'] = []
+		for row in (groups[:3] if isinstance(groups, list) else []):
+			if isinstance(row, dict) and row.get('site') in INCIDENT_SITES and row.get('endpoint') in INCIDENT_ENDPOINTS:
+				fpm['slow_groups'].append({'site': row['site'], 'endpoint': row['endpoint'],
+					'count': incident_count(row.get('count')), 'max_ms': incident_ms(row.get('max_ms'))})
+	return at, {'at': at, 'minutes': minutes, 'pressure_active': raw['pressure_active'],
+		'recent_saturation': recent, 'signals': signals, 'server': incident_counts(raw.get('server'), INCIDENT_SERVER),
+		'wikis': {wiki: incident_counts(wikis[wiki], INCIDENT_TRAFFIC) for wiki in INCIDENT_WIKIS
+			if isinstance(wikis.get(wiki), dict) and any((incident_count(wikis[wiki].get(key)) or 0) > 0 for key in INCIDENT_TRAFFIC)},
+		'apache_active_wikis': {wiki: incident_count(active[wiki]) for wiki in INCIDENT_WIKIS if wiki in active},
+		'fpm': fpm}
+
+
+def read_incident(fd, name, maximum):
+	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+		info = os.fstat(stream.fileno())
+		if not private_file(info) or not 2 <= info.st_size <= min(INCIDENT_FILE_LIMIT, maximum):
+			raise PermissionError('unsafe incident file')
+		body = stream.read(info.st_size + 1)
+		after = os.fstat(stream.fileno())
+		if len(body) != info.st_size or after.st_mtime_ns != info.st_mtime_ns or after.st_size != info.st_size:
+			raise ValueError('incident file changed')
+	return body
+
+
+def collect_incident_reports(archive, now):
+	"""Ten UTC calendar days, with an explicit bounded-scan result."""
+	today = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+	days = [today - datetime.timedelta(days=i) for i in range(INCIDENT_DAYS)]
+	reports = {day.isoformat(): {'schema': 1, 'day': day.isoformat(), 'collected_at': now,
+		'status': 'observed', 'snapshots': 0, 'scan_invalid': 0, 'scan_limited': False, 'windows': []} for day in days}
+	start_stamp = (days[-1] - datetime.timedelta(days=1)).strftime('%Y%m%d')
+	end_stamp = (today + datetime.timedelta(days=1)).strftime('%Y%m%d')
+	invalid, limited, available = 0, False, False
+	total_bytes = 0
+	deadline = time.monotonic() + 3
+	try:
+		private_dir(archive)
+		fd = os.open(archive, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+		try:
+			named, opened = archive.lstat(), os.fstat(fd)
+			if ((named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+					or opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) != 0o700):
+				raise PermissionError('incident directory changed')
+			available = True
+			with os.scandir(fd) as entries:
+				for i, entry in enumerate(entries):
+					if i >= INCIDENT_SCAN_ENTRIES or total_bytes >= INCIDENT_SCAN_BYTES - INCIDENT_FILE_LIMIT or time.monotonic() >= deadline:
+						limited = True
+						break
+					match = INCIDENT_NAME.fullmatch(entry.name)
+					if not match or not start_stamp <= match['stamp'][:8] <= end_stamp:
+						continue
+					try:
+						body = read_incident(fd, entry.name, INCIDENT_SCAN_BYTES - total_bytes)
+						total_bytes += len(body)
+						at, window = project_incident(json.loads(body), match, now)
+						day = datetime.datetime.fromtimestamp(at, datetime.timezone.utc).date().isoformat()
+						if day not in reports:
+							continue
+						report = reports[day]
+						report['snapshots'] += 1
+						if window is not None:
+							if len(report['windows']) >= INCIDENT_WINDOW_LIMIT:
+								limited = True
+							else:
+								report['windows'].append(window)
+					except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+						invalid += 1
+		finally:
+			os.close(fd)
+	except OSError:
+		if available:
+			limited = True
+	for report in reports.values():
+		report['status'] = 'unavailable' if not available else 'partial' if invalid or limited else 'observed'
+		report['scan_invalid'] = invalid
+		report['scan_limited'] = limited
+		report['windows'].sort(key=lambda row: row['at'])
+	return [reports[day.isoformat()] for day in days]
+
+
+def refresh_incident_reports(directory, archive, now):
+	first = directory / 'incidents-1.json'
+	try:
+		info = first.lstat()
+		if private_file(info) and 0 <= now - info.st_mtime < INCIDENT_REFRESH and datetime.datetime.fromtimestamp(info.st_mtime, datetime.timezone.utc).date() == datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date():
+			return
+	except FileNotFoundError:
+		pass
+	reports = collect_incident_reports(archive, now)
+	# Publish the freshness sentinel last. Existing files are never followed.
+	for slot in range(INCIDENT_DAYS, 0, -1):
+		report = reports[slot - 1]
+		body_size = len(json.dumps(report, separators=(',', ':'), allow_nan=False).encode('ascii')) + 1
+		if body_size > INCIDENT_REPORT_LIMIT:
+			report.update(status='partial', scan_limited=True, windows=[])
+		publish_private_report(directory, f'incidents-{slot}.json', report, INCIDENT_REPORT_LIMIT)
+
+
 def publish(directory, lang, report):
 	if lang not in ('fr', 'en'):
 		raise ValueError('invalid wiki')
+	publish_private_report(directory, lang + '.json', report, 8192)
+
+
+def publish_private_report(directory, filename, report, maximum):
+	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10))\.json', filename):
+		raise ValueError('invalid private report name')
 	private_dir(directory)
-	target = directory / (lang + '.json')
+	target = directory / filename
 	if target.exists() or target.is_symlink():
 		if not private_file(target.lstat()):
 			raise PermissionError('unsafe existing report')
 	body = json.dumps(report, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n'
-	if len(body) > 8192:
+	if len(body) > maximum:
 		raise ValueError('oversized normalized report')
 	fd, name = tempfile.mkstemp(prefix='.report-', dir=directory)
 	try:
@@ -318,6 +505,11 @@ def main():
 			print('MCP_COLLECTED ' + lang + ' ' + ' '.join(states), flush=True)
 			if any(value['status'] != 'observed' for value in report['sections'].values()):
 				success = False
+		try:
+			refresh_incident_reports(directory, Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.cache/wikidebates-server-incidents', int(time.time()))
+		except (OSError, ValueError, RuntimeError):
+			# Incident observation must never interrupt the established collector.
+			print('MCP_INCIDENT_REPORT_UNAVAILABLE', flush=True)
 		try:
 			state = maintenance_jobs.run_one( private / 'jobs-v1', farm, heads, run, current_heads, fd,
 				lambda: (private / 'current').resolve() == release )
