@@ -25,6 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
+		'cgroup_cpu_intervals' => [ 'scopes' => [ 'all' ], 'description' => 'Cumulative CPU accounting differences across existing collection ticks, by UTC end day (pages 1–10). Fixed nested cgroup roles; not origin or notification decisions.', 'paginated' => true ],
 		'internal_workload_observations' => [ 'scopes' => [ 'all' ], 'description' => 'Passive CPU samples by UTC day (page 1 today, through page 10); compact rows with column labels and coverage. Not continuous monitoring or attribution.', 'paginated' => true ],
 		'fpm_collector_sources' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded source fingerprints of the FPM monitoring collector and optional workload modules; not proof of execution or activation.' ],
 		'incident_requests' => [ 'scopes' => [ 'all' ], 'description' => 'Historical request-family samples and top-URL counts in pressure windows, by UTC day (pages 1–10). Not a census or PHP-cost attribution. No raw URLs or identities.', 'paginated' => true ],
@@ -36,7 +37,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 8, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 9, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -62,6 +63,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'incident_requests' => incidentWindows( $reports, $page, $now, true ),
 			'fpm_collector_sources' => fpmCollectorSources( $reports, $now ),
 			'internal_workload_observations' => internalWorkloadObservations( $reports, $page, $now ),
+			'cgroup_cpu_intervals' => cgroupCpuIntervals( $reports, $page, $now ),
 			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
@@ -715,7 +717,7 @@ function loadSnapshot( string $directory, string $lang ): ?array {
 
 /** Internal filenames and size limits only. */
 function readPrivateReport( string $directory, string $filename, int $maximum ): ?array {
-	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3]))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
+	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3])|cgroup-cpu-(?:[0-9]|1[0-3]))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
 		return null;
 	}
 	$parent = @lstat( $directory );
@@ -875,6 +877,69 @@ function internalWorkloadObservations( string $directory, int $page, int $now ):
 		'scan_columns' => [ 'listed', 'readable', 'unreadable', 'cgroup_unreadable', 'limited', 'scan_failed' ],
 		'change_columns' => [ 'disappeared_or_reused', 'new_or_reused', 'classification_changed', 'counter_regressed' ],
 		'note' => 'Discrete samples of visible processes only; short-lived processes between scans and shared-service origins are unobservable. Missing samples and null values are not zero. CPU seconds may exceed wall time. No causal inference or suppression.'
+	] + $missing;
+}
+
+/** The web worker reads only normalized intervals, never private baseline identifiers. */
+function cgroupCpuIntervals( string $directory, int $page, int $now ): array {
+	if ( $page < 1 || $page > 10 ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	$day = intdiv( $now, 86400 ) * 86400 - ( $page - 1 ) * 86400;
+	$missing = [ 'status' => 'unavailable', 'day_utc' => gmdate( 'Y-m-d', $day ), 'intervals' => [],
+		'attribution' => 'not_established', 'notification_policy' => 'unchanged' ];
+	$record = readPrivateReport( $directory, 'cgroup-cpu-' . ( intdiv( $day, 86400 ) % 14 ) . '.json', 524288 );
+	$states = [ 'observed', 'baseline', 'reboot', 'gap_or_clock_change', 'unavailable', 'root_changed' ];
+	if ( !is_array( $record ) || ( $record['schema'] ?? null ) !== 1 || ( $record['day'] ?? null ) !== $day ||
+		!is_int( $record['collected_at'] ?? null ) || $record['collected_at'] < $day ||
+		$record['collected_at'] >= $day + 86400 || $record['collected_at'] > $now ||
+		!in_array( $record['collection_status'] ?? null, $states, true ) ||
+		!is_bool( $record['limited'] ?? null ) || !is_array( $record['intervals'] ?? null ) ||
+		!array_is_list( $record['intervals'] ) || count( $record['intervals'] ) > 900 ) {
+		return $missing;
+	}
+	$roles = [ 'root', 'init', 'system', 'users', 'apache', 'php_fpm', 'mariadb', 'mysql', 'cron', 'ssh', 'root_user', 'monitor_user' ];
+	$parents = [ null, 'root', 'root', 'root', 'system', 'system', 'system', 'system', 'system', 'system', 'users', 'users' ];
+	$count = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 9007199254740991;
+	$list = static fn ( $v, int $n ): bool => is_array( $v ) && array_is_list( $v ) && count( $v ) === $n;
+	$safe = [];
+	$last = null;
+	foreach ( $record['intervals'] as $row ) {
+		if ( !$list( $row, 5 ) ) {
+			return $missing;
+		}
+		[ $start, $end, $elapsed, $scan, $values ] = $row;
+		if ( !$count( $start ) || !$count( $end ) || !$count( $elapsed ) || !$count( $scan ) ||
+			$end < $day || $end >= $day + 86400 || $end > $record['collected_at'] ||
+			$end - $start < 1 || $end - $start > 903 || $elapsed < 1000000 || $elapsed > 900000000 ||
+			abs( ( $end - $start ) * 1000000 - $elapsed ) > 3000000 || $scan > 2000000 ||
+			( $last !== null && $start < $last ) || !$list( $values, count( $roles ) ) ) {
+			return $missing;
+		}
+		foreach ( $values as $value ) {
+			if ( !$list( $value, 2 ) || !in_array( $value[0], [ 'observed', 'unavailable', 'identity_changed', 'counter_regressed' ], true ) ||
+				( $value[0] === 'observed' ? !$count( $value[1] ) : $value[1] !== null ) ) {
+				return $missing;
+			}
+		}
+		if ( $values[0][0] !== 'observed' ) {
+			return $missing;
+		}
+		$safe[] = $row;
+		$last = $end;
+	}
+	if ( $record['collection_status'] === 'observed' && $last !== $record['collected_at'] ) {
+		return $missing;
+	}
+	$age = $now - $record['collected_at'];
+	return [
+		'status' => $page === 1 ? ( $age > 420 ? 'stale' : $record['collection_status'] ) : 'historical',
+		'day_utc' => $missing['day_utc'], 'collection_status' => $record['collection_status'],
+		'collected_at' => $record['collected_at'], 'age_seconds' => $age, 'interval_count' => count( $safe ),
+		'limited' => $record['limited'], 'intervals' => $safe,
+		'columns' => [ 'start_at', 'end_at', 'elapsed_usec', 'max_scan_usec', 'values' ],
+		'group_order' => $roles, 'parent_order' => $parents, 'value_columns' => [ 'status', 'cpu_usage_delta_usec' ],
+		'note' => 'CPU accounting of nested cgroup trees, not host utilization or traffic origin. Parent includes descendants; never sum parent and child. SSH service may omit user sessions; cron may include unrelated tasks. Counter reset, gaps and missing groups are not zero. Samples are not perfectly simultaneous. No suppression.'
 	] + $missing;
 }
 

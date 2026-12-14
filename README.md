@@ -63,6 +63,26 @@ past UTC days are historical. The data are discrete, not full-window
 coverage, and cannot authorize suppression or establish cause. Longer
 term aggregate trends are not implemented by this task.
 
+### Cumulative cgroup CPU intervals
+
+The `cgroup_cpu_intervals` read-only task (all, UTC end day, pages 1–10)
+adds CPU usage differences between the existing MCP collection ticks,
+not new polls or processes. The CLI observes a fixed full cgroup-v2
+mount and fixed service and user-slice roles, bounded cpu.stat reads,
+boot identity, directory identity and monotonic time. The first
+observation is only a baseline. A reboot, changed root, reversed
+counter, clock change or gap over 15 minutes is not zero CPU. Missing
+or changed groups produce null deltas. A state-first atomic publication
+avoids replaying overlapping intervals; interruption can leave a gap.
+Private baseline identifiers are not returned by the web worker.
+Up to 900 nonoverlapping intervals per UTC end day in 14 private
+ring slots; page 1 becomes stale after 420 seconds. Parent and child
+CPU counters overlap: use the explicit parent order, never add them.
+SSH service accounting may omit user sessions and user/cron slices
+can include unrelated work. CPU accounting is not host utilization,
+external-request attribution or permission to suppress alerts.
+No new schedule, scope, broker, probe privilege or source file.
+
 ## Approved workflow dispatch (disabled by default)
 
 The existing GitHub operation catalog optionally supports `workflow.dispatch`.
