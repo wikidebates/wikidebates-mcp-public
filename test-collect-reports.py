@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit-test the fixed report publication and bounded execution without a wiki."""
 import importlib.util
+import hashlib
 import json
 import subprocess
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('collector', Path(__file__).with_name('collect-reports.py'))
 collector = importlib.util.module_from_spec(spec)
@@ -224,6 +226,94 @@ class CollectorTests(unittest.TestCase):
 		with self.assertRaises(RuntimeError):
 			collector.bounded([sys.executable, '-c', 'raise SystemExit(2)'], 3, cwd=cwd, farm=cwd)
 
+
+
+
+class FpmSourceTests(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.cache = Path(self.tmp.name).resolve()
+		self.deploy = self.cache / 'wikidebates-fpm-deploy'
+		self.deploy.mkdir(mode=0o700)
+		self.shell = self.deploy / 'collect_fpm_diagnostic.sh'
+		self.body = b'#!/bin/sh\n# secret fixture never returned\n'
+		self.shell.write_bytes(self.body)
+		self.shell.chmod(0o600)
+		self.marker = self.deploy / 'internal-workload.enabled'
+
+	def test_observed_fingerprints_and_absence(self):
+		result = collector.observe_fpm_sources(self.cache, 1000)
+		self.assertEqual(result['directory_status'], 'observed')
+		self.assertEqual(result['observed_at'], 1000)
+		self.assertEqual(result['sources']['collector'], {
+			'status': 'observed', 'bytes': len(self.body), 'mode': '600',
+			'sha256': hashlib.sha256(self.body).hexdigest(),
+			'git_blob': hashlib.sha1(b'blob ' + str(len(self.body)).encode() + b'\0' + self.body).hexdigest()})
+		self.assertEqual(result['sources']['workload_probe'], {'status': 'absent'})
+		self.assertEqual(result['opt_in'], 'absent')
+		self.assertNotIn('secret fixture', json.dumps(result))
+		self.assertNotIn(str(self.cache), json.dumps(result))
+
+	def test_marker_and_owner_only_modes(self):
+		self.marker.write_bytes(b'observe-v1\n')
+		self.marker.chmod(0o600)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['opt_in'], 'enabled')
+		self.marker.write_bytes(b'wrong-value')
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['opt_in'], 'invalid')
+		self.marker.chmod(0o644)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['opt_in'], 'unavailable')
+		self.shell.chmod(0o700)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['mode'], '700')
+		self.shell.chmod(0o644)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['status'], 'unavailable')
+
+	def test_symlink_hardlink_fifo_and_size(self):
+		link = self.deploy / 'hardlink'
+		os.link(self.shell, link)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['status'], 'unavailable')
+		link.unlink()
+		self.shell.write_bytes(b'x' * 65537)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['status'], 'unavailable')
+		self.shell.unlink()
+		self.shell.symlink_to(self.cache / 'missing')
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['status'], 'unavailable')
+		self.shell.unlink()
+		os.mkfifo(self.shell, 0o600)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['sources']['collector']['status'], 'unavailable')
+
+	def test_disappearing_source_is_not_initial_absence(self):
+		fd = os.open(self.deploy, os.O_RDONLY | os.O_DIRECTORY)
+		try:
+			with mock.patch.object(collector.os, 'open', side_effect=FileNotFoundError):
+				with self.assertRaises(ValueError):
+					collector.read_monitor_source(fd, self.shell.name, 65536, (0o600,))
+			with self.assertRaises(FileNotFoundError):
+				collector.read_monitor_source(fd, 'missing.py', 65536, (0o600,))
+		finally:
+			os.close(fd)
+
+	def test_directory_safety_and_atomic_publication(self):
+		self.deploy.chmod(0o755)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['directory_status'], 'unavailable')
+		self.deploy.chmod(0o700)
+		self.cache.chmod(0o777)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['directory_status'], 'unavailable')
+		self.cache.chmod(0o700)
+		self.shell.unlink()
+		self.deploy.rmdir()
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['directory_status'], 'absent')
+		self.deploy.symlink_to(self.cache)
+		self.assertEqual(collector.observe_fpm_sources(self.cache, 1000)['directory_status'], 'unavailable')
+		report = collector.observe_fpm_sources(self.cache, 1000)
+		collector.publish_private_report(self.cache, 'fpm-sources.json', report, 4096)
+		path = self.cache / 'fpm-sources.json'
+		self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+		self.assertEqual(json.loads(path.read_bytes()), report)
+		path.unlink()
+		path.symlink_to(self.deploy)
+		with self.assertRaises(PermissionError):
+			collector.publish_private_report(self.cache, 'fpm-sources.json', report, 4096)
 
 
 class IncidentReportTests(unittest.TestCase):

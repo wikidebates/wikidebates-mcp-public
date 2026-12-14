@@ -484,6 +484,50 @@ function checkTaskFixtures(): void {
 		check( !array_key_exists( 'request_details', incidentWindows( $reports, 2, $now )['windows'][0] ),
 			'legacy incident window response unchanged' );
 
+		$source = [ 'status' => 'observed', 'bytes' => 100, 'mode' => '600',
+			'sha256' => str_repeat( 'a', 64 ), 'git_blob' => str_repeat( 'b', 40 ) ];
+		$monitor = [ 'schema' => 1, 'observed_at' => $now, 'directory_status' => 'observed', 'opt_in' => 'absent',
+			'sources' => [ 'collector' => $source, 'health_probe' => [ 'status' => 'absent' ],
+				'incident_agent' => [ 'status' => 'unavailable' ], 'acl_helper' => [ 'status' => 'absent' ],
+				'workload_collector' => [ 'status' => 'absent' ], 'workload_probe' => [ 'status' => 'absent' ] ] ];
+		$monitorPath = $reports . '/fpm-sources.json';
+		$writeMonitor = static function ( array $row ) use ( $monitorPath ): void {
+			file_put_contents( $monitorPath, json_encode( $row, JSON_THROW_ON_ERROR ) );
+			chmod( $monitorPath, 0600 );
+		};
+		$writeMonitor( $monitor );
+		$observed = executeTask( 'fpm_collector_sources', 'all', 1, static fn () => [], $farm, $reports, $now )['data'];
+		check( $observed['status'] === 'observed' && $observed['sources']['collector'] === $source &&
+			$observed['sources']['health_probe']['status'] === 'absent' &&
+			$observed['execution_verified'] === false && $observed['notification_policy_verified'] === false,
+			'FPM source identity is not execution or policy verification' );
+		check( fpmCollectorSources( $reports, $now + 301 )['status'] === 'stale' &&
+			!isset( fpmCollectorSources( $reports, $now + 301 )['sources'] ), 'stale source fingerprints withheld' );
+		check( fpmCollectorSources( $reports, $now - 1 )['status'] === 'unavailable', 'future FPM source report refused' );
+		foreach ( [ [ 'schema' => true ], [ 'opt_in' => 'private-marker' ],
+			[ 'directory_status' => 'absent' ], [ 'sources' => [] ], [ 'extra' => 'private-marker' ] ] as $bad ) {
+			$writeMonitor( array_replace( $monitor, $bad ) );
+			check( fpmCollectorSources( $reports, $now )['status'] === 'unavailable', 'malformed monitor report refused' );
+		}
+		foreach ( [ [ 'bytes' => true ], [ 'bytes' => 65537 ], [ 'mode' => '644' ],
+			[ 'git_blob' => 'private-marker' ], [ 'sha256' => 'private-marker' ], [ 'raw' => 'private-marker' ] ] as $bad ) {
+			$invalid = $monitor;
+			$invalid['sources']['collector'] = array_replace( $source, $bad );
+			$writeMonitor( $invalid );
+			$actual = fpmCollectorSources( $reports, $now );
+			check( $actual['status'] === 'unavailable' && !str_contains( json_encode( $actual ), 'private-marker' ),
+				'malformed monitor fingerprint refused without raw fields' );
+		}
+		$writeMonitor( $monitor );
+		check( executeTask( 'fpm_collector_sources', 'fr', 1, static fn () => [], $farm, $reports, $now )['status'] === 'invalid_request' &&
+			executeTask( 'fpm_collector_sources', 'all', 2, static fn () => [], $farm, $reports, $now )['status'] === 'invalid_request',
+			'monitor source task has fixed scope and page' );
+		chmod( $monitorPath, 0644 );
+		check( fpmCollectorSources( $reports, $now )['status'] === 'unavailable', 'nonprivate monitor report refused' );
+		unlink( $monitorPath );
+		symlink( $root . '/private.php', $monitorPath );
+		check( fpmCollectorSources( $reports, $now )['status'] === 'unavailable', 'linked monitor report refused' );
+
 		chmod( $incidentPath, 0644 );
 		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'nonprivate incident report refused' );
 		unlink( $incidentPath );

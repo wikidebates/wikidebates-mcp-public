@@ -25,6 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
+		'fpm_collector_sources' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded source fingerprints of the FPM monitoring collector and optional workload modules; not proof of execution or activation.' ],
 		'incident_requests' => [ 'scopes' => [ 'all' ], 'description' => 'Historical request-family samples and top-URL counts in pressure windows, by UTC day (pages 1–10). Not a census or PHP-cost attribution. No raw URLs or identities.', 'paginated' => true ],
 	];
 }
@@ -34,7 +35,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 6, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 7, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -58,6 +59,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'deployment_diagnostics' => deploymentDiagnostics(),
 			'incident_windows' => incidentWindows( $reports, $page, $now ),
 			'incident_requests' => incidentWindows( $reports, $page, $now, true ),
+			'fpm_collector_sources' => fpmCollectorSources( $reports, $now ),
 			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
@@ -711,7 +713,7 @@ function loadSnapshot( string $directory, string $lang ): ?array {
 
 /** Internal filenames and size limits only. */
 function readPrivateReport( string $directory, string $filename, int $maximum ): ?array {
-	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
+	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources)\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
 		return null;
 	}
 	$parent = @lstat( $directory );
@@ -740,6 +742,61 @@ function readPrivateReport( string $directory, string $filename, int $maximum ):
 	} finally {
 		fclose( $handle );
 	}
+}
+
+/** The web worker reads only the projected private CLI report, never source files. */
+function fpmCollectorSources( string $directory, int $now ): array {
+	$missing = [ 'status' => 'unavailable', 'execution_verified' => false, 'notification_policy_verified' => false ];
+	$row = readPrivateReport( $directory, 'fpm-sources.json', 4096 );
+	if ( !is_array( $row ) || count( $row ) !== 5 || ( $row['schema'] ?? null ) !== 1 ||
+		!is_int( $row['observed_at'] ?? null ) || $row['observed_at'] <= 0 || $row['observed_at'] > $now ||
+		!in_array( $row['directory_status'] ?? null, [ 'observed', 'absent', 'unavailable' ], true ) ||
+		!in_array( $row['opt_in'] ?? null, [ 'enabled', 'invalid', 'absent', 'unavailable' ], true ) ||
+		!is_array( $row['sources'] ?? null )
+	) {
+		return $missing;
+	}
+	$age = $now - $row['observed_at'];
+	if ( $age > REPORT_MAX_AGE ) {
+		return [ 'status' => 'stale', 'observed_at' => $row['observed_at'], 'age_seconds' => $age ] + $missing;
+	}
+	$limits = [ 'collector' => 65536, 'health_probe' => 262144, 'incident_agent' => 262144,
+		'acl_helper' => 65536, 'workload_collector' => 65536, 'workload_probe' => 131072 ];
+	if ( count( $row['sources'] ) !== count( $limits ) ) {
+		return $missing;
+	}
+	$rows = [];
+	foreach ( $limits as $role => $limit ) {
+		$source = $row['sources'][$role] ?? null;
+		$status = is_array( $source ) ? ( $source['status'] ?? null ) : null;
+		if ( !in_array( $status, [ 'observed', 'absent', 'unavailable' ], true ) ||
+			( $row['directory_status'] !== 'observed' && $status !== 'unavailable' ) ) {
+			return $missing;
+		}
+		if ( $status !== 'observed' ) {
+			if ( count( $source ) !== 1 ) {
+				return $missing;
+			}
+			$rows[$role] = [ 'status' => $status ];
+			continue;
+		}
+		if ( count( $source ) !== 5 || !is_int( $source['bytes'] ?? null ) ||
+			$source['bytes'] <= 0 || $source['bytes'] > $limit ||
+			!in_array( $source['mode'] ?? null, [ '600', '700' ], true ) ||
+			!is_string( $source['sha256'] ?? null ) || !preg_match( '/\A[a-f0-9]{64}\z/D', $source['sha256'] ) ||
+			!is_string( $source['git_blob'] ?? null ) || !preg_match( '/\A[a-f0-9]{40}\z/D', $source['git_blob'] )
+		) {
+			return $missing;
+		}
+		$rows[$role] = [ 'status' => 'observed', 'bytes' => $source['bytes'], 'mode' => $source['mode'],
+			'sha256' => $source['sha256'], 'git_blob' => $source['git_blob'] ];
+	}
+	if ( $row['directory_status'] !== 'observed' && $row['opt_in'] !== 'unavailable' ) {
+		return $missing;
+	}
+	return [ 'status' => $row['directory_status'], 'observed_at' => $row['observed_at'],
+		'age_seconds' => $age, 'sources' => $rows, 'opt_in' => $row['opt_in'],
+		'note' => 'File identity at collection only. Compare exact GitHub source fingerprints; no proof of running code, cron, causal attribution or notification policy.' ] + $missing;
 }
 
 /** Fixed UTC calendar day, selected only by the existing page number. */
