@@ -723,7 +723,11 @@ check( $invalidJob->getStatusCode() === 200 && str_contains( (string)$invalidJob
 $badProcess = $message( 'tools/call', [ 'name' => 'wikidebates_process', 'arguments' => [ 'action' => 'status', 'id' => '../config.php' ] ] );
 check( $send( $sign( [ 'sub' => 'auth0|other' ] ), $badProcess, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'wrong principal cannot query jobs' );
 check( str_contains( (string)$send( $sign(), $badProcess, '/mcp', 'POST', $headers )->getBody(), 'invalid_request' ), 'invalid process ID rejected through SDK' );
-check( count( discoverJobs() ) === 5 && !str_contains( json_encode( discoverJobs() ), 'maintenance/' ), 'maintenance catalog lists capabilities not executable paths' );
+check( count( discoverJobs() ) === 6 && !str_contains( json_encode( discoverJobs() ), 'maintenance/' ) &&
+	!str_contains( json_encode( discoverJobs() ), 'maintenance_jobs.py' ), 'maintenance catalog lists capabilities not executable paths' );
+$pythonTask = array_column( discoverJobs(), null, 'task' )['python_runtime'];
+check( $pythonTask['execution'] === 'queued_python' && $pythonTask['wiki_mutation'] === false &&
+	$pythonTask['title_required'] === false, 'fixed Python runtime capability' );
 
 $fsCall = $message( 'tools/call', [ 'name' => 'wikidebates_filesystem', 'arguments' => [
 	'action' => 'stat', 'scope' => 'farm', 'path' => 'LocalSettings.php' ] ] );

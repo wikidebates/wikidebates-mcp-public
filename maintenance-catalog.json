@@ -215,6 +215,26 @@
 				"other_minerva_iphone_busy": "count",
 				"other_minerva_iphone_unavailable": "count"
 			}
+		},
+		"python_runtime": {
+			"description": "Execute a fixed, reviewed Python system-interpreter probe on the server. Report version, isolation, non-root identity and package discoverability; no wiki bootstrap or submitted code.",
+			"script": "maintenance_jobs.py",
+			"blob": "93696ba6d082a2a1c0b6778f10b9e5afa171d909",
+			"title": false,
+			"fields": {
+				"major": "count",
+				"minor": "count",
+				"micro": "count",
+				"implementation": [
+					"cpython",
+					"pypy"
+				],
+				"isolated": "bool",
+				"bytecode_disabled": "bool",
+				"non_root": "bool",
+				"cryptography_discoverable": "bool",
+				"jwt_discoverable": "bool"
+			}
 		}
 	}
 }
