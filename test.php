@@ -598,6 +598,47 @@ function checkTaskFixtures(): void {
 		check( cgroupCpuIntervals( $reports, 1, $now )['status'] === 'unavailable', 'linked cgroup report refused' );
 		check( readPrivateReport( $reports, 'cgroup-cpu-state.json', 8192 ) === null, 'baseline filename not exposed to web reader' );
 
+		$reqPath = $reports . '/request-cpu-' . ( intdiv( $day, 86400 ) % 14 ) . '.json';
+		$reqEnd = intdiv( $now - 30, 300 ) * 300;
+		$reqStart = $reqEnd - 300;
+		$reqDay = intdiv( $reqStart, 86400 ) * 86400;
+		$reqPath = $reports . '/request-cpu-' . ( intdiv( $reqDay, 86400 ) % 14 ) . '.json';
+		$reqPage = $reqDay === $day ? 1 : 2;
+		$reqSource = [ 2000, true, $reqStart - 5, $reqEnd + 5, 0, 20 ];
+		$reqRow = [ $reqStart, $reqEnd, $now, 'bracketed', $reqSource, $reqSource,
+			[ 1, 0, 1, 0, 0, 0, 2, 1 ], [ 250000, 200000, 100000, 1 ],
+			[ [ 0, 2, 200000, 1, 100000, 1, 100000 ] ] ];
+		$req = [ 'schema' => 1, 'day' => $reqDay, 'windows' => [ $reqRow ], 'private' => 'secret-request-id' ];
+		$writeReq = static function ( array $data ) use ( $reqPath ): void {
+			file_put_contents( $reqPath, json_encode( $data, JSON_THROW_ON_ERROR ) );
+			chmod( $reqPath, 0600 );
+		};
+		$writeReq( $req );
+		$actual = executeTask( 'request_cpu_windows', 'all', $reqPage, static fn () => [], $farm, $reports, $now )['data'];
+		check( $actual['windows'] === [ $reqRow ] && $actual['attribution'] === 'not_established' &&
+			$actual['notification_policy'] === 'unchanged' && !str_contains( json_encode( $actual ), 'secret-request-id' ),
+			'request CPU projection retains only safe aggregate fields' );
+		foreach ( [
+			[ $reqRow, $reqRow ],
+			[ array_replace( $reqRow, [ 3 => 'partial' ] ) ],
+			[ array_replace( $reqRow, [ 7 => [ 100000, 200000, 100000, 1 ] ] ) ],
+			[ array_replace( $reqRow, [ 8 => [ [ 0, 2, 100000, 1, 100000, 0, 0 ] ] ] ) ],
+			[ array_replace( $reqRow, [ 8 => [ [ 9, 2, 200000, 1, 100000, 1, 100000 ] ] ] ) ],
+			[ array_replace( $reqRow, [ 6 => [ 0, 0, 0, 0, 0, 0, 'secret-request-id', 0 ] ] ) ]
+		] as $bad ) {
+			$writeReq( array_replace( $req, [ 'windows' => $bad ] ) );
+			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'malformed request CPU history refused' );
+		}
+		$writeReq( $req );
+		if ( $reqPage === 1 && $reqEnd + 721 < $day + 86400 ) {
+			check( requestCpuWindows( $reports, 1, $reqEnd + 721 )['status'] === 'stale', 'request CPU freshness' );
+		}
+		chmod( $reqPath, 0644 );
+		check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'nonprivate request CPU report refused' );
+		unlink( $reqPath );
+		symlink( $root . '/private.php', $reqPath );
+		check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'linked request CPU report refused' );
+
 		chmod( $incidentPath, 0644 );
 		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'nonprivate incident report refused' );
 		unlink( $incidentPath );

@@ -25,6 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
+		'request_cpu_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded local Apache and FPM request-ID joins, CPU estimates by wiki and API GET/POST in nonoverlapping completion windows (UTC start day, pages 1–10). Not authenticated origin or exhaustive coverage.', 'paginated' => true ],
 		'cgroup_cpu_intervals' => [ 'scopes' => [ 'all' ], 'description' => 'Cumulative CPU accounting differences across existing collection ticks, by UTC end day (pages 1–10). Fixed nested cgroup roles; not origin or notification decisions.', 'paginated' => true ],
 		'internal_workload_observations' => [ 'scopes' => [ 'all' ], 'description' => 'Passive CPU samples by UTC day (page 1 today, through page 10); compact rows with column labels and coverage. Not continuous monitoring or attribution.', 'paginated' => true ],
 		'fpm_collector_sources' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded source fingerprints of the FPM monitoring collector and optional workload modules; not proof of execution or activation.' ],
@@ -37,7 +38,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 9, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 10, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -64,6 +65,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'fpm_collector_sources' => fpmCollectorSources( $reports, $now ),
 			'internal_workload_observations' => internalWorkloadObservations( $reports, $page, $now ),
 			'cgroup_cpu_intervals' => cgroupCpuIntervals( $reports, $page, $now ),
+			'request_cpu_windows' => requestCpuWindows( $reports, $page, $now ),
 			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
@@ -717,7 +719,7 @@ function loadSnapshot( string $directory, string $lang ): ?array {
 
 /** Internal filenames and size limits only. */
 function readPrivateReport( string $directory, string $filename, int $maximum ): ?array {
-	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3])|cgroup-cpu-(?:[0-9]|1[0-3]))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
+	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3])|cgroup-cpu-(?:[0-9]|1[0-3])|request-cpu-(?:[0-9]|1[0-3]))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
 		return null;
 	}
 	$parent = @lstat( $directory );
@@ -940,6 +942,104 @@ function cgroupCpuIntervals( string $directory, int $page, int $now ): array {
 		'columns' => [ 'start_at', 'end_at', 'elapsed_usec', 'max_scan_usec', 'values' ],
 		'group_order' => $roles, 'parent_order' => $parents, 'value_columns' => [ 'status', 'cpu_usage_delta_usec' ],
 		'note' => 'CPU accounting of nested cgroup trees, not host utilization or traffic origin. Parent includes descendants; never sum parent and child. SSH service may omit user sessions; cron may include unrelated tasks. Counter reset, gaps and missing groups are not zero. Samples are not perfectly simultaneous. No suppression.'
+	] + $missing;
+}
+
+/** Read normalized aggregates only; raw logs and request identifiers stay in CLI memory. */
+function requestCpuWindows( string $directory, int $page, int $now ): array {
+	if ( $page < 1 || $page > 10 ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	$day = intdiv( $now, 86400 ) * 86400 - ( $page - 1 ) * 86400;
+	$missing = [ 'status' => 'unavailable', 'day_utc' => gmdate( 'Y-m-d', $day ), 'windows' => [],
+		'attribution' => 'not_established', 'notification_policy' => 'unchanged' ];
+	$record = readPrivateReport( $directory, 'request-cpu-' . ( intdiv( $day, 86400 ) % 14 ) . '.json', 524288 );
+	if ( !is_array( $record ) || ( $record['schema'] ?? null ) !== 1 || ( $record['day'] ?? null ) !== $day ||
+		!is_array( $record['windows'] ?? null ) || !array_is_list( $record['windows'] ) || count( $record['windows'] ) > 288 ) {
+		return $missing;
+	}
+	$wikis = [ 'FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHEQUE' ];
+	$count = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 200000;
+	$number = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 9007199254740991;
+	$list = static fn ( $v, int $n ): bool => is_array( $v ) && array_is_list( $v ) && count( $v ) === $n;
+	$source = static function ( $s, int $captured ) use ( $count, $number, $list ): bool {
+		return $list( $s, 6 ) && $number( $s[0] ) && $s[0] <= 8388608 && is_bool( $s[1] ) &&
+			$count( $s[4] ) && $count( $s[5] ) && $s[4] <= $s[5] &&
+			( ( $s[2] === null && $s[3] === null && $s[4] === $s[5] ) ||
+				( $number( $s[2] ) && $number( $s[3] ) && $s[2] <= $s[3] && $s[3] <= $captured + 5 && $s[4] < $s[5] ) );
+	};
+	$safe = [];
+	$last = null;
+	foreach ( $record['windows'] as $row ) {
+		if ( !$list( $row, 9 ) ) {
+			return $missing;
+		}
+		[ $start, $end, $captured, $coverage, $ap, $fpm, $counts, $cpu, $groups ] = $row;
+		if ( !$number( $start ) || !$number( $end ) || !$number( $captured ) || $start < $day || $start >= $day + 86400 ||
+			$start % 300 !== 0 || $end !== $start + 300 || $captured < $end + 30 || $captured >= $end + 330 ||
+			$captured > $now || ( $last !== null && $start < $last ) || !$source( $ap, $captured ) || !$source( $fpm, $captured ) ||
+			!$list( $counts, 8 ) || !$list( $cpu, 4 ) || !is_array( $groups ) || !array_is_list( $groups ) || count( $groups ) > count( $wikis ) ) {
+			return $missing;
+		}
+		$bracket = $ap[2] !== null && $fpm[2] !== null && $ap[2] <= $start - 4 && $ap[3] >= $end + 4 &&
+			$fpm[2] <= $start && $fpm[3] >= $end && $ap[4] === 0 && $fpm[4] === 0;
+		if ( $coverage !== ( $bracket ? 'bracketed' : 'partial' ) ) {
+			return $missing;
+		}
+		foreach ( $counts as $value ) {
+			if ( !$count( $value ) ) {
+				return $missing;
+			}
+		}
+		if ( array_sum( $counts ) > $fpm[5] - $fpm[4] || !$count( $cpu[3] ) || $cpu[3] > $counts[7] ) {
+			return $missing;
+		}
+		foreach ( [ array_sum( array_slice( $counts, 2, 5 ) ), $counts[6], $cpu[3] ] as $i => $n ) {
+			if ( ( $cpu[$i] === null ) !== ( $n === 0 ) || ( $cpu[$i] !== null && !$number( $cpu[$i] ) ) ) {
+				return $missing;
+			}
+		}
+		if ( ( $cpu[1] ?? 0 ) > ( $cpu[0] ?? 0 ) ) {
+			return $missing;
+		}
+		$previous = -1;
+		$n = $used = 0;
+		foreach ( $groups as $group ) {
+			if ( !$list( $group, 7 ) ) {
+				return $missing;
+			}
+			[ $wiki, $total, $value, $get, $getCpu, $post, $postCpu ] = $group;
+			if ( !$count( $wiki ) || $wiki <= $previous || $wiki >= count( $wikis ) ||
+				!$count( $total ) || $total === 0 || !$count( $get ) || !$count( $post ) ||
+				!$number( $value ) || !$number( $getCpu ) || !$number( $postCpu ) ||
+				$get + $post > $total || $getCpu + $postCpu > $value ||
+				( $get === 0 && $getCpu !== 0 ) || ( $post === 0 && $postCpu !== 0 ) ) {
+				return $missing;
+			}
+			$previous = $wiki;
+			$n += $total;
+			$used += $value;
+		}
+		if ( $n !== $counts[6] || $used !== ( $cpu[1] ?? 0 ) ) {
+			return $missing;
+		}
+		$safe[] = $row;
+		$last = $end;
+	}
+	if ( $last === null ) {
+		return $missing;
+	}
+	$age = $now - $last;
+	return [
+		'status' => $page === 1 ? ( $age > 720 ? 'stale' : 'observed' ) : 'historical',
+		'day_utc' => $missing['day_utc'], 'latest_end_age_seconds' => $age, 'window_count' => count( $safe ), 'windows' => $safe,
+		'columns' => [ 'start_at', 'end_at', 'captured_at', 'coverage', 'apache', 'fpm', 'counts', 'cpu', 'groups' ],
+		'source_columns' => [ 'bytes_read', 'tail_truncated', 'first_at', 'last_at', 'unparsed', 'lines' ],
+		'count_order' => [ 'old_format', 'invalid_token', 'no_id', 'ambiguous', 'unmatched', 'inconsistent', 'matched', 'other_script' ],
+		'cpu_columns' => [ 'scoped_measured_usec', 'matched_usec', 'other_script_measured_usec', 'other_script_measured_count' ],
+		'wiki_order' => $wikis,
+		'group_columns' => [ 'wiki_index', 'matched', 'cpu_usec', 'api_get', 'api_get_cpu_usec', 'api_post', 'api_post_cpu_usec' ],
+		'note' => 'Bounded active-log tails only. Bracketed means parsed timestamps span the window, not complete coverage. Gaps, rotations, late writes, duplicates outside tails and unmatched requests are possible. CPU estimate is duration times CPU percent; full request CPU assigned to its completion window, not CPU consumed only during that interval. API groups use script path, not actions. No authenticated origin or suppression.'
 	] + $missing;
 }
 

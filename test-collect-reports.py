@@ -513,6 +513,105 @@ class CgroupCpuTests(unittest.TestCase):
 		self.assertEqual(self.record(self.now)['intervals'], [])
 
 
+
+class RequestCpuTests(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.directory = Path(self.tmp.name).resolve()
+		self.now = collector.workload_day(int(collector.time.time())) + 3630
+		self.end = (self.now - 30) // 300 * 300
+		self.start = self.end - 300
+
+	def stamp(self, at):
+		return collector.datetime.datetime.fromtimestamp(at, collector.datetime.timezone.utc).strftime('%d/%b/%Y:%H:%M:%S %z').encode('ascii')
+
+	def rid(self, number):
+		return ('id_' + str(number).zfill(21)).encode('ascii')
+
+	def apache(self, at, number, host=b'fr.wikidebates.org', method=b'GET', status=b'200'):
+		return b' '.join((self.rid(number), str((at - 1) * 1000000).encode(), str(at * 1000000).encode(),
+			host, b'192.0.2.1', b'192.0.2.2', method, status, b'"private-agent"'))
+
+	def fpm(self, at, number, *, token=None, method=b'GET', status=b'200', script=b'/srv/farm.wikidebates.org/w/api.php'):
+		if token is None:
+			token = self.rid(number) + b'|50.00'
+		return b' '.join((self.stamp(at), token, b'"' + method + b' /w/api.php?private=value"', status, b'200ms 10KB', script))
+
+	def source(self, rows, truncated=False):
+		return rows, sum(len(row) + 1 for row in rows), truncated
+
+	def fixture(self):
+		t = self.start + 10
+		ap = [self.apache(self.start - 5, 90), self.apache(self.end + 5, 91),
+			self.apache(t, 1), self.apache(t, 2, method=b'POST'), self.apache(t, 3), self.apache(t, 3),
+			self.apache(t, 4, status=b'403'), self.apache(t, 8, host=b'militotheque.org')]
+		fpm = [self.fpm(self.start - 2, 90), self.fpm(self.end + 2, 91),
+			self.fpm(t, 1), self.fpm(t, 2, method=b'POST'), self.fpm(t, 3), self.fpm(t, 4),
+			self.fpm(t, 5), self.fpm(t, 6, token=b'-|20'), self.fpm(t, 7, token=b'-'),
+			self.fpm(t, 8), self.fpm(t, 9, script=b'/srv/other.org/index.php'),
+			self.fpm(t, 10, token=b'invalid')]
+		return self.source(ap), self.source(fpm)
+
+	def test_stamp_and_parser(self):
+		self.assertEqual(collector.request_fpm_stamp(b'14/Dec/2026:14:00:00 +0100'),
+			collector.request_fpm_stamp(b'14/Dec/2026:13:00:00 +0000'))
+		ap, fpm = self.fixture()
+		row = collector.project_request_cpu(ap, fpm, self.start, self.end, self.now)
+		self.assertEqual(row[3], 'bracketed')
+		self.assertEqual(row[6], [1, 1, 1, 1, 1, 2, 2, 1])
+		self.assertEqual(row[7], [640000, 200000, 100000, 1])
+		self.assertEqual(row[8], [[0, 2, 200000, 1, 100000, 1, 100000]])
+		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
+		self.assertNotIn('private', json.dumps(row))
+		self.assertNotIn('192.0.2', json.dumps(row))
+
+	def test_partial_empty_and_duplicate_fpm(self):
+		ap, fpm = self.fixture()
+		ap[0].append(b'broken')
+		fpm[0].append(self.fpm(self.start + 11, 1))
+		row = collector.project_request_cpu(ap, fpm, self.start, self.end, self.now)
+		self.assertEqual(row[3], 'partial')
+		self.assertEqual(row[6][3], 3)
+		self.assertEqual(row[6][6], 1)
+		empty = collector.project_request_cpu(self.source([]), self.source([]), self.start, self.end, self.now)
+		self.assertEqual(empty[7], [None, None, None, 0])
+		self.assertTrue(collector.request_cpu_row_valid(empty, collector.workload_day(self.start), self.now))
+
+	def test_bounded_tail_and_link(self):
+		path = self.directory / 'log'
+		path.write_bytes(b'old-long-line\ncomplete\nunfinished')
+		with mock.patch.object(collector, 'REQUEST_CPU_LIMIT', 22):
+			lines, size, truncated = collector.request_log_tail(path)
+		self.assertTrue(truncated)
+		self.assertEqual(size, 22)
+		self.assertEqual(lines, [b'complete'])
+		linked = self.directory / 'linked'
+		linked.symlink_to(path)
+		with self.assertRaises(ValueError):
+			collector.request_log_tail(linked)
+
+	def test_history_dedup_and_gap(self):
+		ap, fpm = self.fixture()
+		day = collector.workload_day(self.start)
+		path = self.directory / f'request-cpu-{day // 86400 % 14}.json'
+		with mock.patch.object(collector, 'request_log_tail', side_effect=[ap, fpm]) as tail:
+			collector.refresh_request_cpu_reports(self.directory, self.now)
+			collector.refresh_request_cpu_reports(self.directory, self.now + 60)
+			self.assertEqual(tail.call_count, 2)
+		with mock.patch.object(collector, 'request_log_tail', side_effect=[self.source([]), self.source([])]):
+			collector.refresh_request_cpu_reports(self.directory, self.now + 600)
+		rows = json.loads(path.read_text())['windows']
+		self.assertEqual(len(rows), 2)
+		self.assertEqual(rows[1][0] - rows[0][1], 300)
+		self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+		self.assertEqual(rows[1][7][0], None)
+		rows[0][8][0][2] += 1
+		path.write_text(json.dumps({'schema': 1, 'day': day, 'windows': rows}))
+		with self.assertRaises(ValueError):
+			collector.refresh_request_cpu_reports(self.directory, self.now + 900)
+
+
 class IncidentReportTests(unittest.TestCase):
 	def test_archive_projection_and_publication(self):
 		with tempfile.TemporaryDirectory() as name:
