@@ -659,6 +659,48 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(collector.request_cpu_original_route(7, True, b'index_property_title', b'-'), (12, 0))
 		self.assertEqual(collector.request_cpu_original_route(0, False, b'wiki_property', b'seen'), (0, 1))
 
+	def test_optional_auth_evidence(self):
+		t = self.start + 10
+		index = b'/srv/farm.wikidebates.org/w/index.php'
+		route = b' "wd-route-v1:index_special_title:-"'
+		auth = b' "wd-auth-v1:login:seen"'
+		ap = [self.apache(t, 1) + route + auth,
+			self.apache(t, 2, method=b'POST', status=b'403') + route + b' "wd-auth-v1:signup:-"',
+			self.apache(t, 3, host=b'en.wikidebates.org') + route + b' "wd-auth-v1:mobile:-"',
+			self.apache(t, 4) + route,  # old format, no auth evidence
+			self.apache(t, 5) + route + b' "wd-auth-v1:-:-"',
+			self.apache(t, 6).replace(b'"private-agent"', rb'"agent \"wd-auth-v1:login:seen\""') + route,
+			self.apache(t, 7) + route + auth,  # API script, not a special page
+			self.apache(t, 8, host=b'de.wikidebates.org') + route + auth,
+			self.apache(t, 9) + route + auth, self.apache(t, 9) + route + auth,
+			self.apache(t, 10) + b' "wd-route-v1:index_uri:-"' + auth,
+			self.apache(t, 11) + route + b' "wd-auth-v1:private-title:seen"']
+		fpm = [self.fpm(t, n, script=index).replace(b'/w/api.php?private=value', b'/w/index.php')
+			for n in (1, 3, 4, 5, 6, 8, 9, 10, 11)]
+		fpm += [self.fpm(t, 2, method=b'POST', status=b'403', script=index), self.fpm(t, 7)]
+		row = collector.project_request_cpu(self.source(ap), self.source(fpm), self.start, self.end, self.now)
+		self.assertEqual(row[6][6], 9)
+		self.assertEqual(row[10], ['unavailable', None, 0, []])
+		self.assertEqual(row[11], [[0, 0, 0, 1, 1, 100000, 0, 0],
+			[0, 1, 1, 0, 1, 100000, 1, 100000], [0, 3, 0, 0, 1, 100000, 0, 0],
+			[1, 2, 0, 0, 1, 100000, 0, 0]])
+		day = collector.workload_day(self.start)
+		self.assertTrue(collector.request_cpu_row_valid(row, day, self.now))
+		self.assertTrue(collector.request_cpu_row_valid(row[:11], day, self.now))
+		self.assertNotIn('private', json.dumps(row))
+		self.assertNotIn('wd-auth-v1', json.dumps(row))
+		for bad in ([], [row[11][0], row[11][0]], list(reversed(row[11])),
+			[[0, 0, 0, 1, 200, 100000, 0, 0]], [[0, 0, 0, 1, 1, 999999999, 0, 0]],
+			[[0, 4, 0, 1, 1, 100000, 0, 0]], [[0, 0, 3, 1, 1, 100000, 0, 0]],
+			[[0, 0, 0, 2, 1, 100000, 0, 0]], [[0, 0, 0, 1, 1, 100000, 0, 1]],
+			[[0, 0, 0, 1, 1, 100000, 1, 100001]], [[2, 0, 0, 1, 1, 100000, 0, 0]],
+			[[0, 'private-title', 0, 1, 1, 100000, 0, 0]]):
+			self.assertFalse(collector.request_cpu_row_valid(row[:11] + [bad], day, self.now))
+		# A mixed window does not turn old lines into negative observations.
+		legacy = collector.project_request_cpu(self.source([ap[3]]), self.source([fpm[2]]),
+			self.start, self.end, self.now)
+		self.assertEqual(len(legacy), 10)
+
 	def marker(self, at, n, wiki=b'FR'):
 		return b'v1 ' + str(at).encode('ascii') + b' ' + self.rid(n) + b' ' + wiki + b' account-session\n'
 

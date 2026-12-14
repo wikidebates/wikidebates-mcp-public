@@ -1226,6 +1226,10 @@ REQUEST_CPU_FAMILIES = ('api', 'rest', 'load', 'wiki_special', 'wiki_property',
 	'wiki_property_pagination_seen', 'wiki_category_pagination_seen',
 	'index_property_pagination_seen', 'index_category_pagination_seen')
 REQUEST_CPU_ROUTE_SOURCES = ('apache_route_label', 'fpm_script_or_path')
+# First pilot only: FR/EN, three positively recognized title families.
+REQUEST_AUTH_KINDS = (b'login', b'signup', b'mobile', b'-')
+REQUEST_AUTH_METHODS = (b'GET', b'POST')
+REQUEST_AUTH_MAX_ROWS = 2 * len(REQUEST_AUTH_KINDS) * 3 * 2
 REQUEST_APACHE_ROUTES = {
 	b'wiki_special': 3, b'wiki_property': 4, b'wiki_category': 5,
 	b'wiki_other_title': 6, b'index_uri': 7, b'index_special_title': 11,
@@ -1240,7 +1244,8 @@ REQUEST_DECIMAL = rb'[0-9]{1,12}(?:\.[0-9]{1,6})?'
 # The escaped User-Agent is exactly one quoted field. A client cannot
 # introduce an extra trusted-looking field by quoting text in its UA.
 APACHE_REQUEST_RE = re.compile(rb'(' + REQUEST_ID + rb') (\d{15,17}) (\d{15,17}) (\S+) (\S+) (\S+) ([A-Z]+) (\d{3}) "(?:[^"\\]|\\.)*"'
-	rb'(?: "wd-route-v1:(-|wiki_special|wiki_property|wiki_category|wiki_other_title|index_uri|index_special_title|index_property_title|index_category_title):(seen|-)")?')
+	rb'(?: "wd-route-v1:(-|wiki_special|wiki_property|wiki_category|wiki_other_title|index_uri|index_special_title|index_property_title|index_category_title):(seen|-)"'
+	rb'(?: "wd-auth-v1:(login|signup|mobile|-):(seen|-)")?)?')
 FPM_REQUEST_RE = re.compile(rb'(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}) (\S+) "([A-Z]+) (.*?)" (\d{3}) (' + REQUEST_DECIMAL + rb')ms \d+KB (.+)')
 FPM_CPU_RE = re.compile(rb'(-|' + REQUEST_ID + rb')\|(' + REQUEST_DECIMAL + rb')')
 REQUEST_MONTHS = (b'Jan', b'Feb', b'Mar', b'Apr', b'May', b'Jun',
@@ -1471,7 +1476,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 		if not match:
 			ap_invalid += 1
 			continue
-		rid, began, finished, host, client, peer, method, status, route, pagination = match.groups()
+		rid, began, finished, host, client, peer, method, status, route, pagination, auth, return_key = match.groups()
 		began, finished = int(began), int(finished)
 		if began > finished or finished > (now + 5) * 1000000:
 			ap_invalid += 1
@@ -1480,7 +1485,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 		if rid in apache:
 			duplicates.add(rid)
 		else:
-			apache[rid] = (began, finished, host.lower(), method, status, request_cpu_transport(client, peer), route, pagination)
+			apache[rid] = (began, finished, host.lower(), method, status, request_cpu_transport(client, peer), route, pagination, auth, return_key)
 
 	fpm_times, rows, fpm_ids = [], [], set()
 	fpm_invalid = 0
@@ -1519,7 +1524,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 
 	counts = [0] * len(REQUEST_CPU_COUNTS)
 	groups = {}
-	families, transports, route_sources = {}, {}, {}
+	families, transports, route_sources, auth_groups = {}, {}, {}, {}
 	marker_status, marker_meta, markers = marker_observation or ('unavailable', None, {})
 	positive, rejected = {}, 0
 	total_cpu, matched_cpu, other_cpu = None, None, None
@@ -1545,7 +1550,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 		elif rid not in apache:
 			counts[4] += 1
 		else:
-			began, finished, host, ap_method, ap_status, transport, original_route, pagination = apache[rid]
+			began, finished, host, ap_method, ap_status, transport, original_route, pagination, auth, return_key = apache[rid]
 			wiki = request_wiki(host, scope)
 			if wiki is None or method != ap_method or status != ap_status or abs(finished - at * 1000000) > 3000000:
 				counts[5] += 1
@@ -1572,6 +1577,20 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 			provenance = route_sources.setdefault((wiki, source), [wiki, source, 0, 0])
 			provenance[2] += 1
 			provenance[3] += cpu
+			# Optional subset of matched FR/EN special routes with an explicit
+			# original Apache label. A dash is not proof of absence or of
+			# an unrelated page. Never classify from an escaped User-Agent.
+			if wiki < 2 and source == 0 and family in (3, 11) and auth is not None:
+				kind = REQUEST_AUTH_KINDS.index(auth)
+				verb = REQUEST_AUTH_METHODS.index(method) if method in REQUEST_AUTH_METHODS else 2
+				key_seen = int(return_key == b'seen')
+				key = (wiki, kind, verb, key_seen)
+				entry = auth_groups.setdefault(key, [*key, 0, 0, 0, 0])
+				entry[4] += 1
+				entry[5] += cpu
+				if status in (b'403', b'418', b'429'):
+					entry[6] += 1
+					entry[7] += cpu
 			# Only an already unambiguous Apache/FPM join can be marked.
 			# The marker time is a whole second at the pre-execution hook.
 			if marker_status == 'observed' and rid in markers:
@@ -1589,8 +1608,10 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 		[groups[k] for k in sorted(groups)],
 		[[families[k] for k in sorted(families)], [transports[k] for k in sorted(transports)],
 			[route_sources[k] for k in sorted(route_sources)]]]
-	if marker_observation is not None:
+	if marker_observation is not None or auth_groups:
 		result.append([marker_status, marker_meta, rejected, [positive[k] for k in sorted(positive)]])
+	if auth_groups:
+		result.append([auth_groups[k] for k in sorted(auth_groups)])
 	return result
 
 
@@ -1687,9 +1708,42 @@ def request_account_evidence_valid(evidence, details, matched):
 	return total <= min(matched, lines)
 
 
+def request_auth_evidence_valid(evidence, details):
+	"""Nonempty bounded subset, not an exhaustive partition or auth verdict."""
+	if not isinstance(evidence, list) or not 1 <= len(evidence) <= REQUEST_AUTH_MAX_ROWS or len(details) != 3:
+		return False
+	limits = {}
+	for g in details[0]:
+		if g[0] < 2 and g[1] in (3, 11):
+			limit = limits.setdefault(g[0], [0, 0, 0, 0])
+			for i, v in enumerate(g[2:]):
+				limit[i] += v
+	provenance = {g[0]: g[2:] for g in details[2] if g[1] == 0}
+	sums = {}
+	last = (-1, -1, -1, -1)
+	for row in evidence:
+		if not isinstance(row, list) or len(row) != 8:
+			return False
+		wiki, kind, verb, seen, n, used, refused, refused_cpu = row
+		if (not all(map(request_count, (wiki, kind, verb, seen, n, refused)))
+				or wiki not in limits or wiki not in provenance or kind >= 4 or verb >= 3 or seen >= 2
+				or tuple(row[:4]) <= last or n == 0 or refused > n
+				or not cgroup_int(used) or not cgroup_int(refused_cpu)
+				or refused_cpu > used or (refused == 0 and refused_cpu != 0)):
+			return False
+		last = tuple(row[:4])
+		total = sums.setdefault(wiki, [0, 0, 0, 0])
+		for i, v in enumerate(row[4:]):
+			total[i] += v
+		if (any(v > limit for v, limit in zip(total, limits[wiki]))
+				or total[0] > provenance[wiki][0] or total[1] > provenance[wiki][1]):
+			return False
+	return True
+
+
 def request_cpu_row_valid(row, day, now):
 	# Keep legacy nine-column rows intact. Absence of detail is not zero.
-	if not isinstance(row, list) or len(row) not in (9, 10, 11):
+	if not isinstance(row, list) or len(row) not in (9, 10, 11, 12):
 		return False
 	start, end, captured, coverage, apache, fpm, counts, cpu, groups = row[:9]
 	if (not all(map(cgroup_int, (start, end, captured))) or not day <= start < day + 86400
@@ -1721,7 +1775,8 @@ def request_cpu_row_valid(row, day, now):
 		last, n, used = wiki, n + count, used + value
 	return (n == counts[6] and used == (cpu[1] or 0)
 		and (len(row) == 9 or request_cpu_details_valid(row[9], groups))
-		and (len(row) < 11 or request_account_evidence_valid(row[10], row[9], counts[6])))
+		and (len(row) < 11 or request_account_evidence_valid(row[10], row[9], counts[6]))
+		and (len(row) < 12 or request_auth_evidence_valid(row[11], row[9])))
 
 
 def refresh_request_cpu_reports(directory, now):
