@@ -10,6 +10,128 @@ use Throwable;
 
 require_once __DIR__ . '/github-minerva-protection.php';
 
+/** Internal policy: only an operator-reviewed, pinned target; no caller inputs or routes. */
+final class WorkflowDispatchPolicy {
+	public const SCOPE = 'wikidebates:github:workflow:dispatch';
+	public const PERMISSIONS = [ 'actions' => 'write', 'contents' => 'read', 'metadata' => 'read' ];
+	private const FIELDS = [ 'name', 'repository_id', 'workflow_id', 'filename', 'head', 'workflow_blob', 'allow_private' ];
+
+	public static function validTarget( mixed $target ): bool {
+		return is_array( $target ) && count( $target ) === count( self::FIELDS ) &&
+			!array_diff( array_keys( $target ), self::FIELDS ) &&
+			is_string( $target['name'] ) && preg_match( '/\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z/D', $target['name'] ) &&
+			is_int( $target['repository_id'] ) && $target['repository_id'] > 0 &&
+			is_int( $target['workflow_id'] ) && $target['workflow_id'] > 0 &&
+			is_string( $target['filename'] ) && preg_match( '/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.ya?ml\z/D', $target['filename'] ) &&
+			is_string( $target['head'] ) && preg_match( '/\A[a-f0-9]{40}\z/D', $target['head'] ) &&
+			is_string( $target['workflow_blob'] ) && preg_match( '/\A[a-f0-9]{40}\z/D', $target['workflow_blob'] ) &&
+			is_bool( $target['allow_private'] );
+	}
+
+	public static function validAlias( mixed $alias ): bool {
+		return is_string( $alias ) && preg_match( '/\A[a-z][a-z0-9-]{0,47}\z/D', $alias );
+	}
+
+	/** One fixed POST at most; verify the returned run, never retry an uncertain dispatch. */
+	public static function dispatch( array $target, Closure $send ): array {
+		$result = [ 'status' => 'invalid_request', 'dispatch_attempted' => false, 'run_id' => null ];
+		if ( !self::validTarget( $target ) ) {
+			return $result;
+		}
+		$result['status'] = 'unavailable';
+		$fullName = GitHubRepositoryCreation::ORGANIZATION . '/' . $target['name'];
+		$repo = '/repos/' . $fullName;
+		$workflow = $repo . '/actions/workflows/' . $target['workflow_id'];
+		$file = '.github/workflows/' . $target['filename'];
+		try {
+			[ $status, $data ] = $send( 'GET', $repo, null );
+			if ( $status !== 200 || ( $data['id'] ?? null ) !== $target['repository_id'] ||
+				( $data['full_name'] ?? null ) !== $fullName || ( $data['default_branch'] ?? null ) !== 'main' ||
+				( $data['archived'] ?? null ) !== false || ( $data['disabled'] ?? null ) !== false ||
+				!is_bool( $data['private'] ?? null )
+			) {
+				$result['status'] = 'target_unverified';
+				return $result;
+			}
+			if ( $data['private'] && !$target['allow_private'] ) {
+				$result['status'] = 'private_budget_not_approved';
+				return $result;
+			}
+			[ $status, $data ] = $send( 'GET', $workflow, null );
+			if ( $status !== 200 || ( $data['id'] ?? null ) !== $target['workflow_id'] ||
+				( $data['path'] ?? null ) !== $file || ( $data['state'] ?? null ) !== 'active'
+			) {
+				$result['status'] = 'workflow_unverified';
+				return $result;
+			}
+			[ $status, $data ] = $send( 'GET', $repo . '/contents/' . $file . '?ref=' . $target['head'], null );
+			if ( $status !== 200 || ( $data['type'] ?? null ) !== 'file' || ( $data['path'] ?? null ) !== $file ||
+				( $data['sha'] ?? null ) !== $target['workflow_blob']
+			) {
+				$result['status'] = 'workflow_unverified';
+				return $result;
+			}
+			[ $status, $data ] = $send( 'GET', $repo . '/git/ref/heads/main', null );
+			if ( $status !== 200 || ( $data['ref'] ?? null ) !== 'refs/heads/main' ||
+				( $data['object']['type'] ?? null ) !== 'commit' || ( $data['object']['sha'] ?? null ) !== $target['head']
+			) {
+				$result['status'] = 'head_unverified';
+				return $result;
+			}
+			// GitHub dispatch accepts a branch/tag, not an atomic expected-SHA lease.
+			// The exact-head check is a preflight only. No privileged deployment target.
+			$result['dispatch_attempted'] = true;
+			$result['status'] = 'unknown';
+			[ $status, $data ] = $send( 'POST', $workflow . '/dispatches', [ 'ref' => 'main' ] );
+			if ( $status === 204 ) {
+				$result['status'] = 'accepted_untracked';
+			} elseif ( in_array( $status, [ 400, 401, 403, 404, 422 ], true ) ) {
+				$result['status'] = 'rejected';
+			} elseif ( $status === 200 && is_int( $data['workflow_run_id'] ?? null ) && $data['workflow_run_id'] > 0 ) {
+				$result['run_id'] = $data['workflow_run_id'];
+				$result['status'] = 'accepted_unverified';
+				[ $status, $data ] = $send( 'GET', $repo . '/actions/runs/' . $result['run_id'], null );
+				if ( $status === 200 ) {
+					$result['status'] = ( $data['id'] ?? null ) === $result['run_id'] &&
+						( $data['repository']['id'] ?? null ) === $target['repository_id'] &&
+						( $data['head_repository']['id'] ?? null ) === $target['repository_id'] &&
+						( $data['workflow_id'] ?? null ) === $target['workflow_id'] &&
+						( $data['head_sha'] ?? null ) === $target['head'] &&
+						( $data['head_branch'] ?? null ) === 'main' && ( $data['event'] ?? null ) === 'workflow_dispatch'
+						? 'dispatched' : 'accepted_mismatch';
+				}
+			}
+		} catch ( Throwable ) {
+			// Preserve an already received run ID. Never re-send the POST.
+		}
+		return $result;
+	}
+
+	public static function outcomes(): array {
+		return [ 'invalid_request', 'unavailable', 'permission_unavailable', 'scope_unverified',
+			'target_unverified', 'private_budget_not_approved', 'workflow_unverified', 'head_unverified',
+			'unknown', 'rejected', 'accepted_untracked', 'accepted_unverified', 'accepted_mismatch', 'dispatched' ];
+	}
+
+	/** Fixed scalar projection for both the tool response and its audit receipt. */
+	public static function project( array $result ): array {
+		$outcome = $result['status'] ?? 'unknown';
+		$attempted = is_bool( $result['dispatch_attempted'] ?? null ) ? $result['dispatch_attempted'] : null;
+		$id = is_int( $result['run_id'] ?? null ) && $result['run_id'] > 0 ? $result['run_id'] : null;
+		$tracked = in_array( $outcome, [ 'dispatched', 'accepted_unverified', 'accepted_mismatch' ], true );
+		$untracked = in_array( $outcome, [ 'rejected', 'accepted_untracked' ], true );
+		if ( !in_array( $outcome, self::outcomes(), true ) ||
+			( $tracked && ( $attempted !== true || $id === null ) ) ||
+			( $untracked && ( $attempted !== true || $id !== null ) ) ||
+			( !$tracked && !$untracked && $outcome !== 'unknown' && ( $attempted !== false || $id !== null ) )
+		) {
+			$outcome = 'unknown';
+		}
+		return [ 'outcome' => $outcome, 'dispatch_attempted' => $attempted, 'run_id' => $id,
+			'token_revoked' => is_bool( $result['token_revoked'] ?? null ) ? $result['token_revoked'] : null ];
+	}
+}
+
 /**
  * Internal GitHub adapter. This is NOT a registered MCP tool.
  * The reviewed operation dispatcher enforces the verified write scope before create().
@@ -563,6 +685,50 @@ final readonly class GitHubRepositoryCreation {
 			}
 		} catch ( Throwable ) {
 			$result = [ 'status' => 'unknown', 'write_attempted' => null ];
+		} finally {
+			$result['token_revoked'] = $this->revoke( $token );
+		}
+		return $result;
+	}
+
+	/** Internally scoped installation token; no caller-supplied route or inputs. */
+	public function dispatchWorkflow( array $target ): array {
+		$result = [ 'status' => 'invalid_request', 'dispatch_attempted' => false, 'run_id' => null ];
+		if ( !WorkflowDispatchPolicy::validTarget( $target ) ) {
+			return $result;
+		}
+		$result['status'] = 'unavailable';
+		try {
+			$jwt = $this->jwt();
+			$installation = $this->installation( $jwt );
+			foreach ( WorkflowDispatchPolicy::PERMISSIONS as $name => $level ) {
+				$granted = $installation['permissions'][$name] ?? null;
+				if ( $granted !== $level && !( $level === 'read' && $granted === 'write' ) ) {
+					$result['status'] = 'permission_unavailable';
+					return $result;
+				}
+			}
+			[ $status, $data ] = $this->send( 'POST', '/app/installations/' . self::INSTALLATION_ID . '/access_tokens', $jwt,
+				[ 'permissions' => WorkflowDispatchPolicy::PERMISSIONS, 'repository_ids' => [ $target['repository_id'] ] ] );
+		} catch ( Throwable ) {
+			return $result;
+		}
+		$token = $data['token'] ?? null;
+		if ( $status !== 201 || !is_string( $token ) || !preg_match( '/\A[A-Za-z0-9_.-]{1,8192}\z/D', $token ) ) {
+			return $result;
+		}
+		try {
+			$repos = $data['repositories'] ?? null;
+			$entry = is_array( $repos ) && count( $repos ) === 1 ? reset( $repos ) : null;
+			if ( !self::tokenPermissionsMatch( $data['permissions'] ?? null, WorkflowDispatchPolicy::PERMISSIONS ) ||
+				!is_array( $entry ) || ( $entry['id'] ?? null ) !== $target['repository_id'] ||
+				( $entry['full_name'] ?? null ) !== self::ORGANIZATION . '/' . $target['name']
+			) {
+				$result['status'] = 'scope_unverified';
+			} else {
+				$result = WorkflowDispatchPolicy::dispatch( $target,
+					fn ( string $method, string $path, ?array $body ): array => $this->send( $method, $path, $token, $body ) );
+			}
 		} finally {
 			$result['token_revoked'] = $this->revoke( $token );
 		}
