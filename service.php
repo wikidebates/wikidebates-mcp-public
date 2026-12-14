@@ -45,6 +45,8 @@ const RESOURCE = InstallationProfile::RESOURCE;
 const HOST = InstallationProfile::HOST;
 const METADATA_PATH = '/.well-known/oauth-protected-resource/mcp';
 const SCOPE = 'wikidebates:diagnostics:read';
+const ADMIN_READ_SCOPE = 'wikidebates:administration:read';
+const ADMIN_PREFLIGHT = 'wikidebates_admin_cache_host_preflight';
 const SERVER_VERSION = '0.8.1';
 const MAX_BODY = 16384;
 const FARM = InstallationProfile::FARM_ROOT;
@@ -58,6 +60,7 @@ final readonly class Config {
 		public array $githubRepositorySettingsTargets = [],
 		public bool $wikidebiaEnabled = false,
 		public bool $githubMinervaProtectionEnabled = false,
+		public string $administrationReadSocket = '',
 		public array $githubWorkflowDispatchTargets = []
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
@@ -65,6 +68,9 @@ final readonly class Config {
 			!preg_match( '/\A[A-Za-z0-9_-]{1,255}\z/D', $client )
 		) {
 			throw new RuntimeException( 'Invalid private identity configuration' );
+		}
+		if ( $administrationReadSocket !== '' && !administrationSocketPath( $administrationReadSocket ) ) {
+			throw new RuntimeException( 'Invalid private administration socket' );
 		}
 		if ( count( $githubRepositorySettingsTargets ) > 500 ) {
 			throw new RuntimeException( 'Too many approved GitHub repositories' );
@@ -96,8 +102,119 @@ final readonly class Config {
 			$settings['github_repository_settings_targets'] ?? [],
 			( $settings['wikidebia_enabled'] ?? false ) === true,
 			( $settings['github_minerva_protection_enabled'] ?? false ) === true,
+			$settings['administration_read_socket'] ?? '',
 			$settings['github_workflow_dispatch_targets'] ?? []
 		);
+	}
+}
+
+
+/** A private profile may select one socket directly below a dedicated /run directory.
+ * The web account cannot own or replace its parent or socket.
+ */
+function administrationSocketPath( string $path ): bool {
+	return preg_match( '~\A/run/[A-Za-z0-9][A-Za-z0-9_-]{0,62}/[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.sock\z~D', $path ) === 1;
+}
+
+function administrationSocketReady( string $path ): bool {
+	if ( !administrationSocketPath( $path ) ) { return false; }
+	clearstatcache( true );
+	$parent = dirname( $path );
+	$dir = @lstat( $parent );
+	$socket = @lstat( $path );
+	return $dir && ( $dir['mode'] & 0170000 ) === 0040000 && $dir['uid'] === 0 &&
+		( $dir['mode'] & 0022 ) === 0 && @realpath( $parent ) === $parent &&
+		$socket && ( $socket['mode'] & 0170777 ) === 0140660 && $socket['uid'] === 0 && $socket['nlink'] === 1;
+}
+
+/** One bounded local exchange. Never invoke a shell or select a remote host. */
+function administrationExchange( string $path, array $request ): ?array {
+	if ( !administrationSocketReady( $path ) ) { return null; }
+	$wire = json_encode( $request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES ) . "\n";
+	if ( strlen( $wire ) > 12288 ) { return null; }
+	$connection = @stream_socket_client( 'unix://' . $path, $errno, $error, 0.5, STREAM_CLIENT_CONNECT );
+	if ( !$connection ) { return null; }
+	try {
+		if ( !administrationSocketReady( $path ) || !stream_set_timeout( $connection, 7 ) ||
+			@fwrite( $connection, $wire ) !== strlen( $wire )
+		) {
+			return null;
+		}
+		$raw = @fgets( $connection, 4097 );
+		if ( !is_string( $raw ) || !str_ends_with( $raw, "\n" ) ||
+			strlen( $raw ) > 4096 || stream_get_meta_data( $connection )['timed_out']
+		) {
+			return null;
+		}
+		$row = json_decode( $raw, true, 8, JSON_THROW_ON_ERROR );
+		return is_array( $row ) ? $row : null;
+	} finally {
+		fclose( $connection );
+	}
+}
+
+function projectAdministrationPreflight( mixed $row, string $wiki, int $now ): array {
+	$unavailable = [ 'status' => 'unavailable', 'activation_authorized' => false ];
+	if ( !is_array( $row ) ) { return $unavailable; }
+	if ( $row === [ 'status' => 'rejected', 'activation_authorized' => false ] ) {
+		return $row;
+	}
+	if ( count( $row ) !== 14 || ( $row['status'] ?? null ) !== 'observed' ||
+		( $row['operation'] ?? null ) !== 'cache.host_preflight' || ( $row['wiki'] ?? null ) !== $wiki ||
+		!is_int( $row['observed_at'] ?? null ) || $row['observed_at'] < $now - 30 || $row['observed_at'] > $now + 1 ||
+		( $row['activation_authorized'] ?? null ) !== false || ( $row['cli_fpm_parity_verified'] ?? null ) !== false
+	) {
+		return $unavailable;
+	}
+	$states = [ 'active', 'inactive', 'activating', 'deactivating', 'failed', 'reloading', 'maintenance', 'unavailable' ];
+	foreach ( [ 'fpm_service', 'cron_service', 'maintenance_timer' ] as $key ) {
+		if ( !in_array( $row[$key] ?? null, $states, true ) ) { return $unavailable; }
+	}
+	foreach ( [ 'fpm_socket', 'pending' ] as $key ) {
+		if ( !in_array( $row[$key] ?? null, [ 'present', 'not_observed', 'unsafe', 'unavailable' ], true ) ) {
+			return $unavailable;
+		}
+	}
+	if ( !in_array( $row['farm_lock'] ?? null, [ 'free_at_observation', 'busy', 'unavailable' ], true ) ||
+		!array_key_exists( 'load_1', $row ) || !array_key_exists( 'disk_available_bytes', $row )
+	) {
+		return $unavailable;
+	}
+	$load = $row['load_1'];
+	$free = $row['disk_available_bytes'];
+	if ( ( $load !== null && ( !( is_int( $load ) || is_float( $load ) ) || !is_finite( (float)$load ) || $load < 0 ) ) ||
+		( $free !== null && ( !is_int( $free ) || $free < 0 ) )
+	) {
+		return $unavailable;
+	}
+	return [ 'status' => 'observed', 'operation' => 'cache.host_preflight', 'wiki' => $wiki,
+		'observed_at' => $row['observed_at'], 'fpm_service' => $row['fpm_service'],
+		'cron_service' => $row['cron_service'], 'maintenance_timer' => $row['maintenance_timer'],
+		'fpm_socket' => $row['fpm_socket'], 'pending' => $row['pending'], 'farm_lock' => $row['farm_lock'],
+		'load_1' => $load, 'disk_available_bytes' => $free, 'activation_authorized' => false,
+		'cli_fpm_parity_verified' => false,
+		'note' => 'Bounded host observation only. No configuration change, drain, CLI/FPM parity or activation approval.' ];
+}
+
+function administrationReadPreflight( Config $config, RequestContext $context, string $authorization,
+	string $wiki, Closure $exchange
+): array {
+	$token = $context->getAccessToken();
+	if ( $config->administrationReadSocket === '' || !in_array( $wiki, [ 'fr', 'en' ], true ) ||
+		$token?->hasScope( SCOPE ) !== true || $token?->hasScope( ADMIN_READ_SCOPE ) !== true ||
+		strlen( $authorization ) > 8199 ||
+		!preg_match( '/\ABearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z/iD', $authorization, $match )
+	) {
+		return [ 'status' => 'rejected', 'activation_authorized' => false ];
+	}
+	try {
+		// The independently installed broker validates this original access token again.
+		// It is not an MCP parameter and must never be logged or persisted.
+		return projectAdministrationPreflight( $exchange( $config->administrationReadSocket, [
+			'schema' => 1, 'operation' => 'cache.host_preflight', 'wiki' => $wiki, 'token' => $match[1]
+		] ), $wiki, time() );
+	} catch ( Throwable ) {
+		return [ 'status' => 'unavailable', 'activation_authorized' => false ];
 	}
 }
 
@@ -219,6 +336,8 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 		'github_repository_settings_granted' => $token?->hasScope( GitHubRepositoryCreation::SETTINGS_SCOPE ) === true,
 		'github_minerva_protection_enabled' => $config->githubRepositoryCreationEnabled && $config->githubMinervaProtectionEnabled &&
 			( $config->githubRepositorySettingsTargets[MinervaInitialProtection::REPOSITORY_ID] ?? null ) === 'MinervaNeue',
+		'administration_read_enabled' => $config->administrationReadSocket !== '',
+		'administration_read_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( ADMIN_READ_SCOPE ) === true,
 		'github_workflow_dispatch_enabled' => $config->githubRepositoryCreationEnabled && $config->githubWorkflowDispatchTargets !== [],
 		'github_workflow_dispatch_granted' => $token?->hasScope( WorkflowDispatchPolicy::SCOPE ) === true,
 		'wikidebia_enabled' => $config->wikidebiaEnabled,
@@ -280,6 +399,7 @@ function serve(
 	?Closure $githubMergeSettings = null,
 	string $wikidebiaDirectory = WDIA_DIRECTORY,
 	?Closure $githubMinervaProtection = null,
+	?Closure $adminExchange = null,
 	?Closure $githubWorkflowDispatch = null,
 	?Closure $githubWorkflowLock = null
 ): ResponseInterface {
@@ -314,7 +434,8 @@ function serve(
 		resource: RESOURCE,
 		authorizationServers: [ $config->issuer ],
 		scopesSupported: array_merge( [ SCOPE ], $config->githubRepositoryCreationEnabled ? githubScopes( $config ) : [],
-			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [] ),
+			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [],
+			$config->administrationReadSocket !== '' ? [ ADMIN_READ_SCOPE ] : [] ),
 		resourceName: 'Wikidebates'
 	);
 	$registry = new Registry();
@@ -459,6 +580,22 @@ function serve(
 		foreach ( WDIA_TOOLS as $name ) {
 			$toolScopes[$name] = [ SCOPE, WDIA_SCOPE ];
 		}
+	}
+
+	if ( $config->administrationReadSocket !== '' ) {
+		$adminExchange ??= static fn ( string $path, array $payload ): ?array => administrationExchange( $path, $payload );
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $wiki ): array =>
+				administrationReadPreflight( $config, $context, $request->getHeaderLine( 'Authorization' ), $wiki, $adminExchange ),
+			name: ADMIN_PREFLIGHT,
+			description: 'Observe only the configured PHP-FPM, cron, timer, socket, deployment lock and capacity for one wiki via an independently authenticated local broker. No configuration change, service restart, shell, SQL or activation.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'wiki' => [ 'type' => 'string', 'enum' => [ 'fr', 'en' ] ],
+			], 'required' => [ 'wiki' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] ]
+		);
+		$toolScopes[ADMIN_PREFLIGHT] = [ SCOPE, ADMIN_READ_SCOPE ];
 	}
 	$server = $server->build();
 	mirrorOAuthToolDescriptors( $registry );

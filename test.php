@@ -638,7 +638,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 		}
 		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
 			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
-			$cfg, $validator, $status, $create, $audit, $inspect, $receipt, $apply, WDIA_DIRECTORY, $protectMinerva, $dispatch, $workflowLock );
+			$cfg, $validator, $status, $create, $audit, $inspect, $receipt, $apply, WDIA_DIRECTORY, $protectMinerva, githubWorkflowDispatch: $dispatch, githubWorkflowLock: $workflowLock );
 	};
 	$read = $sign();
 	$write = $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE ] );
@@ -682,6 +682,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 			'diagnostics_read_granted' => true, 'github_repository_create_granted' => $granted,
 			'github_repository_settings_enabled' => false, 'github_repository_settings_granted' => false,
 			'github_minerva_protection_enabled' => false,
+			'administration_read_enabled' => false, 'administration_read_granted' => false,
 			'github_workflow_dispatch_enabled' => false, 'github_workflow_dispatch_granted' => false,
 			'wikidebia_enabled' => false, 'wikidebia_granted' => false ],
 			'validated scope observation without revealing credentials' );
@@ -902,7 +903,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 		'filename' => 'audit.yml', 'head' => str_repeat( 'a', 40 ), 'workflow_blob' => str_repeat( 'b', 40 ),
 		'allow_private' => false ];
 	$workflowConfig = new Config( $config->issuer, $config->subjectSha256, $config->client, true,
-		[], false, false, [ 'audit' => $workflowTarget ] );
+		[], false, false, githubWorkflowDispatchTargets: [ 'audit' => $workflowTarget ] );
 	$workflowToken = $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE . ' ' . WorkflowDispatchPolicy::SCOPE ] );
 	$request = [ 'target' => 'audit', 'request_id' => str_repeat( 'e', 32 ) ];
 	$workflowRpc = static fn ( array $params ): array => $rpc( $params, 'workflow.dispatch' );
@@ -1153,6 +1154,77 @@ try {
 
 
 
+
+( static function (): void {
+	$reconcileDir = __DIR__ . '/test-reconcile-' . bin2hex( random_bytes( 8 ) );
+	mkdir( $reconcileDir, 0700 );
+	mkdir( $reconcileDir . '/receipts', 0700 );
+	try {
+		$id = str_repeat( 'a', 40 );
+		$pins = [ 'farm' => str_repeat( 'c', 40 ), 'core' => str_repeat( 'd', 40 ),
+			'vector' => str_repeat( 'e', 40 ), 'minerva' => str_repeat( 'f', 40 ) ];
+		$now = time();
+		$old = [ 'schema' => 1, 'request_sha' => $id, 'state' => 'blocked', 'reason' => 'updater_not_complete',
+			'updated_at' => $now - 10, 'target_farm' => str_repeat( 'b', 40 ), 'target_core' => str_repeat( '1', 40 ),
+			'farm_head' => null, 'core_head' => null ];
+		$log = "private path never-emit\nUPDATE=AVAILABLE\n";
+		$raw = json_encode( $old, JSON_THROW_ON_ERROR ) . "\n";
+		$archive = $reconcileDir . '/receipts/' . $id . '.json';
+		$path = $reconcileDir . '/receipts/' . $id . '-' . $pins['farm'] . '.reconciled.json';
+		$status = $reconcileDir . '/status.json';
+		$write = static function ( string $name, string $content ): void {
+			file_put_contents( $name, $content );
+			chmod( $name, 0600 );
+		};
+		$write( $archive, $raw );
+		$write( $status, $raw );
+		$record = [ 'schema' => 1, 'kind' => 'superseded', 'request_sha' => $id,
+			'original_receipt_sha256' => hash( 'sha256', $raw ), 'original_log_sha256' => hash( 'sha256', $log ),
+			'observed' => $pins, 'observed_at' => $now ];
+		$observe = static fn () => deploymentReconciliation( $reconcileDir, $old, $log, $pins, $now );
+		check( $observe()['status'] === 'not_observed', 'no reconciliation record' );
+		$write( $path, json_encode( $record, JSON_THROW_ON_ERROR ) );
+		$result = $observe();
+		check( $result['status'] === 'recorded' && $result['original_state'] === 'blocked' &&
+			$result['deployment_authorized'] === false && $result['observed'] === $pins &&
+			!str_contains( json_encode( $result ), 'sha256' ) && !str_contains( json_encode( $result ), 'never-emit' ),
+			'reconciliation is a separate historical observation' );
+		foreach ( [ [ 'schema' => true ], [ 'request_sha' => str_repeat( '0', 40 ) ],
+			[ 'original_receipt_sha256' => str_repeat( '0', 64 ) ], [ 'original_log_sha256' => str_repeat( '0', 64 ) ],
+			[ 'observed_at' => $now + 1 ], [ 'observed_at' => $old['updated_at'] - 1 ],
+			[ 'observed' => array_replace( $pins, [ 'minerva' => str_repeat( '0', 40 ) ] ) ],
+			[ 'secret' => 'never-emit' ] ] as $bad ) {
+			$write( $path, json_encode( array_replace( $record, $bad ), JSON_THROW_ON_ERROR ) );
+			check( $observe()['status'] === 'unavailable', 'invalid reconciliation refused' );
+		}
+		$write( $path, json_encode( $record, JSON_THROW_ON_ERROR ) );
+		check( deploymentReconciliation( $reconcileDir, $old, $log . 'changed', $pins, $now )['status'] === 'unavailable',
+			'changed log refused' );
+		check( deploymentReconciliation( $reconcileDir, $old, $log, array_replace( $pins, [ 'farm' => str_repeat( '9', 40 ) ] ),
+			$now )['status'] === 'not_observed', 'different Farm requires separate reconciliation' );
+		$write( $status, $raw . "\n" );
+		check( $observe()['status'] === 'unavailable', 'status and archive mismatch refused' );
+		$write( $status, $raw );
+		chmod( $path, 0644 );
+		check( $observe()['status'] === 'unavailable', 'nonprivate reconciliation refused' );
+		chmod( $path, 0600 );
+		link( $path, $path . '.link' );
+		check( $observe()['status'] === 'unavailable', 'hardlinked reconciliation refused' );
+		unlink( $path . '.link' );
+		unlink( $path );
+		symlink( $archive, $path );
+		check( $observe()['status'] === 'unavailable', 'symlinked reconciliation refused' );
+		unlink( $path );
+	} finally {
+		@unlink( $path . '.link' );
+		@unlink( $path );
+		@unlink( $archive );
+		@unlink( $status );
+		rmdir( $reconcileDir . '/receipts' );
+		rmdir( $reconcileDir );
+	}
+} )();
+
 /** Verify the new capability at the real transport boundary with signed fixture JWTs. */
 function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
 	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, false, [], true );
@@ -1188,5 +1260,78 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 }
 
 checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
+
+
+function checkAdministrationIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$path = '/run/example-admin/broker.sock';
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $path );
+	$calls = [];
+	$fixture = [
+		'status' => 'observed', 'operation' => 'cache.host_preflight', 'wiki' => 'fr', 'observed_at' => time(),
+		'fpm_service' => 'active', 'cron_service' => 'active', 'maintenance_timer' => 'active', 'fpm_socket' => 'present',
+		'pending' => 'not_observed', 'farm_lock' => 'free_at_observation', 'load_1' => 1.5, 'disk_available_bytes' => 123456,
+		'activation_authorized' => false, 'cli_fpm_parity_verified' => false,
+	];
+	// Broker has fourteen fixed fields, plus the MCP adds one nonauthorizing note.
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): array {
+		$calls[] = [ $socket, $request ];
+		return array_replace( $fixture, [ 'wiki' => $request['wiki'], 'observed_at' => time() ] );
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, adminExchange: $exchange );
+	};
+	$read = $sign();
+	$admin = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$list = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $admin, $list )->getBody(), ADMIN_PREFLIGHT ), 'administration disabled by default' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $tools ) === 7 && $tools[ADMIN_PREFLIGHT]['securitySchemes'] === [
+		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ]
+	], 'one independently scoped administrative read tool' );
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE ], 'administration scope advertised only when enabled' );
+	$call = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => ADMIN_PREFLIGHT, 'arguments' => $args ] );
+	check( $send( $enabled, $read, $call( [ 'wiki' => 'fr' ] ) )->getStatusCode() === 403, 'diagnostic scope cannot administer' );
+	check( $send( $enabled, $sign( [ 'scope' => ADMIN_READ_SCOPE ] ), $call( [ 'wiki' => 'fr' ] ) )->getStatusCode() === 403,
+		'administration scope alone cannot bypass diagnostic identity' );
+	$send( $enabled, $admin, $call( [ 'wiki' => 'all' ] ) );
+	$send( $enabled, $admin, $call( [ 'wiki' => 'fr', 'token' => 'caller-supplied' ] ) );
+	$send( $enabled, $admin, $call( [ 'wiki' => 'fr', 'path' => '/etc/passwd' ] ) );
+	check( $calls === [], 'unauthorized or invalid arguments never reach local broker' );
+	$response = $send( $enabled, $admin, $call( [ 'wiki' => 'en' ] ) );
+	$body = (string)$response->getBody();
+	$result = json_decode( $body, true )['result']['structuredContent'];
+	check( $result['status'] === 'observed' && $result['wiki'] === 'en' &&
+		$result['activation_authorized'] === false && $result['cli_fpm_parity_verified'] === false &&
+		!str_contains( $body, $admin ) && !str_contains( $body, $path ), 'valid broker observation is expurgated' );
+	check( $calls === [ [ $path, [ 'schema' => 1, 'operation' => 'cache.host_preflight', 'wiki' => 'en', 'token' => $admin ] ] ],
+		'only original validated token and fixed operation reach broker' );
+	$now = time();
+	foreach ( [
+		[ 'secret' => 'never-emit' ], [ 'wiki' => 'en' ], [ 'observed_at' => $now - 31 ],
+		[ 'activation_authorized' => true ], [ 'cli_fpm_parity_verified' => true ],
+		[ 'fpm_service' => '/secret' ], [ 'load_1' => '1.0' ], [ 'disk_available_bytes' => -1 ],
+	] as $bad ) {
+		check( projectAdministrationPreflight( array_replace( $fixture, $bad ), 'fr', $now )['status'] === 'unavailable',
+			'invalid broker output refused' );
+	}
+	check( administrationExchange( '/run/example-admin/no-such.sock', [] ) === null, 'missing local socket fails closed' );
+	foreach ( [ '/tmp/socket.sock', '/run/../socket.sock', '/run/example-admin/../socket.sock', 'tcp://127.0.0.1:8080' ] as $bad ) {
+		try {
+			new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $bad );
+			check( false, 'unsafe socket rejected' );
+		} catch ( \RuntimeException ) {
+			check( true, 'unsafe socket rejected' );
+		}
+	}
+}
+
+checkAdministrationIntegration( $config, $validator, $sign, $status, $message );
 
 echo "MCP_SERVICE_TEST=PASS\n";
