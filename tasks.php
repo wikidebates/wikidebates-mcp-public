@@ -25,6 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
+		'internal_workload_observations' => [ 'scopes' => [ 'all' ], 'description' => 'Passive CPU samples by UTC day (page 1 today, through page 10); compact rows with column labels and coverage. Not continuous monitoring or attribution.', 'paginated' => true ],
 		'fpm_collector_sources' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded source fingerprints of the FPM monitoring collector and optional workload modules; not proof of execution or activation.' ],
 		'incident_requests' => [ 'scopes' => [ 'all' ], 'description' => 'Historical request-family samples and top-URL counts in pressure windows, by UTC day (pages 1–10). Not a census or PHP-cost attribution. No raw URLs or identities.', 'paginated' => true ],
 	];
@@ -35,7 +36,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 7, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 8, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -60,6 +61,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'incident_windows' => incidentWindows( $reports, $page, $now ),
 			'incident_requests' => incidentWindows( $reports, $page, $now, true ),
 			'fpm_collector_sources' => fpmCollectorSources( $reports, $now ),
+			'internal_workload_observations' => internalWorkloadObservations( $reports, $page, $now ),
 			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
@@ -713,7 +715,7 @@ function loadSnapshot( string $directory, string $lang ): ?array {
 
 /** Internal filenames and size limits only. */
 function readPrivateReport( string $directory, string $filename, int $maximum ): ?array {
-	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources)\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
+	if ( !preg_match( '/^(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3]))\.json$/D', $filename ) || @realpath( $directory ) !== $directory ) {
 		return null;
 	}
 	$parent = @lstat( $directory );
@@ -797,6 +799,83 @@ function fpmCollectorSources( string $directory, int $now ): array {
 	return [ 'status' => $row['directory_status'], 'observed_at' => $row['observed_at'],
 		'age_seconds' => $age, 'sources' => $rows, 'opt_in' => $row['opt_in'],
 		'note' => 'File identity at collection only. Compare exact GitHub source fingerprints; no proof of running code, cron, causal attribution or notification policy.' ] + $missing;
+}
+
+/** Compact fixed-shape passive samples; no process identities, raw JSON or causality. */
+function internalWorkloadObservations( string $directory, int $page, int $now ): array {
+	if ( $page < 1 || $page > 10 ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	$day = intdiv( $now, 86400 ) * 86400 - ( $page - 1 ) * 86400;
+	$missing = [ 'status' => 'unavailable', 'day_utc' => gmdate( 'Y-m-d', $day ), 'samples' => [],
+		'attribution' => 'not_established', 'notification_policy' => 'unchanged' ];
+	$record = readPrivateReport( $directory, 'workload-' . ( intdiv( $day, 86400 ) % 14 ) . '.json', 524288 );
+	if ( !is_array( $record ) || ( $record['schema'] ?? null ) !== 1 || ( $record['day'] ?? null ) !== $day ||
+		!is_bool( $record['limited'] ?? null ) || !is_array( $record['samples'] ?? null ) ||
+		!array_is_list( $record['samples'] ) || count( $record['samples'] ) > 300 ) {
+		return $missing;
+	}
+	$groups = [ 'ssh_descendant', 'cron_descendant', 'reviewed_service_candidate', 'apache_shared',
+		'php_fpm_shared', 'web_descendant', 'database_shared', 'launcher', 'observer', 'other_or_unknown' ];
+	$count = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 8192;
+	$seconds = static fn ( $v ): bool => ( is_int( $v ) || is_float( $v ) ) && is_finite( (float)$v ) && $v >= 0 && $v <= 1000000;
+	$list = static fn ( $v, int $n ): bool => is_array( $v ) && array_is_list( $v ) && count( $v ) === $n;
+	$safe = [];
+	$lastAt = null;
+	foreach ( $record['samples'] as $row ) {
+		if ( !$list( $row, 8 ) ) {
+			return $missing;
+		}
+		[ $start, $at, $elapsed, $host, $values, $first, $last, $changes ] = $row;
+		if ( !is_int( $start ) || !is_int( $at ) || $at < $day || $at >= $day + 86400 ||
+			$at > $now || $start > $at || $start < $at - 10 || ( $lastAt !== null && $at <= $lastAt ) ||
+			!$seconds( $elapsed ) || $elapsed < 0.1 || $elapsed > 9 ||
+			( $host !== null && ( !$list( $host, 2 ) || !$seconds( $host[0] ) || !$seconds( $host[1] ) ||
+				$host[0] <= 0 || $host[1] > $host[0] ) ) ||
+			!$list( $values, count( $groups ) ) || !$list( $changes, 4 ) ) {
+			return $missing;
+		}
+		foreach ( [ $first, $last ] as $scan ) {
+			if ( !$list( $scan, 6 ) || !$count( $scan[0] ) || !$count( $scan[1] ) ||
+				!$count( $scan[2] ) || !$count( $scan[3] ) || !is_bool( $scan[4] ) || !is_bool( $scan[5] ) ||
+				$scan[0] !== $scan[1] + $scan[2] || $scan[3] > $scan[1] ) {
+				return $missing;
+			}
+		}
+		foreach ( $changes as $value ) {
+			if ( !$count( $value ) ) {
+				return $missing;
+			}
+		}
+		$processes = 0;
+		foreach ( $values as $group ) {
+			if ( !$list( $group, 3 ) || !$count( $group[0] ) || !$count( $group[1] ) || $group[1] > $group[0] ||
+				( $group[2] === null ) !== ( $group[1] === 0 ) || ( $group[2] !== null && !$seconds( $group[2] ) ) ) {
+				return $missing;
+			}
+			$processes += $group[0];
+		}
+		if ( $processes !== $last[1] ) {
+			return $missing;
+		}
+		$safe[] = $row;
+		$lastAt = $at;
+	}
+	if ( $lastAt === null ) {
+		return $missing;
+	}
+	$age = $now - $lastAt;
+	return [
+		'status' => $page === 1 ? ( $age > 420 ? 'stale' : 'observed' ) : 'historical',
+		'day_utc' => $missing['day_utc'], 'latest_age_seconds' => $age, 'samples_count' => count( $safe ),
+		'limited' => $record['limited'], 'samples' => $safe,
+		'columns' => [ 'started_at', 'observed_at', 'elapsed_seconds', 'host', 'groups', 'first_scan', 'last_scan', 'changes' ],
+		'host_columns' => [ 'total_cpu_seconds', 'busy_cpu_seconds' ], 'group_order' => $groups,
+		'group_columns' => [ 'processes', 'measured', 'cpu_seconds' ],
+		'scan_columns' => [ 'listed', 'readable', 'unreadable', 'cgroup_unreadable', 'limited', 'scan_failed' ],
+		'change_columns' => [ 'disappeared_or_reused', 'new_or_reused', 'classification_changed', 'counter_regressed' ],
+		'note' => 'Discrete samples of visible processes only; short-lived processes between scans and shared-service origins are unobservable. Missing samples and null values are not zero. CPU seconds may exceed wall time. No causal inference or suppression.'
+	] + $missing;
 }
 
 /** Fixed UTC calendar day, selected only by the existing page number. */

@@ -45,6 +45,24 @@ changed, no new schedule, permissions, source inventory or OAuth scope.
 The private report is optional and cannot interrupt the existing
 collector or queued maintenance processing.
 
+### Passive internal workload observations
+
+The read-only `internal_workload_observations` task (scope all; pages
+1–10, UTC days) captures the existing optional workload collector's
+private latest.json on the existing MCP collection tick. It never runs
+the workload probe itself. Only a fixed numeric projection of fresh
+samples (at most 420 seconds old at capture) is retained, in 14 private
+daily ring slots with at most 300 distinct sample times per day and
+bounded file sizes. Expired slots are overwritten or removed on collection;
+no raw commands, process identities, IPs, or new schedule. Repeated polls
+do not create observations or refresh their time. Missing or invalid
+sources do not manufacture zero CPU observations. The API independently
+validates each compact row and provides its column and group order.
+A current day's last sample older than 420 seconds is explicitly stale;
+past UTC days are historical. The data are discrete, not full-window
+coverage, and cannot authorize suppression or establish cause. Longer
+term aggregate trends are not implemented by this task.
+
 ## Approved workflow dispatch (disabled by default)
 
 The existing GitHub operation catalog optionally supports `workflow.dispatch`.

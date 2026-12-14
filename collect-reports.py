@@ -6,6 +6,7 @@ from functools import partial
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -785,6 +786,161 @@ def observe_fpm_sources(cache, now):
 		return result
 
 
+
+# Fixed daily ring: retain observations, not process identities or commands.
+WORKLOAD_GROUPS = ('ssh_descendant', 'cron_descendant', 'reviewed_service_candidate',
+	'apache_shared', 'php_fpm_shared', 'web_descendant', 'database_shared',
+	'launcher', 'observer', 'other_or_unknown')
+WORKLOAD_SCAN = ('listed', 'readable', 'unreadable', 'cgroup_unreadable', 'limited', 'scan_failed')
+WORKLOAD_CHANGES = ('disappeared_or_reused', 'new_or_reused', 'classification_changed', 'counter_regressed')
+WORKLOAD_DAYS = 14
+WORKLOAD_LIMIT = 300
+WORKLOAD_BYTES = 524288
+WORKLOAD_MAX_AGE = 420
+
+
+def workload_count(value):
+	return type(value) is int and 0 <= value <= 8192
+
+
+def workload_seconds(value):
+	return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1000000
+
+
+def workload_day(at):
+	return at // 86400 * 86400
+
+
+def workload_name(day):
+	return f'workload-{day // 86400 % WORKLOAD_DAYS}.json'
+
+
+def workload_row_valid(row, day, now):
+	if not isinstance(row, list) or len(row) != 8:
+		return False
+	start, at, elapsed, host, groups, first, last, changes = row
+	if (type(start) is not int or type(at) is not int or not day <= at < day + 86400
+			or not 0 <= at - start <= 10 or at > now or not workload_seconds(elapsed) or not 0.1 <= elapsed <= 9):
+		return False
+	if host is not None and (not isinstance(host, list) or len(host) != 2 or not all(map(workload_seconds, host))
+			or not 0 <= host[1] <= host[0] or host[0] <= 0):
+		return False
+	for scan in (first, last):
+		if (not isinstance(scan, list) or len(scan) != 6 or not all(map(workload_count, scan[:4]))
+				or any(type(flag) is not bool for flag in scan[4:])
+				or scan[0] != scan[1] + scan[2] or scan[3] > scan[1]):
+			return False
+	if not isinstance(changes, list) or len(changes) != 4 or not all(map(workload_count, changes)):
+		return False
+	if not isinstance(groups, list) or len(groups) != len(WORKLOAD_GROUPS):
+		return False
+	for group in groups:
+		if (not isinstance(group, list) or len(group) != 3 or not all(map(workload_count, group[:2]))
+				or group[1] > group[0] or (group[2] is None) != (group[1] == 0)
+				or (group[2] is not None and not workload_seconds(group[2]))):
+			return False
+	return sum(group[0] for group in groups) == last[1]
+
+
+def project_workload(raw, now):
+	if (type(raw) is not dict or type(raw.get('schema')) is not int or raw['schema'] != 1
+			or raw.get('scope') != 'visible_processes_two_snapshots'
+			or raw.get('attribution') != 'not_established' or raw.get('notification_policy') != 'unchanged'):
+		raise ValueError('unsupported workload sample')
+	def stamp(value):
+		if not isinstance(value, str) or len(value) > 40:
+			raise ValueError('invalid workload timestamp')
+		parsed = datetime.datetime.fromisoformat(value)
+		if parsed.utcoffset() != datetime.timedelta(0):
+			raise ValueError('non-UTC workload timestamp')
+		return int(parsed.timestamp())
+	start, at = stamp(raw['started_utc']), stamp(raw['observed_utc'])
+	coverage = raw['coverage']
+	if coverage['between_samples'] != 'short_lived_processes_unobservable':
+		raise ValueError('unsupported sampling model')
+	host = raw['host']
+	row = [start, at, raw['sample_elapsed_seconds'],
+		None if host is None else [host['total_cpu_seconds'], host['busy_cpu_seconds']],
+		[[raw['groups'][name][key] for key in ('processes', 'measured', 'cpu_seconds')] for name in WORKLOAD_GROUPS],
+		[coverage['first'][key] for key in WORKLOAD_SCAN],
+		[coverage['last'][key] for key in WORKLOAD_SCAN],
+		[coverage[key] for key in WORKLOAD_CHANGES]]
+	if not workload_row_valid(row, workload_day(at), now):
+		raise ValueError('invalid workload sample')
+	return row
+
+
+def read_workload_sample(cache, now):
+	path = cache / 'wikidebates-internal-workload'
+	private_dir(path)
+	fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		if stable_source_stat(path.lstat()) != stable_source_stat(os.fstat(fd)):
+			raise ValueError('workload directory changed')
+		data, _ = read_monitor_source(fd, 'latest.json', 16384, (0o600,))
+		return project_workload(json.loads(data), now)
+	finally:
+		os.close(fd)
+
+
+def refresh_workload_reports(directory, cache, now):
+	"""Called under the existing collection lock; deduplicate sample times, not poll times."""
+	private_dir(directory)
+	oldest = workload_day(now) - (WORKLOAD_DAYS - 1) * 86400
+	# Fixed slots only; expiry by publication time is conservative around midnight.
+	for slot in range(WORKLOAD_DAYS):
+		path = directory / f'workload-{slot}.json'
+		try:
+			info = path.lstat()
+			if private_file(info) and info.st_mtime < oldest:
+				path.unlink()
+		except FileNotFoundError:
+			pass
+	row = read_workload_sample(cache, now)
+	at = row[1]
+	if now - at > WORKLOAD_MAX_AGE:
+		return
+	day = workload_day(at)
+	name = workload_name(day)
+	fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		try:
+			raw, _ = read_monitor_source(fd, name, WORKLOAD_BYTES, (0o600,))
+			record = json.loads(raw)
+		except FileNotFoundError:
+			record = None
+	finally:
+		os.close(fd)
+	if record is not None:
+		if (not isinstance(record, dict) or type(record.get('schema')) is not int or record['schema'] != 1
+				or type(record.get('day')) is not int or record['day'] % 86400 != 0
+				or workload_name(record['day']) != name or record['day'] > day
+				or type(record.get('limited')) is not bool or not isinstance(record.get('samples'), list)
+				or len(record['samples']) > WORKLOAD_LIMIT):
+			raise ValueError('invalid workload history')
+		if record['day'] != day:
+			if record['day'] >= oldest:
+				raise ValueError('workload slot collision')
+			record = None
+	if record is None:
+		record = {'schema': 1, 'day': day, 'limited': False, 'samples': []}
+	rows = record['samples']
+	if (not all(workload_row_valid(item, day, now) for item in rows)
+			or any(a[1] >= b[1] for a, b in zip(rows, rows[1:]))):
+		raise ValueError('invalid stored workload rows')
+	if rows and at <= rows[-1][1]:
+		if at == rows[-1][1] and row != rows[-1]:
+			raise ValueError('conflicting workload sample')
+		return
+	rows.append(row)
+	if len(rows) > WORKLOAD_LIMIT:
+		record['limited'] = True
+		del rows[0]
+	# Rebuild the envelope; never propagate extraneous stored fields.
+	publish_private_report(directory, name, {'schema': 1, 'day': day,
+		'limited': record['limited'], 'samples': rows}, WORKLOAD_BYTES)
+
+
 def publish(directory, lang, report):
 	if lang not in ('fr', 'en'):
 		raise ValueError('invalid wiki')
@@ -792,7 +948,7 @@ def publish(directory, lang, report):
 
 
 def publish_private_report(directory, filename, report, maximum):
-	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources)\.json', filename):
+	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3]))\.json', filename):
 		raise ValueError('invalid private report name')
 	private_dir(directory)
 	target = directory / filename
@@ -866,6 +1022,11 @@ def main():
 		except (OSError, ValueError, RuntimeError):
 			# Optional source observation cannot stop established collection or queued jobs.
 			print('MCP_FPM_SOURCE_REPORT_UNAVAILABLE', flush=True)
+		try:
+			cache = Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.cache'
+			refresh_workload_reports(directory, cache, int(time.time()))
+		except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
+			print('MCP_WORKLOAD_REPORT_UNAVAILABLE', flush=True)
 		try:
 			state = maintenance_jobs.run_one( private / 'jobs-v1', farm, heads, run, current_heads, fd,
 				lambda: (private / 'current').resolve() == release )

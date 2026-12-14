@@ -316,6 +316,104 @@ class FpmSourceTests(unittest.TestCase):
 			collector.publish_private_report(self.cache, 'fpm-sources.json', report, 4096)
 
 
+
+class WorkloadReportTests(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.root = Path(self.tmp.name).resolve()
+		self.cache = self.root / 'cache'
+		self.cache.mkdir(mode=0o700)
+		self.source = self.cache / 'wikidebates-internal-workload'
+		self.source.mkdir(mode=0o700)
+		self.reports = self.root / 'reports'
+		self.reports.mkdir(mode=0o700)
+		self.now = collector.workload_day(int(collector.time.time())) + 3600
+
+	def raw(self, at):
+		def stamp(value):
+			return collector.datetime.datetime.fromtimestamp(value, collector.datetime.timezone.utc).isoformat()
+		scan = dict(zip(collector.WORKLOAD_SCAN, [1, 1, 0, 0, False, False]))
+		groups = {name: {'processes': 0, 'measured': 0, 'cpu_seconds': None} for name in collector.WORKLOAD_GROUPS}
+		groups['ssh_descendant'] = {'processes': 1, 'measured': 1, 'cpu_seconds': 0.75}
+		return {'schema': 1, 'scope': 'visible_processes_two_snapshots', 'attribution': 'not_established',
+			'notification_policy': 'unchanged', 'started_utc': stamp(at - 1), 'observed_utc': stamp(at),
+			'sample_elapsed_seconds': 1.02, 'host': {'total_cpu_seconds': 12, 'busy_cpu_seconds': 1},
+			'groups': groups, 'coverage': {'first': scan, 'last': scan,
+				'between_samples': 'short_lived_processes_unobservable', **dict.fromkeys(collector.WORKLOAD_CHANGES, 0)},
+			'raw': 'secret-test-marker'}
+
+	def write(self, data):
+		path = self.source / 'latest.json'
+		path.write_text(json.dumps(data))
+		path.chmod(0o600)
+
+	def record(self, at):
+		return json.loads((self.reports / collector.workload_name(collector.workload_day(at))).read_text())
+
+	def test_dedup_and_projection(self):
+		self.write(self.raw(self.now))
+		collector.refresh_workload_reports(self.reports, self.cache, self.now)
+		collector.refresh_workload_reports(self.reports, self.cache, self.now + 60)
+		first = self.record(self.now)
+		self.assertEqual(len(first['samples']), 1)
+		self.assertEqual(first['samples'][0][4][0], [1, 1, 0.75])
+		self.assertNotIn('secret-test-marker', json.dumps(first))
+		self.write(self.raw(self.now + 300))
+		collector.refresh_workload_reports(self.reports, self.cache, self.now + 300)
+		self.assertEqual(len(self.record(self.now)['samples']), 2)
+
+	def test_stale_future_conflict_and_bad_sample(self):
+		self.write(self.raw(self.now - 421))
+		collector.refresh_workload_reports(self.reports, self.cache, self.now)
+		self.assertEqual(list(self.reports.iterdir()), [])
+		for change in ({'attribution': 'internal'}, {'sample_elapsed_seconds': float('nan')},
+				{'observed_utc': '2099-01-01T00:00:00+00:00'}, {'groups': {}}):
+			self.write(dict(self.raw(self.now), **change))
+			with self.assertRaises((ValueError, KeyError)):
+				collector.refresh_workload_reports(self.reports, self.cache, self.now)
+		self.write(self.raw(self.now))
+		collector.refresh_workload_reports(self.reports, self.cache, self.now)
+		before = self.record(self.now)
+		self.write(dict(self.raw(self.now), sample_elapsed_seconds=2))
+		with self.assertRaises(ValueError):
+			collector.refresh_workload_reports(self.reports, self.cache, self.now + 1)
+		self.assertEqual(self.record(self.now), before)
+
+	def test_midnight_and_ring_reuse(self):
+		day = collector.workload_day(self.now)
+		self.write(self.raw(day - 1))
+		collector.refresh_workload_reports(self.reports, self.cache, day + 1)
+		self.write(self.raw(day + 300))
+		collector.refresh_workload_reports(self.reports, self.cache, day + 300)
+		self.assertEqual(len(self.record(day - 1)['samples']), 1)
+		self.assertEqual(len(self.record(day)['samples']), 1)
+		future = day + 14 * 86400 + 300
+		self.write(self.raw(future))
+		collector.refresh_workload_reports(self.reports, self.cache, future)
+		self.assertEqual(self.record(future)['day'], collector.workload_day(future))
+
+	def test_unsafe_source_and_limit(self):
+		self.write(self.raw(self.now))
+		path = self.source / 'latest.json'
+		path.chmod(0o644)
+		with self.assertRaises(ValueError):
+			collector.refresh_workload_reports(self.reports, self.cache, self.now)
+		path.unlink()
+		path.symlink_to(self.root / 'missing')
+		with self.assertRaises((OSError, ValueError)):
+			collector.refresh_workload_reports(self.reports, self.cache, self.now)
+		path.unlink()
+		with mock.patch.object(collector, 'WORKLOAD_LIMIT', 2):
+			for i in range(3):
+				at = self.now + i
+				self.write(self.raw(at))
+				collector.refresh_workload_reports(self.reports, self.cache, at)
+			result = self.record(self.now)
+			self.assertTrue(result['limited'])
+			self.assertEqual([x[1] for x in result['samples']], [self.now + 1, self.now + 2])
+
+
 class IncidentReportTests(unittest.TestCase):
 	def test_archive_projection_and_publication(self):
 		with tempfile.TemporaryDirectory() as name:
