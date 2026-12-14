@@ -76,6 +76,22 @@ function githubOperationCatalog( ?Config $config = null ): array {
 			], 'required' => [ 'expected_main' ], 'additionalProperties' => false ],
 		];
 	}
+	if ( $config !== null && $config->githubWorkflowDispatchTargets !== [] ) {
+		$catalog['workflow.dispatch'] = [
+			'description' => 'Launch one explicitly approved diagnostic or test workflow at its configured main commit, without inputs. Reuse the same request ID to inspect a previous attempt; never retry an uncertain dispatch with a new ID.',
+			'scope' => WorkflowDispatchPolicy::SCOPE,
+			'github_permissions' => WorkflowDispatchPolicy::PERMISSIONS,
+			'destructive' => false,
+			'parameters' => [
+				'type' => 'object',
+				'properties' => [
+					'target' => [ 'type' => 'string', 'enum' => array_keys( $config->githubWorkflowDispatchTargets ) ],
+					'request_id' => [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}$' ],
+				],
+				'required' => [ 'target', 'request_id' ], 'additionalProperties' => false,
+			],
+		];
+	}
 	return $catalog;
 }
 
@@ -118,7 +134,8 @@ function appendGithubAudit( string $directory, array $entry ): void {
 /** Internal dispatcher. The SDK supplies a validated, request-local access token. */
 function executeGithubOperation(
 	string $operation, array $parameters, ?AccessToken $token, Config $config,
-	Closure $create, Closure $audit, ?Closure $setMergeMethods = null, ?Closure $createMinervaProtection = null
+	Closure $create, Closure $audit, ?Closure $setMergeMethods = null, ?Closure $createMinervaProtection = null,
+	?Closure $workflowDispatch = null, ?Closure $workflowReceipt = null, ?Closure $workflowLock = null
 ): array {
 	$definition = githubOperationCatalog( $config )[$operation] ?? null;
 	if ( !$config->githubRepositoryCreationEnabled || $definition === null ||
@@ -129,6 +146,11 @@ function executeGithubOperation(
 		$token->getClientId() !== $config->client || $token->getClaim( 'iss' ) !== $config->issuer
 	) {
 		return [ 'status' => 'denied' ];
+	}
+	if ( $operation === 'workflow.dispatch' ) {
+		return $workflowDispatch === null || $workflowReceipt === null || $workflowLock === null ?
+			[ 'status' => 'denied', 'dispatch_attempted' => false ] :
+			executeGithubWorkflowDispatch( $parameters, $config, $workflowDispatch, $audit, $workflowReceipt, $workflowLock );
 	}
 	if ( $operation === 'repository.merge_methods.set' ) {
 		return $setMergeMethods === null ? [ 'status' => 'denied' ] :
@@ -203,6 +225,68 @@ function executeGithubOperation(
 		$safe['audit_completed'] = false;
 	}
 	return $safe;
+}
+
+/** The request ID is a durable local replay key, not a GitHub idempotency guarantee. */
+function executeGithubWorkflowDispatch(
+	array $parameters, Config $config, Closure $apply, Closure $audit, Closure $receipt, Closure $lock
+): array {
+	$alias = $parameters['target'] ?? null;
+	$id = $parameters['request_id'] ?? null;
+	if ( count( $parameters ) !== 2 || array_diff( array_keys( $parameters ), [ 'target', 'request_id' ] ) ||
+		!WorkflowDispatchPolicy::validAlias( $alias ) || !is_string( $id ) ||
+		!preg_match( '/\A[a-f0-9]{32}\z/D', $id )
+	) {
+		return [ 'status' => 'invalid_request', 'dispatch_attempted' => false ];
+	}
+	$target = $config->githubWorkflowDispatchTargets[$alias] ?? null;
+	if ( !WorkflowDispatchPolicy::validTarget( $target ) ) {
+		return [ 'status' => 'denied', 'dispatch_attempted' => false ];
+	}
+	try {
+		$result = $lock( static function () use ( $config, $alias, $id, $target, $apply, $audit, $receipt ): array {
+			$prior = $receipt( $id, $config->subjectSha256, 'workflow.dispatch' );
+			if ( in_array( $prior['status'] ?? null, [ 'started_only', 'completed' ], true ) ) {
+				return [ 'status' => 'request_already_recorded', 'operation_id' => $id,
+					'dispatch_attempted' => false ];
+			}
+			if ( ( $prior['status'] ?? null ) !== 'not_found' ) {
+				return [ 'status' => 'audit_unavailable', 'dispatch_attempted' => false ];
+			}
+			$record = [
+				'id' => $id, 'operation' => 'workflow.dispatch', 'principal_sha256' => $config->subjectSha256,
+				'repository' => GitHubRepositoryCreation::ORGANIZATION . '/' . $target['name'], 'target' => $alias,
+			] + array_diff_key( $target, [ 'name' => true ] );
+			try {
+				$audit( $record + [ 'event' => 'started', 'at' => gmdate( DATE_ATOM ) ] );
+			} catch ( Throwable ) {
+				return [ 'status' => 'audit_unavailable', 'dispatch_attempted' => false ];
+			}
+			try {
+				$response = $apply( $target );
+			} catch ( Throwable ) {
+				$response = [ 'status' => 'unknown' ];
+			}
+			$projection = WorkflowDispatchPolicy::project( $response );
+			$safe = [ 'status' => $projection['outcome'], 'operation_id' => $id,
+				'repository' => $record['repository'], 'target' => $alias, 'head' => $target['head'] ] +
+				array_diff_key( $projection, [ 'outcome' => true ] );
+			try {
+				$audit( $record + [ 'event' => 'finished', 'at' => gmdate( DATE_ATOM ) ] + $projection );
+				$safe['audit_completed'] = true;
+			} catch ( Throwable ) {
+				$safe['audit_completed'] = false;
+			}
+			return $safe;
+		} );
+		if ( in_array( $result['status'] ?? null, [ 'operation_busy', 'lock_unavailable' ], true ) ) {
+			return [ 'status' => $result['status'], 'dispatch_attempted' => false ];
+		}
+		return $result;
+	} catch ( Throwable ) {
+		// If execution state is unclear, inspect the same receipt, never submit a new request ID.
+		return [ 'status' => 'unknown', 'operation_id' => $id, 'dispatch_attempted' => null ];
+	}
 }
 
 /** Internal, called only after verified principal and operation-specific OAuth checks. */
@@ -355,6 +439,19 @@ function githubAuditDetails( array $row, string $operation ): ?array {
 			is_string( $row['expected_main'] ?? null ) && preg_match( '/\A[a-f0-9]{40}\z/D', $row['expected_main'] ) ?
 			[ 'repository_id' => $row['repository_id'], 'expected_main' => $row['expected_main'] ] : null;
 	}
+	if ( $operation === 'workflow.dispatch' ) {
+		$repo = $row['repository'] ?? null;
+		$prefix = GitHubRepositoryCreation::ORGANIZATION . '/';
+		if ( !is_string( $repo ) || !str_starts_with( $repo, $prefix ) || !WorkflowDispatchPolicy::validAlias( $row['target'] ?? null ) ) {
+			return null;
+		}
+		$target = [ 'name' => substr( $repo, strlen( $prefix ) ) ];
+		foreach ( [ 'repository_id', 'workflow_id', 'filename', 'head', 'workflow_blob', 'allow_private' ] as $key ) {
+			$target[$key] = $row[$key] ?? null;
+		}
+		return WorkflowDispatchPolicy::validTarget( $target ) ?
+			[ 'target' => $row['target'] ] + array_diff_key( $target, [ 'name' => true ] ) : null;
+	}
 	$id = $row['repository_id'] ?? null;
 	$expected = GitHubRepositoryCreation::normalizeMergeMethods( $row['expected'] ?? null );
 	$desired = GitHubRepositoryCreation::normalizeMergeMethods( $row['desired'] ?? null );
@@ -384,6 +481,11 @@ function githubInspectionCatalog(): array {
 			'scope' => GitHubRepositoryCreation::SETTINGS_SCOPE, 'github_permissions' => [],
 			'parameters' => [ 'operation_id' => '32 lowercase hexadecimal characters' ],
 		],
+		'operation.workflow_dispatch_receipt' => [
+			'description' => 'Read the authenticated principal’s bounded workflow dispatch receipt. No GitHub request or retry.',
+			'scope' => WorkflowDispatchPolicy::SCOPE, 'github_permissions' => [],
+			'parameters' => [ 'operation_id' => '32 lowercase hexadecimal characters' ],
+		],
 		'operation.settings_receipt' => [
 			'description' => 'Read a bounded private merge-method operation receipt for the same authenticated principal. No GitHub request.',
 			'scope' => GitHubRepositoryCreation::SETTINGS_SCOPE, 'github_permissions' => [],
@@ -396,7 +498,7 @@ function githubInspectionCatalog(): array {
 function readGithubAuditReceipt(
 	string $directory, string $id, string $principal, string $operation = 'repository.create'
 ): array {
-	if ( !in_array( $operation, [ 'repository.create', 'repository.merge_methods.set', 'repository.minerva_protection.create' ], true ) ||
+	if ( !in_array( $operation, [ 'repository.create', 'repository.merge_methods.set', 'repository.minerva_protection.create', 'workflow.dispatch' ], true ) ||
 		!preg_match( '/\A[a-f0-9]{32}\z/D', $id )
 	) {
 		return [ 'status' => 'invalid_request' ];
@@ -470,6 +572,7 @@ function readGithubAuditReceipt(
 			$outcomes = match ( $operation ) {
 				'repository.create' => [ 'created', 'rejected', 'unknown' ],
 				'repository.minerva_protection.create' => githubMinervaProtectionOutcomes(),
+				'workflow.dispatch' => WorkflowDispatchPolicy::outcomes(),
 				default => githubSettingsOutcomes(),
 			};
 			if ( !in_array( $end['outcome'] ?? null, $outcomes, true ) ||
@@ -490,6 +593,17 @@ function readGithubAuditReceipt(
 				}
 				$result['write_attempted'] = $projected['write_attempted'];
 				$result['ruleset_id'] = $projected['ruleset_id'];
+			}
+			if ( $operation === 'workflow.dispatch' ) {
+				$projected = WorkflowDispatchPolicy::project( [ 'status' => $end['outcome'] ] + $end );
+				if ( $projected['outcome'] !== $end['outcome'] ||
+					$projected['dispatch_attempted'] !== ( $end['dispatch_attempted'] ?? null ) ||
+					$projected['run_id'] !== ( $end['run_id'] ?? null )
+				) {
+					return [ 'status' => 'unavailable', 'reason' => 'journal_mismatch' ];
+				}
+				$result['dispatch_attempted'] = $projected['dispatch_attempted'];
+				$result['run_id'] = $projected['run_id'];
 			}
 			if ( $operation === 'repository.merge_methods.set' ) {
 				$result['before'] = GitHubRepositoryCreation::normalizeMergeMethods( $end['before'] ?? null );
@@ -552,6 +666,7 @@ function executeGithubInspection(
 			match ( $operation ) {
 				'operation.settings_receipt' => 'repository.merge_methods.set',
 				'operation.minerva_protection_receipt' => 'repository.minerva_protection.create',
+				'operation.workflow_dispatch_receipt' => 'workflow.dispatch',
 				default => 'repository.create',
 			} );
 	} catch ( Throwable ) {

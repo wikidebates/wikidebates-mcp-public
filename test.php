@@ -601,8 +601,15 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 		$inspectionCalls[] = [ $name, $rules, $protection ];
 		return [ 'status' => 'observed' ];
 	};
-	$receipt = static fn ( string $id, string $principal, string $operation = 'repository.create' ): array =>
-		[ 'status' => 'completed', 'operation_id' => $id, 'operation' => $operation ];
+	$receipt = static function ( string $id, string $principal, string $operation = 'repository.create' ) use ( &$entries ): array {
+		if ( $operation === 'workflow.dispatch' ) {
+			$matches = array_values( array_filter( $entries, static fn ( $entry ) =>
+				$entry['operation'] === $operation && $entry['id'] === $id && $entry['principal_sha256'] === $principal ) );
+			return [ 'status' => count( $matches ) === 0 ? 'not_found' : ( count( $matches ) === 1 ? 'started_only' : 'completed' ),
+				'operation_id' => $id, 'operation' => $operation ];
+		}
+		return [ 'status' => 'completed', 'operation_id' => $id, 'operation' => $operation ];
+	};
 	$settingsCalls = [];
 	$apply = static function ( string $name, int $id, array $expected, array $desired ) use ( &$settingsCalls ): array {
 		$settingsCalls[] = [ $name, $id, $expected, $desired ];
@@ -615,8 +622,15 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 		return [ 'status' => 'created', 'write_attempted' => true, 'ruleset_id' => 999,
 			'token_revoked' => true, 'raw' => 'never-emit' ];
 	};
+	$dispatchCalls = [];
+	$dispatch = static function ( array $target ) use ( &$dispatchCalls ): array {
+		$dispatchCalls[] = $target;
+		return [ 'status' => 'dispatched', 'dispatch_attempted' => true, 'run_id' => 999,
+			'token_revoked' => true, 'raw' => 'never-emit' ];
+	};
+	$workflowLock = static fn ( Closure $apply ): array => $apply();
 	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp',
-		string $method = 'POST' ) use ( $validator, $status, $create, $audit, $inspect, $receipt, $apply, $protectMinerva ) {
+		string $method = 'POST' ) use ( $validator, $status, $create, $audit, $inspect, $receipt, $apply, $protectMinerva, $dispatch, $workflowLock ) {
 		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
 			'MCP-Protocol-Version' => '2025-11-25' ];
 		if ( $token !== null ) {
@@ -624,7 +638,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 		}
 		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
 			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
-			$cfg, $validator, $status, $create, $audit, $inspect, $receipt, $apply, WDIA_DIRECTORY, $protectMinerva );
+			$cfg, $validator, $status, $create, $audit, $inspect, $receipt, $apply, WDIA_DIRECTORY, $protectMinerva, githubWorkflowDispatch: $dispatch, githubWorkflowLock: $workflowLock );
 	};
 	$read = $sign();
 	$write = $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE ] );
@@ -669,6 +683,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 			'github_repository_settings_enabled' => false, 'github_repository_settings_granted' => false,
 			'github_minerva_protection_enabled' => false,
 			'administration_read_enabled' => false, 'administration_read_granted' => false,
+			'github_workflow_dispatch_enabled' => false, 'github_workflow_dispatch_granted' => false,
 			'wikidebia_enabled' => false, 'wikidebia_granted' => false ],
 			'validated scope observation without revealing credentials' );
 	}
@@ -882,6 +897,53 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 	check( $body['status'] === 'created' && $body['audit_completed'] === false && count( $protectionCalls ) === 2,
 		'protection audit completion failure preserves result without retry' );
 	$failEnd = false;
+
+	// Workflow dispatch has a separate scope, exact private target, durable replay key and no arbitrary input.
+	$workflowTarget = [ 'name' => 'fixture-repo', 'repository_id' => 123, 'workflow_id' => 456,
+		'filename' => 'audit.yml', 'head' => str_repeat( 'a', 40 ), 'workflow_blob' => str_repeat( 'b', 40 ),
+		'allow_private' => false ];
+	$workflowConfig = new Config( $config->issuer, $config->subjectSha256, $config->client, true,
+		[], false, false, githubWorkflowDispatchTargets: [ 'audit' => $workflowTarget ] );
+	$workflowToken = $sign( [ 'scope' => SCOPE . ' ' . GitHubRepositoryCreation::WRITE_SCOPE . ' ' . WorkflowDispatchPolicy::SCOPE ] );
+	$request = [ 'target' => 'audit', 'request_id' => str_repeat( 'e', 32 ) ];
+	$workflowRpc = static fn ( array $params ): array => $rpc( $params, 'workflow.dispatch' );
+	$entries = [];
+	check( isset( githubOperationCatalog( $workflowConfig )['workflow.dispatch'] ) &&
+		!isset( githubOperationCatalog( $enabled )['workflow.dispatch'] ) &&
+		in_array( WorkflowDispatchPolicy::SCOPE, githubScopes( $workflowConfig ), true ), 'workflow explicitly enabled' );
+	$metadata = json_decode( (string)$send( $workflowConfig, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( in_array( WorkflowDispatchPolicy::SCOPE, $metadata['scopes_supported'], true ), 'workflow OAuth scope advertised' );
+	$send( $enabled, $workflowToken, $workflowRpc( $request ) );
+	$send( $workflowConfig, $write, $workflowRpc( $request ) );
+	$send( $workflowConfig, $read, $workflowRpc( $request ) );
+	$send( $workflowConfig, $workflowToken, $workflowRpc( $request + [ 'ref' => 'other' ] ) );
+	$send( $workflowConfig, $workflowToken, $workflowRpc( array_replace( $request, [ 'target' => 'unknown' ] ) ) );
+	$send( $workflowConfig, $workflowToken, $workflowRpc( array_replace( $request, [ 'request_id' => 'invalid' ] ) ) );
+	check( $entries === [] && $dispatchCalls === [], 'unauthorized or arbitrary workflow call never executes' );
+	$failAudit = true;
+	check( str_contains( (string)$send( $workflowConfig, $workflowToken, $workflowRpc( $request ) )->getBody(),
+		'audit_unavailable' ) && $dispatchCalls === [], 'workflow audit required before dispatch' );
+	$failAudit = false;
+	$body = json_decode( (string)$send( $workflowConfig, $workflowToken, $workflowRpc( $request ) )->getBody(), true )['result']['structuredContent'];
+	check( $body['status'] === 'dispatched' && $body['run_id'] === 999 && $body['audit_completed'] &&
+		$dispatchCalls === [ $workflowTarget ] && count( $entries ) === 2 &&
+		$entries[0]['id'] === $request['request_id'] && $entries[1]['outcome'] === 'dispatched' &&
+		!str_contains( json_encode( $body ), 'never-emit' ), 'approved workflow and correlated audit' );
+	check( str_contains( (string)$send( $workflowConfig, $workflowToken, $workflowRpc( $request ) )->getBody(),
+		'request_already_recorded' ) && count( $dispatchCalls ) === 1, 'same workflow request cannot replay' );
+	$receiptCall = $inspection( 'operation.workflow_dispatch_receipt', [ 'operation_id' => $request['request_id'] ] );
+	check( str_contains( (string)$send( $workflowConfig, $write, $receiptCall )->getBody(), 'denied' ) &&
+		str_contains( (string)$send( $workflowConfig, $workflowToken, $receiptCall )->getBody(), 'completed' ),
+		'workflow receipt requires dedicated scope' );
+	$failEnd = true;
+	$second = array_replace( $request, [ 'request_id' => str_repeat( 'f', 32 ) ] );
+	$body = json_decode( (string)$send( $workflowConfig, $workflowToken, $workflowRpc( $second ) )->getBody(), true )['result']['structuredContent'];
+	check( $body['status'] === 'dispatched' && $body['audit_completed'] === false && count( $dispatchCalls ) === 2,
+		'completion failure preserves accepted workflow result' );
+	check( str_contains( (string)$send( $workflowConfig, $workflowToken, $workflowRpc( $second ) )->getBody(),
+		'request_already_recorded' ) && count( $dispatchCalls ) === 2, 'started-only receipt prevents replay' );
+	$failEnd = false;
+
 	$dir = __DIR__ . '/.github-audit-test-' . bin2hex( random_bytes( 8 ) );
 	mkdir( $dir, 0700 );
 	try {
@@ -940,6 +1002,20 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 			!str_contains( json_encode( $receipt ), 'never-emit' ) &&
 			readGithubAuditReceipt( $dir, $id, $config->subjectSha256 )['status'] === 'not_found',
 			'persisted fixed protection receipt is operation-bound' );
+		$id = str_repeat( 'e', 32 );
+		$row = [ 'id' => $id, 'operation' => 'workflow.dispatch', 'principal_sha256' => $config->subjectSha256,
+			'repository' => 'wikidebates/fixture-repo', 'target' => 'audit', 'at' => '2026-12-09T21:40:00+00:00',
+			'secret' => 'never-emit' ] + array_diff_key( $workflowTarget, [ 'name' => true ] );
+		appendGithubAudit( $dir, $row + [ 'event' => 'started' ] );
+		check( readGithubAuditReceipt( $dir, $id, $config->subjectSha256, 'workflow.dispatch' )['status'] === 'started_only',
+			'persisted started workflow receipt' );
+		appendGithubAudit( $dir, $row + [ 'event' => 'finished', 'outcome' => 'dispatched',
+			'dispatch_attempted' => true, 'run_id' => 999, 'token_revoked' => true ] );
+		$actual = readGithubAuditReceipt( $dir, $id, $config->subjectSha256, 'workflow.dispatch' );
+		check( $actual['status'] === 'completed' && $actual['run_id'] === 999 && $actual['target'] === 'audit' &&
+			!str_contains( json_encode( $actual ), 'never-emit' ) &&
+			readGithubAuditReceipt( $dir, $id, str_repeat( 'b', 64 ), 'workflow.dispatch' )['status'] === 'not_found',
+			'persisted workflow receipt is bounded and principal-bound' );
 		unlink( $path );
 		symlink( __FILE__, $path );
 		try {

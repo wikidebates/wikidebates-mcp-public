@@ -2,6 +2,7 @@
 declare( strict_types = 1 );
 
 use Wikidebates\Mcp\GitHubRepositoryCreation;
+use Wikidebates\Mcp\WorkflowDispatchPolicy;
 
 require_once __DIR__ . '/test-installation.php';
 require __DIR__ . '/github-repository.php';
@@ -407,5 +408,96 @@ check( $client->setMergeMethods( '../escape', 123, $initialMergeMethods, $desire
 	$client->setMergeMethods( 'test-repo', 0, $initialMergeMethods, $desiredMergeMethods )['status'] === 'invalid_request' &&
 	$calls === [], 'invalid target and settings never reach GitHub' );
 echo "GitHub repository adapter: all synthetic tests passed.\n";
+
+
+$workflowTarget = [ 'name' => 'example', 'repository_id' => 123, 'workflow_id' => 456, 'filename' => 'audit.yml',
+	'head' => str_repeat( 'a', 40 ), 'workflow_blob' => str_repeat( 'b', 40 ), 'allow_private' => false ];
+foreach ( [ 'success' => [ 'dispatched', true, 789 ], 'private' => [ 'private_budget_not_approved', false, null ],
+	'wrong_repo' => [ 'target_unverified', false, null ], 'disabled' => [ 'workflow_unverified', false, null ],
+	'blob' => [ 'workflow_unverified', false, null ], 'head' => [ 'head_unverified', false, null ],
+	'rejected' => [ 'rejected', true, null ], 'ambiguous' => [ 'unknown', true, null ],
+	'legacy' => [ 'accepted_untracked', true, null ], 'unverified' => [ 'accepted_unverified', true, 789 ],
+	'mismatch' => [ 'accepted_mismatch', true, 789 ], 'readback_error' => [ 'accepted_unverified', true, 789 ],
+	'permission' => [ 'permission_unavailable', false, null ], 'excess' => [ 'scope_unverified', false, null ],
+	'token_repo' => [ 'scope_unverified', false, null ] ] as $workflowMode => $workflowExpected ) {
+	$workflowCalls = [];
+	$repoPath = '/repos/wikidebates/example';
+	$filePath = '.github/workflows/audit.yml';
+	$workflowPath = $repoPath . '/actions/workflows/456';
+	$workflowTransport = static function ( string $method, string $path, string $token, ?array $body )
+		use ( &$workflowCalls, $workflowMode, $repoPath, $workflowPath, $filePath, $workflowTarget, $installation, $expanded, $fakeToken ): array {
+		$workflowCalls[] = [ $method, $path, $body ];
+		$installPath = '/app/installations/' . GitHubRepositoryCreation::INSTALLATION_ID;
+		if ( $method === 'GET' && $path === $installPath ) {
+			return [ 200, array_replace( $installation, [ 'permissions' =>
+				$workflowMode === 'permission' ? $installation['permissions'] : $expanded ] ) ];
+		}
+		if ( $method === 'POST' && $path === $installPath . '/access_tokens' ) {
+			$requested = WorkflowDispatchPolicy::PERMISSIONS;
+			check( $body === [ 'permissions' => $requested, 'repository_ids' => [ 123 ] ], 'narrow workflow token' );
+			return [ 201, [ 'token' => $fakeToken,
+				'permissions' => $workflowMode === 'excess' ? $requested + [ 'administration' => 'write' ] : $requested,
+				'repositories' => [ [ 'id' => $workflowMode === 'token_repo' ? 42 : 123, 'full_name' => 'wikidebates/example' ] ] ] ];
+		}
+		check( $token === $fakeToken, 'workflow installation token only' );
+		if ( $method === 'DELETE' && $path === '/installation/token' ) {
+			return [ 204, [] ];
+		}
+		if ( $path === $repoPath ) {
+			return [ 200, [ 'id' => $workflowMode === 'wrong_repo' ? 42 : 123, 'full_name' => 'wikidebates/example',
+				'default_branch' => 'main', 'archived' => false, 'disabled' => false, 'private' => $workflowMode === 'private' ] ];
+		}
+		if ( $path === $workflowPath ) {
+			return [ 200, [ 'id' => 456, 'path' => $filePath, 'state' => $workflowMode === 'disabled' ? 'disabled_manually' : 'active' ] ];
+		}
+		if ( $path === $repoPath . '/contents/' . $filePath . '?ref=' . $workflowTarget['head'] ) {
+			return [ 200, [ 'type' => 'file', 'path' => $filePath,
+				'sha' => $workflowMode === 'blob' ? str_repeat( 'c', 40 ) : $workflowTarget['workflow_blob'] ] ];
+		}
+		if ( $path === $repoPath . '/git/ref/heads/main' ) {
+			return [ 200, [ 'ref' => 'refs/heads/main', 'object' => [ 'type' => 'commit',
+				'sha' => $workflowMode === 'head' ? str_repeat( 'c', 40 ) : $workflowTarget['head'] ] ] ];
+		}
+		if ( $path === $workflowPath . '/dispatches' ) {
+			check( $method === 'POST' && $body === [ 'ref' => 'main' ], 'fixed dispatch payload' );
+			return match ( $workflowMode ) {
+				'rejected' => [ 422, [ 'message' => $fakeToken ] ], 'legacy' => [ 204, [] ],
+				'ambiguous' => throw new RuntimeException( $fakeToken ),
+				default => [ 200, [ 'workflow_run_id' => 789, 'url' => $fakeToken ] ]
+			};
+		}
+		if ( $path === $repoPath . '/actions/runs/789' ) {
+			return match ( $workflowMode ) {
+				'unverified' => [ 404, [] ], 'readback_error' => throw new RuntimeException( $fakeToken ),
+				default => [ 200, [ 'id' => 789, 'repository' => [ 'id' => 123 ],
+					'head_repository' => [ 'id' => 123 ], 'workflow_id' => 456,
+					'head_sha' => $workflowMode === 'mismatch' ? str_repeat( 'd', 40 ) : $workflowTarget['head'],
+					'head_branch' => 'main', 'event' => 'workflow_dispatch' ] ]
+			};
+		}
+		throw new LogicException( 'unexpected workflow route' );
+	};
+	$workflowClient = new GitHubRepositoryCreation( $pem, $workflowTransport );
+	$result = $workflowClient->dispatchWorkflow( $workflowTarget );
+	check( [ $result['status'], $result['dispatch_attempted'], $result['run_id'] ] === $workflowExpected,
+		'workflow outcome ' . $workflowMode );
+	check( count( array_filter( $workflowCalls, static fn ( $c ) => str_ends_with( $c[1], '/dispatches' ) ) ) ===
+		( $workflowExpected[1] ? 1 : 0 ), 'never replay a workflow dispatch' );
+	check( !str_contains( json_encode( $result ), $fakeToken ), 'workflow result privacy' );
+	check( WorkflowDispatchPolicy::project( $result )['outcome'] === $workflowExpected[0], 'workflow projection' );
+	if ( $workflowMode === 'permission' ) {
+		check( count( $workflowCalls ) === 1, 'no token without Actions write' );
+	} else {
+		check( $result['token_revoked'] === true && end( $workflowCalls )[1] === '/installation/token', 'workflow token revoked' );
+	}
+}
+foreach ( [ [], $workflowTarget + [ 'ref' => 'arbitrary' ], array_replace( $workflowTarget, [ 'filename' => '../escape.yml' ] ),
+	array_replace( $workflowTarget, [ 'head' => 'main' ] ), array_replace( $workflowTarget, [ 'allow_private' => 'true' ] ) ] as $bad ) {
+	$workflowClient = new GitHubRepositoryCreation( $pem, static fn () => throw new LogicException( 'unexpected' ) );
+	check( $workflowClient->dispatchWorkflow( $bad )['status'] === 'invalid_request', 'invalid workflow target' );
+}
+check( WorkflowDispatchPolicy::project( [ 'status' => 'dispatched', 'dispatch_attempted' => false ] )['outcome'] === 'unknown',
+	'invalid workflow projection' );
+echo "GitHub workflow dispatch adapter: synthetic scenarios passed.\n";
 
 require __DIR__ . '/test-github-minerva-protection.php';

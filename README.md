@@ -26,6 +26,45 @@ The `cache_policy` diagnostic reports two independent, strictly typed Reading co
 
 The read-only `incident_windows` task uses the existing `wikidebates_execute` schema: scope `all`, page 1 for the current UTC calendar day, page 2 for yesterday, through page 10. The account-owned CLI collector reads only bounded, private `incident-…-alert.json` and `incident-…-update.json` archives in the fixed incident cache under the operating-system account's home. It publishes only allowlisted aggregate fields into the existing private report directory, at most once per five minutes. The ordinary window response contains no text diagnostics, request identities, URLs, credentials or command arguments. The separate `incident_requests` task uses the same day pagination and returns bounded request-family observations from the matching private text diagnostics. It preserves top-15 dynamic-URL counts (not all requests and not only successful responses), distinct IP maxima for a single listed URL, separately labeled recent-line samples with method/status and sample IP counts, and fixed Apache scoreboard/path-group aggregates. Only finite route/action/namespace labels, pagination/revision flags and counts cross the collector and PHP boundaries; no titles, arbitrary parameter values, IPs, hosts, raw log lines or incident IDs are exposed. A local scan prioritizes active-pressure windows over recent-saturation-only windows, capped at 100 paired files, 32 MiB and three seconds per refresh; missing, truncated, partial and uncollected details stay explicit. Historical special-page names do not prove an extension is currently installed, and neither samples nor cumulative origin latency establish per-family PHP-FPM cost or authenticated client origin. The web service re-projects those reports and never scans the archive or launches a process. Missing, partial, stale and scan-limited observations are explicit; overlapping windows and traffic coincidences do not establish causality. A result containing no pressure windows is not proof of uninterrupted availability. No new schedule, authentication scope, dependency, private profile or deployment permission is required.
 
+## Approved workflow dispatch (disabled by default)
+
+The existing GitHub operation catalog optionally supports `workflow.dispatch`.
+An operator must provision the separate OAuth scope
+`wikidebates:github:workflow:dispatch` and an explicitly reviewed private
+`github_workflow_dispatch_targets` map (empty by default). The map has at
+most 20 aliases, each with exactly `name`, `repository_id`, `workflow_id`,
+`filename` (basename of a workflow under .github/workflows), `head` and
+`workflow_blob` (40-character approved Git SHA-1 fingerprints), and the
+boolean `allow_private`. The latter requires explicit private-runner
+budget approval; public standard CI is preferred. Never put real
+installation profiles or credentials in this public repository.
+
+This pilot is for reviewed diagnostic/test workflows without inputs or
+production mutations. It is not a general deployment channel. It requests
+an ephemeral token restricted to the exact repository and Actions:write,
+Contents:read and Metadata:read, checks identity, workflow ID/path/state,
+the reviewed workflow blob and exact main HEAD, and revokes the token.
+GitHub dispatch takes a ref, not an atomic expected-SHA lease: a change
+after preflight remains possible. The run identity is checked once when
+an ID is returned. A mismatch or uncertain result is not success; never
+use this pilot for privileged deployments. No arbitrary repository, ref,
+inputs, URL or shell text is accepted from a tool caller.
+
+Supply the configured alias as `target` and a stable unique 32-hex
+`request_id`. Local serialization plus a durable started receipt prevents
+a repeated request ID from issuing another dispatch, including an
+ambiguous response or failed completion journal write. Inspect
+`operation.workflow_dispatch_receipt` with that ID; never retry an unknown
+outcome with a new ID. An accepted run is not a successful completed job.
+The journal and lock are local, not a distributed GitHub idempotency
+guarantee; retaining the audit journal is required. Existing read tools
+can observe run status. Cancellation and raw-log export are not added.
+
+Do not enable a target until the actual GitHub App grants, private budget
+(if applicable), protected code, OAuth consent and authenticated release
+are validated. No production config, permissions or scheduling changes
+are performed by public CI.
+
 ## Test locally
 
 Requires PHP 8.4, Composer, Python 3 and Git. The tests use fictional identity and filesystem fixtures; they do not need a live endpoint or real tokens.

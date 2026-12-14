@@ -12,6 +12,8 @@ return [
 	'github_repository_settings_targets' => [],
 	// Requires the exact Minerva ID/name in the settings allowlist and settings OAuth scope.
 	'github_minerva_protection_enabled' => false,
+	// Owner-reviewed diagnostic/test workflow targets only; empty disables dispatch.
+	'github_workflow_dispatch_targets' => [],
 	'issuer' => '',
 	'allowed_subject_sha256' => '',
 	'allowed_client_id' => '',
