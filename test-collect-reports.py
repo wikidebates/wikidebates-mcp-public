@@ -681,31 +681,39 @@ class RequestCpuTests(unittest.TestCase):
 	def test_technical_marker_file_boundary(self):
 		path = self.directory / 'technical-api.log'
 		line = self.marker(self.start + 10, 1)
-		# Use an isolated private fixture directory rather than the root-owned
-		# production directory. The production ownership rule is separate.
+		# The fixed path is outside the web root and inside FPM open_basedir.
+		self.assertEqual(str(collector.TECHNICAL_MARKER_PATH),
+			'/home/users/webmaster/files/wikidebates-technical-api-log/technical-api.log')
 		from types import SimpleNamespace
-		self.assertTrue(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40750, st_uid=0)))
-		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40770, st_uid=0)))
-		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40700, st_uid=123)))
-		with mock.patch.object(collector, 'technical_marker_parent', return_value=True):
-			self.assertEqual(collector.read_technical_markers(self.now, path), ('absent', None, {}))
-			path.write_bytes(line)
-			path.chmod(0o600)
-			self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'observed')
-			link = self.directory / 'link.log'
-			link.symlink_to(path)
-			self.assertEqual(collector.read_technical_markers(self.now, link)[0], 'unavailable')
-			hard = self.directory / 'hard.log'
-			hard.hardlink_to(path)
+		uid = os.geteuid()
+		self.assertTrue(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40700, st_uid=uid)))
+		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40700, st_uid=uid+1)))
+		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40750, st_uid=uid)))
+		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40770, st_uid=uid)))
+		self.assertEqual(collector.read_technical_markers(self.now, path), ('absent', None, {}))
+		path.write_bytes(line)
+		path.chmod(0o600)
+		self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'observed')
+		self.directory.chmod(0o750)
+		try:
 			self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
-			hard.unlink()
-			path.chmod(0o644)
+		finally:
+			self.directory.chmod(0o700)
+		link = self.directory / 'link.log'
+		link.symlink_to(path)
+		self.assertEqual(collector.read_technical_markers(self.now, link)[0], 'unavailable')
+		hard = self.directory / 'hard.log'
+		hard.hardlink_to(path)
+		self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
+		hard.unlink()
+		path.chmod(0o644)
+		self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
+		path.chmod(0o600)
+		with mock.patch.object(collector, 'TECHNICAL_MARKER_LIMIT', 8):
 			self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
-			path.chmod(0o600)
-			with mock.patch.object(collector, 'TECHNICAL_MARKER_LIMIT', 8):
-				self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
-			path.write_bytes(b'')
-			self.assertEqual(collector.read_technical_markers(self.now, path), ('empty', [0, 0, 0, 0], {}))
+		path.write_bytes(b'')
+		self.assertEqual(collector.read_technical_markers(self.now, path), ('empty', [0, 0, 0, 0], {}))
+
 
 	def test_partial_empty_and_duplicate_fpm(self):
 		ap, fpm = self.fixture()
