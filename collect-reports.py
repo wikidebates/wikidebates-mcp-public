@@ -969,8 +969,9 @@ def cgroup_int(value):
 def read_kernel_file(fd, name, maximum):
 	# Pseudo-files can have st_size == 0; bound the actual read.
 	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
-		if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-			raise ValueError('not a kernel regular file')
+		info = os.fstat(stream.fileno())
+		if not stat.S_ISREG(info.st_mode) or info.st_dev != os.fstat(fd).st_dev:
+			raise ValueError('not a regular file on the observed kernel mount')
 		data = stream.read(maximum + 1)
 	if len(data) > maximum:
 		raise ValueError('oversized kernel observation')
@@ -978,7 +979,7 @@ def read_kernel_file(fd, name, maximum):
 
 
 def cgroup_mount_matches(raw, device):
-	# Require a full cgroup2 hierarchy, not a subtree or v1 mount.
+	# Require the root of the visible cgroup2 mount, not a visible subtree or v1 mount.
 	major_minor = f'{os.major(device)}:{os.minor(device)}'.encode('ascii')
 	matches = []
 	for line in raw.splitlines():
@@ -1069,6 +1070,8 @@ def cgroup_interval(previous, current):
 	"""Never bridge a reboot, clock jump, long gap or changed root identity."""
 	if not valid_cgroup_snapshot(current):
 		raise ValueError('invalid current cgroup state')
+	if current['counters'][0] is None:
+		return 'unavailable', None
 	if previous is None:
 		return 'baseline', None
 	if not valid_cgroup_snapshot(previous):
@@ -1157,6 +1160,11 @@ def refresh_cgroup_reports(directory, snapshot=None):
 	# Commit the baseline first. An interruption can lose one interval, never
 	# replay an already published interval or silently double-count CPU.
 	publish_private_report(directory, CGROUP_BASELINE, current, 8192)
+	fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		os.fsync(fd)
+	finally:
+		os.close(fd)
 	if row is not None:
 		rows.append(row)
 		if len(rows) > CGROUP_LIMIT:

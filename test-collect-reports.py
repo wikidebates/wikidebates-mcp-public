@@ -464,6 +464,13 @@ class CgroupCpuTests(unittest.TestCase):
 		self.assertEqual(row[4][0], ['observed', 300000000])
 		self.assertEqual(row[4][4:7], [['unavailable', None], ['identity_changed', None], ['counter_regressed', None]])
 		self.assertEqual(collector.cgroup_interval(None, after), ('baseline', None))
+		missing = self.snapshot(300)
+		missing['counters'][0] = None
+		self.assertEqual(collector.cgroup_interval(None, missing), ('unavailable', None))
+		self.assertEqual(collector.cgroup_interval(before, missing), ('unavailable', None))
+		clock = self.snapshot(300)
+		clock['at'] += 100
+		self.assertEqual(collector.cgroup_interval(before, clock), ('gap_or_clock_change', None))
 		self.assertEqual(collector.cgroup_interval(before, self.snapshot(901)), ('gap_or_clock_change', None))
 		self.assertEqual(collector.cgroup_interval(before, self.snapshot(300, 'abcdefab-1234-1234-1234-123456789abc')), ('reboot', None))
 		after['counters'][0][1] += 1

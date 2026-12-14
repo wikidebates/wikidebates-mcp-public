@@ -67,8 +67,9 @@ term aggregate trends are not implemented by this task.
 
 The `cgroup_cpu_intervals` read-only task (all, UTC end day, pages 1–10)
 adds CPU usage differences between the existing MCP collection ticks,
-not new polls or processes. The CLI observes a fixed full cgroup-v2
-mount and fixed service and user-slice roles, bounded cpu.stat reads,
+not new polls or processes. The CLI observes the root of the visible
+cgroup-v2 mount (not proof of a host-wide namespace) and fixed service
+and user-slice roles, bounded cpu.stat reads,
 boot identity, directory identity and monotonic time. The first
 observation is only a baseline. A reboot, changed root, reversed
 counter, clock change or gap over 15 minutes is not zero CPU. Missing
