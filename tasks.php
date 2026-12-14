@@ -215,6 +215,117 @@ function pendingDeploymentState( string $directory = InstallationProfile::UPDATE
 	return projectPendingDeployment( json_decode( $raw, true, 8 ) );
 }
 
+/** Bounded, stable, owner-only file observation; never accept a caller path. */
+function reconciliationFile( string $directory, string $name, int $limit ): ?string {
+	clearstatcache( true );
+	$dir = @lstat( $directory );
+	$path = $directory . '/' . $name;
+	$st = @lstat( $path );
+	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
+		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
+		$st['nlink'] !== 1 || $st['size'] < 2 || $st['size'] > $limit
+	) {
+		return null;
+	}
+	$same = static function ( $s ) use ( $st ): bool {
+		foreach ( [ 'dev', 'ino', 'mode', 'uid', 'nlink', 'size', 'mtime', 'ctime' ] as $key ) {
+			if ( !$s || $s[$key] !== $st[$key] ) { return false; }
+		}
+		return true;
+	};
+	$f = @fopen( $path, 'rb' );
+	if ( !$f ) { return null; }
+	try {
+		if ( !$same( fstat( $f ) ) ) { return null; }
+		$raw = stream_get_contents( $f, $limit + 1 );
+		if ( !is_string( $raw ) || strlen( $raw ) !== $st['size'] || !$same( fstat( $f ) ) ) {
+			return null;
+		}
+	} finally {
+		fclose( $f );
+	}
+	clearstatcache( true );
+	$after = @lstat( $directory );
+	return $same( @lstat( $path ) ) && $after && $after['dev'] === $dir['dev'] &&
+		$after['ino'] === $dir['ino'] && $after['mode'] === $dir['mode'] &&
+		$after['uid'] === $dir['uid'] && @realpath( $directory ) === $directory ? $raw : null;
+}
+
+/** Historical supersession evidence only, not a worker lock, health check or authorization. */
+function deploymentReconciliation( string $directory, array $receipt, string $log, array $pins, int $now ): array {
+	$unavailable = [ 'status' => 'unavailable', 'deployment_authorized' => false ];
+	$missing = [ 'status' => 'not_observed', 'deployment_authorized' => false ];
+	if ( ( $receipt['state'] ?? null ) !== 'blocked' || ( $receipt['reason'] ?? null ) !== 'updater_not_complete' ) {
+		return [ 'status' => 'not_applicable', 'deployment_authorized' => false ];
+	}
+	$id = $receipt['request_sha'] ?? null;
+	if ( !jobHex( $id, 40 ) || !jobHex( $receipt['target_farm'] ?? null, 40 ) ||
+		!jobHex( $receipt['target_core'] ?? null, 40 ) || !is_int( $receipt['updated_at'] ?? null ) ||
+		$receipt['updated_at'] <= 0 || $receipt['updated_at'] > $now ||
+		count( $pins ) !== 4
+	) {
+		return $unavailable;
+	}
+	foreach ( [ 'farm', 'core', 'vector', 'minerva' ] as $key ) {
+		if ( !jobHex( $pins[$key] ?? null, 40 ) ) { return $unavailable; }
+	}
+	if ( $pins['farm'] === $receipt['target_farm'] ) { return $missing; }
+	$archive = $directory . '/receipts';
+	clearstatcache( true );
+	$root = @lstat( $directory );
+	$dir = @lstat( $archive );
+	if ( !$root || ( $root['mode'] & 0170777 ) !== 0040700 ||
+		$root['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory
+	) {
+		return $unavailable;
+	}
+	if ( !$dir ) { return $missing; }
+	if ( ( $dir['mode'] & 0170777 ) !== 0040700 || $dir['uid'] !== $root['uid'] ||
+		@realpath( $archive ) !== $archive
+	) {
+		return $unavailable;
+	}
+	$name = $id . '-' . $pins['farm'] . '.reconciled.json';
+	if ( !@lstat( $archive . '/' . $name ) ) { return $missing; }
+	$raw = reconciliationFile( $archive, $name, 8192 );
+	$original = reconciliationFile( $archive, $id . '.json', 8192 );
+	$status = reconciliationFile( $directory, 'status.json', 8192 );
+	if ( $raw === null || $original === null || $status !== $original ) { return $unavailable; }
+	$old = json_decode( $original, true, 8 );
+	$record = json_decode( $raw, true, 8 );
+	if ( !is_array( $old ) || count( $old ) !== 9 || ( $old['schema'] ?? null ) !== 1 ||
+		!array_key_exists( 'farm_head', $old ) || $old['farm_head'] !== null ||
+		!array_key_exists( 'core_head', $old ) || $old['core_head'] !== null
+	) {
+		return $unavailable;
+	}
+	foreach ( [ 'request_sha', 'state', 'reason', 'updated_at', 'target_farm', 'target_core' ] as $key ) {
+		if ( ( $old[$key] ?? null ) !== $receipt[$key] ) { return $unavailable; }
+	}
+	if ( !is_array( $record ) || count( $record ) !== 7 || ( $record['schema'] ?? null ) !== 1 ||
+		( $record['kind'] ?? null ) !== 'superseded' || ( $record['request_sha'] ?? null ) !== $id ||
+		( $record['original_receipt_sha256'] ?? null ) !== hash( 'sha256', $original ) ||
+		( $record['original_log_sha256'] ?? null ) !== hash( 'sha256', $log ) ||
+		!is_int( $record['observed_at'] ?? null ) || $record['observed_at'] < $receipt['updated_at'] ||
+		$record['observed_at'] > $now || !is_array( $record['observed'] ?? null ) ||
+		count( $record['observed'] ) !== 4
+	) {
+		return $unavailable;
+	}
+	foreach ( $pins as $key => $pin ) {
+		if ( ( $record['observed'][$key] ?? null ) !== $pin ) { return $unavailable; }
+	}
+	if ( reconciliationFile( $archive, $name, 8192 ) !== $raw ||
+		reconciliationFile( $directory, 'status.json', 8192 ) !== $original
+	) {
+		return $unavailable;
+	}
+	return [ 'status' => 'recorded', 'kind' => 'superseded', 'request_sha' => $id,
+		'original_state' => 'blocked', 'observed_at' => $record['observed_at'],
+		'observed' => $pins, 'deployment_authorized' => false ];
+}
+
 /** Fixed private worker directory, terminal receipt only, bounded read, no caller-controlled filename. */
 function deploymentDiagnostics( string $directory = InstallationProfile::DEPLOY_REQUEST_DIRECTORY,
 	string $updateDirectory = InstallationProfile::UPDATE_DIRECTORY
@@ -270,6 +381,11 @@ function deploymentDiagnostics( string $directory = InstallationProfile::DEPLOY_
 	}
 	$result['log_status'] = 'observed';
 	$result['log'] = projectDeploymentLog( $raw );
+	if ( $receipt['state'] === 'blocked' && $receipt['reason'] === 'updater_not_complete' ) {
+		$pins = [ 'farm' => revision( FARM ), 'core' => revision( FARM . '/extensions/Wikidebates' ),
+			'vector' => revision( FARM . '/skins/Vector' ), 'minerva' => revision( FARM . '/skins/MinervaNeue' ) ];
+		$result['reconciliation'] = deploymentReconciliation( $directory, $receipt, $raw, $pins, time() );
+	}
 	return [ 'status' => 'observed' ] + $result;
 }
 

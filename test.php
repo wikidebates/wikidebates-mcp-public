@@ -1077,6 +1077,77 @@ try {
 
 
 
+
+( static function (): void {
+	$reconcileDir = __DIR__ . '/test-reconcile-' . bin2hex( random_bytes( 8 ) );
+	mkdir( $reconcileDir, 0700 );
+	mkdir( $reconcileDir . '/receipts', 0700 );
+	try {
+		$id = str_repeat( 'a', 40 );
+		$pins = [ 'farm' => str_repeat( 'c', 40 ), 'core' => str_repeat( 'd', 40 ),
+			'vector' => str_repeat( 'e', 40 ), 'minerva' => str_repeat( 'f', 40 ) ];
+		$now = time();
+		$old = [ 'schema' => 1, 'request_sha' => $id, 'state' => 'blocked', 'reason' => 'updater_not_complete',
+			'updated_at' => $now - 10, 'target_farm' => str_repeat( 'b', 40 ), 'target_core' => str_repeat( '1', 40 ),
+			'farm_head' => null, 'core_head' => null ];
+		$log = "private path never-emit\nUPDATE=AVAILABLE\n";
+		$raw = json_encode( $old, JSON_THROW_ON_ERROR ) . "\n";
+		$archive = $reconcileDir . '/receipts/' . $id . '.json';
+		$path = $reconcileDir . '/receipts/' . $id . '-' . $pins['farm'] . '.reconciled.json';
+		$status = $reconcileDir . '/status.json';
+		$write = static function ( string $name, string $content ): void {
+			file_put_contents( $name, $content );
+			chmod( $name, 0600 );
+		};
+		$write( $archive, $raw );
+		$write( $status, $raw );
+		$record = [ 'schema' => 1, 'kind' => 'superseded', 'request_sha' => $id,
+			'original_receipt_sha256' => hash( 'sha256', $raw ), 'original_log_sha256' => hash( 'sha256', $log ),
+			'observed' => $pins, 'observed_at' => $now ];
+		$observe = static fn () => deploymentReconciliation( $reconcileDir, $old, $log, $pins, $now );
+		check( $observe()['status'] === 'not_observed', 'no reconciliation record' );
+		$write( $path, json_encode( $record, JSON_THROW_ON_ERROR ) );
+		$result = $observe();
+		check( $result['status'] === 'recorded' && $result['original_state'] === 'blocked' &&
+			$result['deployment_authorized'] === false && $result['observed'] === $pins &&
+			!str_contains( json_encode( $result ), 'sha256' ) && !str_contains( json_encode( $result ), 'never-emit' ),
+			'reconciliation is a separate historical observation' );
+		foreach ( [ [ 'schema' => true ], [ 'request_sha' => str_repeat( '0', 40 ) ],
+			[ 'original_receipt_sha256' => str_repeat( '0', 64 ) ], [ 'original_log_sha256' => str_repeat( '0', 64 ) ],
+			[ 'observed_at' => $now + 1 ], [ 'observed_at' => $old['updated_at'] - 1 ],
+			[ 'observed' => array_replace( $pins, [ 'minerva' => str_repeat( '0', 40 ) ] ) ],
+			[ 'secret' => 'never-emit' ] ] as $bad ) {
+			$write( $path, json_encode( array_replace( $record, $bad ), JSON_THROW_ON_ERROR ) );
+			check( $observe()['status'] === 'unavailable', 'invalid reconciliation refused' );
+		}
+		$write( $path, json_encode( $record, JSON_THROW_ON_ERROR ) );
+		check( deploymentReconciliation( $reconcileDir, $old, $log . 'changed', $pins, $now )['status'] === 'unavailable',
+			'changed log refused' );
+		check( deploymentReconciliation( $reconcileDir, $old, $log, array_replace( $pins, [ 'farm' => str_repeat( '9', 40 ) ] ),
+			$now )['status'] === 'not_observed', 'different Farm requires separate reconciliation' );
+		$write( $status, $raw . "\n" );
+		check( $observe()['status'] === 'unavailable', 'status and archive mismatch refused' );
+		$write( $status, $raw );
+		chmod( $path, 0644 );
+		check( $observe()['status'] === 'unavailable', 'nonprivate reconciliation refused' );
+		chmod( $path, 0600 );
+		link( $path, $path . '.link' );
+		check( $observe()['status'] === 'unavailable', 'hardlinked reconciliation refused' );
+		unlink( $path . '.link' );
+		unlink( $path );
+		symlink( $archive, $path );
+		check( $observe()['status'] === 'unavailable', 'symlinked reconciliation refused' );
+		unlink( $path );
+	} finally {
+		@unlink( $path . '.link' );
+		@unlink( $path );
+		@unlink( $archive );
+		@unlink( $status );
+		rmdir( $reconcileDir . '/receipts' );
+		rmdir( $reconcileDir );
+	}
+} )();
+
 /** Verify the new capability at the real transport boundary with signed fixture JWTs. */
 function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
 	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, false, [], true );

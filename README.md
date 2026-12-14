@@ -44,3 +44,7 @@ python3 -B test-collect-reports.py
 ```
 
 Public pull requests and pushes run the synthetic validation workflow with read-only repository permissions. Publishing a commit or passing CI does not authorize an installation on any server. A separate, protected release process is required.
+
+### Blocked deployment reconciliation observation
+
+The existing read-only deployment diagnostic can now project an independently recorded supersession of a blocked `updater_not_complete` receipt, if the installed worker supports it. The original failure and log remain unchanged. The observer checks exact current Farm/Core/Vector/Minerva revisions, bounded owner-only receipt files, matching original receipt and log digests, and the historical reconciliation timestamp. It returns only finite status, exact revisions and time, never private digests or log text. Missing, unsafe, mismatched or stale evidence is not success. No new write scope, request submission, lock acquisition or deployment authority is provided by this diagnostic; the worker must independently perform its local locked reconciliation and release validation. Synthetic tests only until the separately reviewed private assembly and worker are installed.
