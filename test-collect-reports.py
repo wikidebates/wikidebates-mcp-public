@@ -107,6 +107,36 @@ class CollectorTests(unittest.TestCase):
 		self.assertEqual(value['sections']['job_queue_status']['status'], 'unavailable')
 		self.assertEqual(value['core_head'], self.heads[1])
 
+	def test_dependency_index_marker_projection(self):
+		cases = (
+			('unmarked', None, None, None), ('generation', True, 138641, None),
+			('generation', False, 50142, None), ('build', True, 100, 0),
+			('audit', False, 100, 80), ('discard', False, None, None),
+		)
+		for phase, matches, rows, checked in cases:
+			with self.subTest(phase=phase, matches=matches):
+				source = dict(status='observed', phase=phase, epoch_matches_observed=matches,
+					rows=rows, checked=checked)
+				self.raw['sections']['dependency_index_status'] = source | {'page_id': 123, 'secret': 'private-marker'}
+				result = collector.normalize(self.raw, 'fr', 100, 101, self.heads)
+				self.assertEqual(result['sections']['dependency_index_status'], source)
+
+	def test_dependency_index_marker_refusals(self):
+		good = dict(status='observed', phase='audit', epoch_matches_observed=True, rows=100, checked=80)
+		cases = ({}, {'status': 'unavailable'}, {'status': 'partial'},
+			*({**good, **change} for change in (
+				{'phase': 'private-marker'}, {'epoch_matches_observed': 1}, {'rows': True},
+				{'rows': '100'}, {'rows': 150001}, {'checked': 101}, {'phase': 'build'},
+				{'phase': 'generation'}, {'phase': 'discard'}, {'phase': 'unmarked'})),
+			{key: value for key, value in good.items() if key != 'checked'})
+		for source in cases:
+			with self.subTest(source=source):
+				self.raw['sections']['dependency_index_status'] = source
+				result = collector.normalize(self.raw, 'fr', 100, 101, self.heads)
+				self.assertEqual(result['sections']['dependency_index_status'],
+					dict(status='unavailable', phase=None, epoch_matches_observed=None, rows=None, checked=None))
+				self.assertEqual(result['sections']['graph_status']['epoch'], 42)
+
 	def test_failure_reason_fields(self):
 		self.raw['sections']['cache_status'].update(errors_recent_sampled=7, errors_recent_unknown=1,
 			errors_recent_unlisted=0, errors_reason_1='HTTP_5xx', errors_reason_1_count=2,

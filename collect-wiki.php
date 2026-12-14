@@ -57,6 +57,7 @@ final class WdMcpCollectDiagnostics extends Maintenance {
 			'cache_status' => fn () => $this->cache(),
 			'cache_policy' => fn () => $this->cachePolicy(),
 			'graph_status' => fn () => $this->graph( $lang, $expected['database'] ),
+			'dependency_index_status' => fn () => $this->dependencyIndex( $expected['database'] ),
 			'job_queue_status' => fn () => $this->jobs(),
 		] as $name => $collect ) {
 			try {
@@ -207,6 +208,44 @@ final class WdMcpCollectDiagnostics extends Maintenance {
 			// Partial observations must never be treated as graph readiness.
 		}
 		return $result;
+	}
+
+	/** Optional fixed primary observation: only the two control tables, never dependency rows. */
+	private function dependencyIndex( string $database ): array {
+		$unavailable = [ 'status' => 'unavailable' ];
+		$db = $this->getServiceContainer()->getDBLoadBalancer()->getConnection(
+			ILoadBalancer::DB_PRIMARY, [], false, ILoadBalancer::CONN_TRX_AUTOCOMMIT );
+		if ( $db->getType() !== 'mysql' || $db->getReferenceRole() !== ILoadBalancer::DB_PRIMARY ||
+			$db->trxLevel() || $db->getFlag( IDatabase::DBO_TRX ) ||
+			GraphChangeJournal::TABLE !== 'wk_argument_graph_change' ) {
+			return $unavailable;
+		}
+		$actual = $db->query( 'SELECT DATABASE() AS db', __METHOD__ )->fetchObject();
+		if ( !$actual || $actual->db !== $database ) {
+			return $unavailable;
+		}
+		foreach ( [ 'wd_lab_graph_dependency_index', 'wd_lab_graph_dependency_generation',
+			'wd_lab_graph_dependency_build' ] as $table ) {
+			if ( !$db->tableExists( $table, __METHOD__ ) ) {
+				return $unavailable;
+			}
+		}
+		// One statement observes both marker tables and the graph epoch. LIMIT 2
+		// detects extra control rows, not just the presence of the expected ID.
+		// No locking read, full index scan, audit, schema verification or repair.
+		$result = $db->query( "SELECT c.wagc_generation AS graph_epoch,
+			g.wdg_id AS generation_id, g.wdg_epoch AS generation_epoch, g.wdg_rows AS generation_rows,
+			b.wdb_id AS build_id, b.wdb_epoch AS build_epoch, b.wdb_phase AS build_phase,
+			b.wdb_rows AS build_rows, b.wdb_checked AS build_checked
+			FROM wk_argument_graph_change AS c
+			LEFT JOIN ( SELECT wdg_id, wdg_epoch, wdg_rows FROM wd_lab_graph_dependency_generation LIMIT 2 ) AS g ON 1=1
+			LEFT JOIN ( SELECT wdb_id, wdb_epoch, wdb_phase, wdb_rows, wdb_checked FROM wd_lab_graph_dependency_build LIMIT 2 ) AS b ON 1=1
+			WHERE c.wagc_namespace=-1 AND c.wagc_title='' AND c.wagc_page=0 LIMIT 2", __METHOD__ );
+		$row = $result->fetchObject();
+		if ( !$row || $result->fetchObject() ) {
+			return $unavailable;
+		}
+		return \Wikidebates\Mcp\projectDependencyIndexMarker( (array)$row );
 	}
 
 	private function jobs(): array {

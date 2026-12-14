@@ -107,6 +107,10 @@ FIELDS = {
 		'checkpoint': 'count', 'valid_until': 'count', 'contract_matches': 'bool',
 		'pending': 'count', 'quarantine': 'bool', 'fence_matches': 'bool',
 	},
+	'dependency_index_status': {
+		'phase': ('unmarked', 'generation', 'build', 'audit', 'discard'),
+		'epoch_matches_observed': 'bool', 'rows': 'count', 'checked': 'count',
+	},
 	'job_queue_status': {'queued': 'count'},
 }
 
@@ -219,6 +223,25 @@ def revisions(fd, *, farm):
 	return tuple(values)
 
 
+def valid_dependency_index_projection(row):
+	if not all(key in row for key in ('phase', 'epoch_matches_observed', 'rows', 'checked')):
+		return False
+	phase, matches, rows, checked = (row[key] for key in ('phase', 'epoch_matches_observed', 'rows', 'checked'))
+	if phase == 'unmarked':
+		return matches is None and rows is None and checked is None
+	if type(matches) is not bool:
+		return False
+	if phase == 'discard':
+		return rows is None and checked is None
+	if type(rows) is not int or not 0 <= rows <= 150000:
+		return False
+	if phase == 'generation':
+		return checked is None
+	if phase == 'build':
+		return type(checked) is int and checked == 0
+	return phase == 'audit' and type(checked) is int and 0 <= checked <= rows
+
+
 def normalize(raw, lang, start, now, heads):
 	if not isinstance(raw, dict) or type(raw.get('schema')) is not int or raw['schema'] != 1 or raw.get('wiki') != lang:
 		raise ValueError('invalid report identity')
@@ -255,6 +278,9 @@ def normalize(raw, lang, start, now, heads):
 					if (result[prefix] is None or count is None or not 1 <= count <= 30 or
 							result[low] is None or result[high] is None or result[low] > result[high]):
 						result[low] = result[high] = None
+		if name == 'dependency_index_status' and (source['status'] != 'observed' or
+				not valid_dependency_index_projection(source)):
+			result = {'status': 'unavailable'} | dict.fromkeys(fields)
 		sections[name] = result
 	return {'schema': 1, 'wiki': lang, 'observed_at': observed, 'farm_head': heads[0],
 		'core_head': heads[1], 'sections': sections}
@@ -1810,7 +1836,9 @@ def main():
 			publish(directory, lang, report)
 			states = [name + '=' + value['status'] for name, value in report['sections'].items()]
 			print('MCP_COLLECTED ' + lang + ' ' + ' '.join(states), flush=True)
-			if any(value['status'] != 'observed' for value in report['sections'].values()):
+			# The optional index can be absent while the existing collector remains healthy.
+			if any(value['status'] != 'observed' for name, value in report['sections'].items()
+					if name != 'dependency_index_status'):
 				success = False
 		try:
 			refresh_incident_reports(directory, Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.cache/wikidebates-server-incidents', int(time.time()))

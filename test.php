@@ -128,6 +128,41 @@ check( $bounds['errors_reason_1_age_minutes_min'] === null && $bounds['errors_re
 	$bounds['errors_reason_1_attempts_min'] === null && $bounds['errors_reason_1_attempts_max'] === null &&
 	$bounds['errors_reason_2_age_minutes_min'] === null, 'invalid or unclassified projected ranges rejected' );
 
+$emptyMarker = [ 'graph_epoch' => '42', 'generation_id' => null, 'generation_epoch' => null, 'generation_rows' => null,
+	'build_id' => null, 'build_epoch' => null, 'build_phase' => null, 'build_rows' => null, 'build_checked' => null ];
+$generation = array_replace( $emptyMarker, [ 'generation_id' => '1', 'generation_epoch' => '42', 'generation_rows' => '138641' ] );
+$build = array_replace( $emptyMarker, [ 'build_id' => 1, 'build_epoch' => 41, 'build_phase' => 'audit', 'build_rows' => 200, 'build_checked' => 80 ] );
+check( projectDependencyIndexMarker( $emptyMarker ) === [ 'status' => 'observed', 'phase' => 'unmarked',
+	'epoch_matches_observed' => null, 'rows' => null, 'checked' => null ], 'absent index marker is not a claim of empty storage' );
+check( projectDependencyIndexMarker( $generation ) === [ 'status' => 'observed', 'phase' => 'generation',
+	'epoch_matches_observed' => true, 'rows' => 138641, 'checked' => null ], 'current generation marker, stored counters only' );
+check( projectDependencyIndexMarker( array_replace( $generation, [ 'graph_epoch' => '43' ] ) )['epoch_matches_observed'] === false,
+	'stale generation distinguished' );
+check( projectDependencyIndexMarker( $build ) === [ 'status' => 'observed', 'phase' => 'audit',
+	'epoch_matches_observed' => false, 'rows' => 200, 'checked' => 80 ], 'audit marker is distinct from a completed generation' );
+check( projectDependencyIndexMarker( array_replace( $build, [ 'build_phase' => 'discard' ] ) )['rows'] === null,
+	'discard does not report misleading progress' );
+check( projectDependencyIndexMarker( array_replace( $build, [ 'build_phase' => 'build', 'build_checked' => 0,
+	'build_epoch' => 42 ] ) )['epoch_matches_observed'] === true, 'current incomplete build marker' );
+foreach ( [
+	array_replace( $generation, [ 'generation_rows' => '150001' ] ),
+	array_replace( $generation, [ 'generation_id' => 2 ] ),
+	array_replace( $generation, [ 'generation_epoch' => 43 ] ),
+	array_replace( $generation, [ 'generation_rows' => true ] ),
+	array_replace( $build, [ 'build_checked' => 201 ] ),
+	array_replace( $build, [ 'build_phase' => 'private-title' ] ),
+	array_replace( $build, [ 'build_phase' => 'build' ] ),
+	array_replace( $build, [ 'generation_id' => 1 ] ),
+	array_replace( $emptyMarker, [ 'build_rows' => 1 ] ),
+	array_replace( $emptyMarker, [ 'graph_epoch' => '9223372036854775808' ] ), [],
+] as $i => $invalid ) {
+	check( projectDependencyIndexMarker( $invalid ) === [ 'status' => 'unavailable' ], 'invalid index marker refused: ' . $i );
+}
+check( !validDependencyIndexProjection( [ 'phase' => 'generation', 'epoch_matches_observed' => true, 'rows' => 1 ] ),
+	'missing index projection field refused' );
+check( !validDependencyIndexProjection( [ 'phase' => 'build', 'epoch_matches_observed' => true, 'rows' => 1, 'checked' => false ] ),
+	'boolean is not a count' );
+
 $ids = [ 'anything' => 1, 'none' => 0, 'hash' => 'hash', 'accel' => 2 ];
 $stores = [
 	'secret-selector' => [ 'class' => 'SqlBagOStuff', 'keyspace' => 'never-emit' ],
@@ -414,6 +449,47 @@ function checkTaskFixtures(): void {
 			!str_contains( json_encode( $snapshot ), 'never-emit' ), 'snapshot strict fields, scope and expiration' );
 		check( snapshotTask( 'graph_status', 'fr', $farm, $reports, 1400 )['wikis']['fr']['status'] === 'stale', 'stale snapshot marked' );
 		check( snapshotTask( 'graph_status', 'fr', $farm, $reports, 999 )['wikis']['fr']['status'] === 'unavailable', 'future snapshot rejected' );
+		$task = 'dependency_index_status';
+		check( snapshotTask( $task, 'fr', $farm, $reports, 1100 )['wikis']['fr']['status'] === 'unavailable',
+			'old snapshot has no index marker observation' );
+		$marker = [ 'status' => 'observed', 'phase' => 'audit', 'epoch_matches_observed' => true,
+			'rows' => 100, 'checked' => 80, 'secret' => 'never-emit' ];
+		$record['sections'][$task] = $marker;
+		$write( $record );
+		$index = executeTask( $task, 'all', 1, static fn () => [], $farm, $reports, 1100 );
+		$observed = $index['data']['wikis']['fr'];
+		check( $index['read_only'] && $observed['status'] === 'observed' && $observed['age_seconds'] === 100 &&
+			$observed['values'] === [ 'phase' => 'audit', 'epoch_matches_observed' => true, 'rows' => 100, 'checked' => 80 ] &&
+			$index['data']['wikis']['en']['status'] === 'unavailable' && !str_contains( json_encode( $index ), 'never-emit' ) &&
+			str_contains( $index['data']['note'], 'not mean empty' ), 'index marker scoped read-only projection and explicit limitations' );
+		check( snapshotTask( $task, 'fr', $farm, $reports, 1400 )['wikis']['fr']['status'] === 'stale',
+			'index marker expiry preserved' );
+		check( snapshotTask( $task, 'fr', $farm, $reports, 999 )['wikis']['fr']['status'] === 'unavailable',
+			'future index marker refused' );
+		check( executeTask( $task, 'farm', 1, static fn () => [], $farm, $reports, 1100 )['status'] === 'invalid_request' &&
+			executeTask( $task, 'fr', 2, static fn () => [], $farm, $reports, 1100 )['status'] === 'invalid_request',
+			'index marker scope and pagination fixed' );
+		foreach ( [
+			array_replace( $marker, [ 'checked' => 101 ] ),
+			array_replace( $marker, [ 'rows' => '100' ] ),
+			array_replace( $marker, [ 'phase' => 'private-marker' ] ),
+			array_replace( $marker, [ 'status' => 'partial' ] ),
+		] as $i => $badMarker ) {
+			$record['sections'][$task] = $badMarker;
+			$write( $record );
+			$bad = snapshotTask( $task, 'fr', $farm, $reports, 1100 )['wikis']['fr'];
+			check( $bad['status'] === 'unavailable' && $bad['values'] === [
+				'phase' => null, 'epoch_matches_observed' => null, 'rows' => null, 'checked' => null ],
+				'malformed or partial index projection rejected: ' . $i );
+		}
+		$record['sections'][$task] = $marker;
+		$record['core_head'] = $a;
+		$write( $record );
+		check( snapshotTask( $task, 'fr', $farm, $reports, 1100 )['wikis']['fr']['status'] === 'unavailable',
+			'index marker cannot cross deployment revisions' );
+		$record['core_head'] = $b;
+		$write( $record );
+
 		foreach ( [ 'complete', 'retired', 'trial-ended', 'failed', 'private-marker' ] as $state ) {
 			$record['sections']['cache_status'] = [
 				'status' => 'observed', 'backfill_state' => $state, 'backfill_completed' => 17
