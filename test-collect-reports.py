@@ -562,7 +562,8 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(row[6], [1, 1, 1, 1, 1, 2, 2, 1])
 		self.assertEqual(row[7], [640000, 200000, 100000, 1])
 		self.assertEqual(row[8], [[0, 2, 200000, 1, 100000, 1, 100000]])
-		self.assertEqual(row[9], [[[0, 0, 2, 200000, 0, 0]], [[0, 2, 2, 200000]]])
+		self.assertEqual(row[9], [[[0, 0, 2, 200000, 0, 0]], [[0, 2, 2, 200000]], [[0, 1, 2, 200000]]])
+		self.assertTrue(collector.request_cpu_row_valid(row[:9] + [row[9][:2]], collector.workload_day(self.start), self.now))
 		self.assertTrue(collector.request_cpu_row_valid(row[:9], collector.workload_day(self.start), self.now))
 		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
 		self.assertNotIn('private', json.dumps(row))
@@ -591,7 +592,7 @@ class RequestCpuTests(unittest.TestCase):
 		ap = self.apache(t, 12, status=b'403').replace(b'192.0.2.1 192.0.2.2', b'127.0.0.1 ::1')
 		fpm = self.fpm(t, 12, status=b'403', script=index).replace(b'/w/api.php?private=value', b'/wiki/Sp%C3%A9cial:Recherche')
 		row = collector.project_request_cpu(self.source([ap]), self.source([fpm]), self.start, self.end, self.now)
-		self.assertEqual(row[9], [[[0, 3, 1, 100000, 1, 100000]], [[0, 0, 1, 100000]]])
+		self.assertEqual(row[9], [[[0, 3, 1, 100000, 1, 100000]], [[0, 0, 1, 100000]], [[0, 1, 1, 100000]]])
 		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
 		self.assertNotIn('Recherche', json.dumps(row))
 		self.assertNotIn('127.0.0.1', json.dumps(row))
@@ -601,6 +602,32 @@ class RequestCpuTests(unittest.TestCase):
 			[[[0, 11, 1, 100000, 1, 100000]], [[0, 0, 1, 100000]]],
 			[[[0, 3, 1, 100000, 1, 100000]], [[0, 0, 1, 100000], [0, 0, 1, 100000]]]):
 			self.assertFalse(collector.request_cpu_row_valid(row[:9] + [bad], collector.workload_day(self.start), self.now))
+
+	def test_original_route_labels_and_escaped_agent(self):
+		t = self.start + 10
+		index = b'/srv/farm.wikidebates.org/w/index.php'
+		paths = (b'wiki_special:-', b'wiki_property:seen', b'index_category_title:seen',
+			b'index_special_title:-', b'-:-')
+		ap = [self.apache(t, n) + b' "wd-route-v1:' + label + b'"'
+			for n, label in enumerate(paths, 1)]
+		# This is a quoted, escaped user agent, NOT an additional log field.
+		ap.append(self.apache(t, 6).replace(b'"private-agent"', rb'"agent \"wd-route-v1:wiki_property:seen\""'))
+		ap.append(self.apache(t, 7) + b' "wd-route-v1:wiki_special:-"')
+		fpm = [self.fpm(t, n, script=index).replace(b'/w/api.php?private=value', b'/w/index.php')
+			for n in range(1, 7)] + [self.fpm(t, 7)]
+		row = collector.project_request_cpu(self.source(ap), self.source(fpm), self.start, self.end, self.now)
+		self.assertEqual(row[6][6], 7)
+		self.assertEqual(row[9][0], [[0, 0, 1, 100000, 0, 0], [0, 3, 1, 100000, 0, 0],
+			[0, 7, 2, 200000, 0, 0], [0, 11, 1, 100000, 0, 0],
+			[0, 14, 1, 100000, 0, 0], [0, 17, 1, 100000, 0, 0]])
+		self.assertEqual(row[9][2], [[0, 0, 4, 400000], [0, 1, 3, 300000]])
+		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
+		self.assertFalse(collector.request_cpu_row_valid(row[:9] + [row[9][:2]], collector.workload_day(self.start), self.now))
+		bad = row[:9] + [row[9][:2] + [[[0, 0, 7, 699999]]]]
+		self.assertFalse(collector.request_cpu_row_valid(bad, collector.workload_day(self.start), self.now))
+		self.assertNotIn('wd-route-v1', json.dumps(row))
+		self.assertEqual(collector.request_cpu_original_route(7, True, b'index_property_title', b'-'), (12, 0))
+		self.assertEqual(collector.request_cpu_original_route(0, False, b'wiki_property', b'seen'), (0, 1))
 
 	def test_partial_empty_and_duplicate_fpm(self):
 		ap, fpm = self.fixture()
@@ -647,7 +674,7 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 		self.assertEqual(rows[1][7][0], None)
 		self.assertEqual(len(rows[0]), 9)
-		self.assertEqual(rows[1][9], [[], []])
+		self.assertEqual(rows[1][9], [[], [], []])
 		rows[0][8][0][2] += 1
 		path.write_text(json.dumps({'schema': 1, 'day': day, 'windows': rows}))
 		with self.assertRaises(ValueError):

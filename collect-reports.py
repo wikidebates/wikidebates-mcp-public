@@ -1192,16 +1192,29 @@ REQUEST_CPU_BYTES = 4 * 1024 * 1024
 REQUEST_CPU_WINDOW = 300
 REQUEST_CPU_LAG = 30
 REQUEST_CPU_WIKIS = ('FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHEQUE')
-# Classification is limited to the URI path seen by FPM and script suffixes.
-# In particular, %r does not prove a request is query-free.
+# Original Apache route labels are optional and observational. Keep all
+# earlier family indices; FPM path/script classification is the fallback.
 REQUEST_CPU_FAMILIES = ('api', 'rest', 'load', 'wiki_special', 'wiki_property',
-	'wiki_category', 'wiki_other_title', 'index_uri', 'index_other_uri', 'other_php', 'unknown')
+	'wiki_category', 'wiki_other_title', 'index_uri', 'index_other_uri', 'other_php', 'unknown',
+	'index_special_title', 'index_property_title', 'index_category_title',
+	'wiki_property_pagination_seen', 'wiki_category_pagination_seen',
+	'index_property_pagination_seen', 'index_category_pagination_seen')
+REQUEST_CPU_ROUTE_SOURCES = ('apache_route_label', 'fpm_script_or_path')
+REQUEST_APACHE_ROUTES = {
+	b'wiki_special': 3, b'wiki_property': 4, b'wiki_category': 5,
+	b'wiki_other_title': 6, b'index_uri': 7, b'index_special_title': 11,
+	b'index_property_title': 12, b'index_category_title': 13,
+}
+REQUEST_APACHE_PAGED = {4: 14, 5: 15, 12: 16, 13: 17}
 REQUEST_CPU_TRANSPORTS = ('both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown')
 REQUEST_CPU_COUNTS = ('old_format', 'invalid_token', 'no_id', 'ambiguous',
 	'unmatched', 'inconsistent', 'matched', 'other_script')
 REQUEST_ID = rb'[A-Za-z0-9_@-]{16,128}'
 REQUEST_DECIMAL = rb'[0-9]{1,12}(?:\.[0-9]{1,6})?'
-APACHE_REQUEST_RE = re.compile(rb'(' + REQUEST_ID + rb') (\d{15,17}) (\d{15,17}) (\S+) (\S+) (\S+) ([A-Z]+) (\d{3}) ".*"')
+# The escaped User-Agent is exactly one quoted field. A client cannot
+# introduce an extra trusted-looking field by quoting text in its UA.
+APACHE_REQUEST_RE = re.compile(rb'(' + REQUEST_ID + rb') (\d{15,17}) (\d{15,17}) (\S+) (\S+) (\S+) ([A-Z]+) (\d{3}) "(?:[^"\\]|\\.)*"'
+	rb'(?: "wd-route-v1:(-|wiki_special|wiki_property|wiki_category|wiki_other_title|index_uri|index_special_title|index_property_title|index_category_title):(seen|-)")?')
 FPM_REQUEST_RE = re.compile(rb'(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}) (\S+) "([A-Z]+) (.*?)" (\d{3}) (' + REQUEST_DECIMAL + rb')ms \d+KB (.+)')
 FPM_CPU_RE = re.compile(rb'(-|' + REQUEST_ID + rb')\|(' + REQUEST_DECIMAL + rb')')
 REQUEST_MONTHS = (b'Jan', b'Feb', b'Mar', b'Apr', b'May', b'Jun',
@@ -1304,6 +1317,14 @@ def request_cpu_family(uri, script):
 	return 6
 
 
+def request_cpu_original_route(family, is_index, route, pagination):
+	"""Use only fixed original-request labels, never infer missing pagination."""
+	if is_index and route in REQUEST_APACHE_ROUTES:
+		label = REQUEST_APACHE_ROUTES[route]
+		return REQUEST_APACHE_PAGED.get(label, label) if pagination == b'seen' else label, 0
+	return family, 1
+
+
 def request_cpu_transport(client, peer):
 	"""Connection evidence only. Even loopback is not a trusted user."""
 	def loopback(raw):
@@ -1331,7 +1352,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if not match:
 			ap_invalid += 1
 			continue
-		rid, began, finished, host, client, peer, method, status = match.groups()
+		rid, began, finished, host, client, peer, method, status, route, pagination = match.groups()
 		began, finished = int(began), int(finished)
 		if began > finished or finished > (now + 5) * 1000000:
 			ap_invalid += 1
@@ -1340,7 +1361,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if rid in apache:
 			duplicates.add(rid)
 		else:
-			apache[rid] = (finished, host.lower(), method, status, request_cpu_transport(client, peer))
+			apache[rid] = (finished, host.lower(), method, status, request_cpu_transport(client, peer), route, pagination)
 
 	fpm_times, rows, fpm_ids = [], [], set()
 	fpm_invalid = 0
@@ -1375,14 +1396,14 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if start <= at < end:
 			scope = ('farm' if b'/farm.wikidebates.org/' in script else
 				'militotheque' if b'/militotheque.org/' in script else 'other')
-			rows.append((at, scope, token == b'-', rid, cpu, method, status, request_cpu_family(uri, script)))
+			rows.append((at, scope, token == b'-', rid, cpu, method, status, request_cpu_family(uri, script), script.endswith(b'/index.php')))
 
 	counts = [0] * len(REQUEST_CPU_COUNTS)
 	groups = {}
-	families, transports = {}, {}
+	families, transports, route_sources = {}, {}, {}
 	total_cpu, matched_cpu, other_cpu = None, None, None
 	other_measured = 0
-	for at, scope, legacy, rid, cpu, method, status, family in rows:
+	for at, scope, legacy, rid, cpu, method, status, family, is_index in rows:
 		if scope == 'other':
 			counts[7] += 1
 			if cpu is not None:
@@ -1403,7 +1424,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		elif rid not in apache:
 			counts[4] += 1
 		else:
-			finished, host, ap_method, ap_status, transport = apache[rid]
+			finished, host, ap_method, ap_status, transport, original_route, pagination = apache[rid]
 			wiki = request_wiki(host, scope)
 			if wiki is None or method != ap_method or status != ap_status or abs(finished - at * 1000000) > 3000000:
 				counts[5] += 1
@@ -1417,6 +1438,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 				index = 3 if method == b'GET' else 5
 				group[index] += 1
 				group[index + 1] += cpu
+			family, source = request_cpu_original_route(family, is_index, original_route, pagination)
 			route = families.setdefault((wiki, family), [wiki, family, 0, 0, 0, 0])
 			route[2] += 1
 			route[3] += cpu
@@ -1426,12 +1448,16 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 			connection = transports.setdefault((wiki, transport), [wiki, transport, 0, 0])
 			connection[2] += 1
 			connection[3] += cpu
+			provenance = route_sources.setdefault((wiki, source), [wiki, source, 0, 0])
+			provenance[2] += 1
+			provenance[3] += cpu
 	ap_meta = request_source_meta(ap_bytes, ap_truncated, ap_times, ap_invalid, len(ap_lines))
 	fpm_meta = request_source_meta(fpm_bytes, fpm_truncated, fpm_times, fpm_invalid, len(fpm_lines))
 	return [start, end, now, 'bracketed' if request_sources_bracket(start, end, ap_meta, fpm_meta) else 'partial',
 		ap_meta, fpm_meta, counts, [total_cpu, matched_cpu, other_cpu, other_measured],
 		[groups[k] for k in sorted(groups)],
-		[[families[k] for k in sorted(families)], [transports[k] for k in sorted(transports)]]]
+		[[families[k] for k in sorted(families)], [transports[k] for k in sorted(transports)],
+			[route_sources[k] for k in sorted(route_sources)]]]
 
 
 def request_count(value):
@@ -1449,12 +1475,16 @@ def request_source_valid(source, now):
 
 
 def request_cpu_details_valid(details, groups):
-	if not isinstance(details, list) or len(details) != 2:
+	if not isinstance(details, list) or len(details) not in (2, 3):
 		return False
-	# Both axes are independent partitions of the SAME matched treatments.
+	# All axes independently partition the SAME matched treatments.
 	totals = {group[0]: (group[1], group[2]) for group in groups}
 	api_minimum = {group[0]: (group[3] + group[5], group[4] + group[6]) for group in groups}
-	for axis, categories, width in ((details[0], REQUEST_CPU_FAMILIES, 6), (details[1], REQUEST_CPU_TRANSPORTS, 4)):
+	family_order = REQUEST_CPU_FAMILIES if len(details) == 3 else REQUEST_CPU_FAMILIES[:11]
+	axes = [(details[0], family_order, 6), (details[1], REQUEST_CPU_TRANSPORTS, 4)]
+	if len(details) == 3:
+		axes.append((details[2], REQUEST_CPU_ROUTE_SOURCES, 4))
+	for axis, categories, width in axes:
 		if not isinstance(axis, list) or len(axis) > len(REQUEST_CPU_WIKIS) * len(categories):
 			return False
 		sums = {wiki: [0, 0] for wiki in totals}

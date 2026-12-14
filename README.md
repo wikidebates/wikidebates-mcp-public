@@ -121,8 +121,55 @@ together. Legacy nine-column rows remain readable with details absent;
 no retroactive classification is fabricated. Daily report size is
 bounded at 4 MiB; validation rejects inconsistent partition totals.
 
+The optional third partition identifies whether a matched request's
+family came from an original Apache route label or the FPM script/path.
+An updated Apache correlation LogFormat may append exactly
+\"wd-route-v1:%<{WD_CPU_ROUTE}e:%<{WD_CPU_PAGINATION}e\" (literal quoted
+field; escape those quotes in the enclosing Apache configuration).
+Only the fixed server-produced labels are parsed. The UA remains a
+single escaped quoted field; quoted text inside a UA cannot introduce a
+route field. Older log lines and two-axis detail rows remain valid.
+Script families for API/REST/load are unchanged. The new family indices
+identify recognized index title prefixes and property/category
+pagination parameter names seen in the original query. The labels are
+not authoritative namespace resolution, nor absence of parameters,
+authentication or evidence of any extension. No raw title/query values
+are added to the correlation log. See the tested operator configuration
+below; activate separately only after reviewing the deployed config.
+
 No new schedule, permissions, source files, origin proof or notification
 changes. Missing or unsafe logs do not block existing collection.
+
+#### Optional Apache route labels
+
+Use mod_setenvif in the existing correlation configuration, not a new
+journal or a replacement for the existing access logs. The original
+request line and original environment are needed across internal
+redirects. Encoded variants not recognized by these intentionally
+bounded expressions remain unclassified. The title label is a prefix
+observation, not parsed application input; duplicate literal title
+keys fall back to index_uri. Do not use any of these labels for
+blocking or suppressing notifications.
+
+```apache
+SetEnvIfExpr "%{THE_REQUEST} =~ m#^[A-Z]+ /wiki/[^ ?]+#" WD_CPU_ROUTE=wiki_other_title
+SetEnvIfExpr "%{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:special|sp%C3%A9cial|spezial|especial|speciale)(?::|%3a)#" WD_CPU_ROUTE=wiki_special
+SetEnvIfExpr "%{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:attribut|property|attributo|propiedad|propriedade|eigenschaft)(?::|%3a)#" WD_CPU_ROUTE=wiki_property
+SetEnvIfExpr "%{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:category|cat%C3%A9gorie|categor%C3%ADa|categoria|kategorie)(?::|%3a)#" WD_CPU_ROUTE=wiki_category
+SetEnvIfExpr "%{THE_REQUEST} =~ m#^[A-Z]+ /(?:w/)?index[.]php(?:[? ]|$)#" WD_CPU_ROUTE=index_uri
+SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_uri' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:special|sp%C3%A9cial|spezial|especial|speciale)(?::|%3a)#" WD_CPU_ROUTE=index_special_title
+SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_uri' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:attribut|property|attributo|propiedad|propriedade|eigenschaft)(?::|%3a)#" WD_CPU_ROUTE=index_property_title
+SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_uri' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:category|cat%C3%A9gorie|categor%C3%ADa|categoria|kategorie)(?::|%3a)#" WD_CPU_ROUTE=index_category_title
+SetEnvIfExpr "%{THE_REQUEST} =~ m#^[A-Z]+ /(?:w/)?index[.]php(?:[? ]|$)# && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=[^&]*(?:&[^&]*)*&title=#" WD_CPU_ROUTE=index_uri
+SetEnvIfExpr "%{QUERY_STRING} =~ m#(?i)(?:^|&)(?:limit|offset|pagefrom|pageuntil)=#" WD_CPU_PAGINATION=seen
+LogFormat "%{UNIQUE_ID}e %{begin:usec}t %{end:usec}t %v %a %{c}a %m %>s \"%{User-Agent}i\" \"wd-route-v1:%<{WD_CPU_ROUTE}e:%<{WD_CPU_PAGINATION}e\"" wd_correlation
+```
+
+Keep the existing GlobalLog scope and rotation. Verify the effective
+configuration, syntax and a bounded anonymous projection after graceful
+reload. If validation fails, restore the original correlation file.
+The labels are compatible with the earlier parser, which ignores the
+extra quoted field. No authentication or suppression changes.
 
 ## Approved workflow dispatch (disabled by default)
 
