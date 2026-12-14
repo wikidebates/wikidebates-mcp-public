@@ -668,6 +668,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 			'diagnostics_read_granted' => true, 'github_repository_create_granted' => $granted,
 			'github_repository_settings_enabled' => false, 'github_repository_settings_granted' => false,
 			'github_minerva_protection_enabled' => false,
+			'administration_read_enabled' => false, 'administration_read_granted' => false,
 			'wikidebia_enabled' => false, 'wikidebia_granted' => false ],
 			'validated scope observation without revealing credentials' );
 	}
@@ -1183,5 +1184,78 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 }
 
 checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
+
+
+function checkAdministrationIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$path = '/run/example-admin/broker.sock';
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $path );
+	$calls = [];
+	$fixture = [
+		'status' => 'observed', 'operation' => 'cache.host_preflight', 'wiki' => 'fr', 'observed_at' => time(),
+		'fpm_service' => 'active', 'cron_service' => 'active', 'maintenance_timer' => 'active', 'fpm_socket' => 'present',
+		'pending' => 'not_observed', 'farm_lock' => 'free_at_observation', 'load_1' => 1.5, 'disk_available_bytes' => 123456,
+		'activation_authorized' => false, 'cli_fpm_parity_verified' => false,
+	];
+	// Broker has fourteen fixed fields, plus the MCP adds one nonauthorizing note.
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): array {
+		$calls[] = [ $socket, $request ];
+		return array_replace( $fixture, [ 'wiki' => $request['wiki'], 'observed_at' => time() ] );
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, adminExchange: $exchange );
+	};
+	$read = $sign();
+	$admin = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$list = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $admin, $list )->getBody(), ADMIN_PREFLIGHT ), 'administration disabled by default' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $tools ) === 7 && $tools[ADMIN_PREFLIGHT]['securitySchemes'] === [
+		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ]
+	], 'one independently scoped administrative read tool' );
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE ], 'administration scope advertised only when enabled' );
+	$call = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => ADMIN_PREFLIGHT, 'arguments' => $args ] );
+	check( $send( $enabled, $read, $call( [ 'wiki' => 'fr' ] ) )->getStatusCode() === 403, 'diagnostic scope cannot administer' );
+	check( $send( $enabled, $sign( [ 'scope' => ADMIN_READ_SCOPE ] ), $call( [ 'wiki' => 'fr' ] ) )->getStatusCode() === 403,
+		'administration scope alone cannot bypass diagnostic identity' );
+	$send( $enabled, $admin, $call( [ 'wiki' => 'all' ] ) );
+	$send( $enabled, $admin, $call( [ 'wiki' => 'fr', 'token' => 'caller-supplied' ] ) );
+	$send( $enabled, $admin, $call( [ 'wiki' => 'fr', 'path' => '/etc/passwd' ] ) );
+	check( $calls === [], 'unauthorized or invalid arguments never reach local broker' );
+	$response = $send( $enabled, $admin, $call( [ 'wiki' => 'en' ] ) );
+	$body = (string)$response->getBody();
+	$result = json_decode( $body, true )['result']['structuredContent'];
+	check( $result['status'] === 'observed' && $result['wiki'] === 'en' &&
+		$result['activation_authorized'] === false && $result['cli_fpm_parity_verified'] === false &&
+		!str_contains( $body, $admin ) && !str_contains( $body, $path ), 'valid broker observation is expurgated' );
+	check( $calls === [ [ $path, [ 'schema' => 1, 'operation' => 'cache.host_preflight', 'wiki' => 'en', 'token' => $admin ] ] ],
+		'only original validated token and fixed operation reach broker' );
+	$now = time();
+	foreach ( [
+		[ 'secret' => 'never-emit' ], [ 'wiki' => 'en' ], [ 'observed_at' => $now - 31 ],
+		[ 'activation_authorized' => true ], [ 'cli_fpm_parity_verified' => true ],
+		[ 'fpm_service' => '/secret' ], [ 'load_1' => '1.0' ], [ 'disk_available_bytes' => -1 ],
+	] as $bad ) {
+		check( projectAdministrationPreflight( array_replace( $fixture, $bad ), 'fr', $now )['status'] === 'unavailable',
+			'invalid broker output refused' );
+	}
+	check( administrationExchange( '/run/example-admin/no-such.sock', [] ) === null, 'missing local socket fails closed' );
+	foreach ( [ '/tmp/socket.sock', '/run/../socket.sock', '/run/example-admin/../socket.sock', 'tcp://127.0.0.1:8080' ] as $bad ) {
+		try {
+			new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $bad );
+			check( false, 'unsafe socket rejected' );
+		} catch ( \RuntimeException ) {
+			check( true, 'unsafe socket rejected' );
+		}
+	}
+}
+
+checkAdministrationIntegration( $config, $validator, $sign, $status, $message );
 
 echo "MCP_SERVICE_TEST=PASS\n";
