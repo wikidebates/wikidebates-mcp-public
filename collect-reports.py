@@ -1174,6 +1174,8 @@ def refresh_cgroup_reports(directory, snapshot=None):
 		'collected_at': now, 'collection_status': outcome, 'intervals': rows}, CGROUP_BYTES)
 	for slot in range(WORKLOAD_DAYS):
 		path = directory / f'cgroup-cpu-{slot}.json'
+		if path.name == name:
+			continue
 		try:
 			info = path.lstat()
 			if private_file(info) and info.st_mtime < oldest:

@@ -420,7 +420,8 @@ class CgroupCpuTests(unittest.TestCase):
 		self.tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(self.tmp.cleanup)
 		self.directory = Path(self.tmp.name).resolve()
-		self.now = 1800000000
+		# Retention uses file mtimes, so keep fixture dates relative to this run.
+		self.now = collector.workload_day(int(collector.time.time())) + 3600
 		self.boot = '12345678-1234-1234-1234-123456789abc'
 
 	def snapshot(self, offset=0, boot=None):
