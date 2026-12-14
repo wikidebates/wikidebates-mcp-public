@@ -1341,7 +1341,99 @@ def request_cpu_transport(client, peer):
 	return (0 if client_local else 1) if peer_local else 2
 
 
-def project_request_cpu(apache_log, fpm_log, start, end, now):
+# Positive-only records from the reviewed MediaWiki pre-execution hook.
+# The same FPM UID can write this journal; this is not tamper-proof
+# evidence against a compromised local process or a stolen session.
+TECHNICAL_MARKER_PATH = Path('/var/log/wikidebates-correlation/technical-api.log')
+TECHNICAL_MARKER_LIMIT = 16 * 1024 * 1024
+TECHNICAL_MARKER_RE = re.compile(rb'v1 ([0-9]{10}) (' + REQUEST_ID + rb') (FR|EN|DE|ES|IT|PT|DEV|FARM) account-session')
+
+
+def technical_marker_parent(info):
+	return stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+
+
+def technical_marker_snapshot(path):
+	"""Read the bounded active journal without locking out FPM appenders.
+	Require a trusted directory and the same private inode throughout.
+	No caller-provided path is accepted by the collector or the web task.
+	"""
+	path = Path(path)
+	if path.parent.resolve() != path.parent:
+		raise PermissionError('linked marker directory')
+	fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		parent = os.fstat(fd)
+		if not technical_marker_parent(parent):
+			raise PermissionError('unsafe marker directory')
+		try:
+			before = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+		except FileNotFoundError:
+			return None
+		if not private_file(before) or before.st_size > TECHNICAL_MARKER_LIMIT:
+			raise PermissionError('unsafe or oversized marker file')
+		with os.fdopen(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+			opened = os.fstat(stream.fileno())
+			identity = (before.st_dev, before.st_ino)
+			if not private_file(opened) or (opened.st_dev, opened.st_ino) != identity or opened.st_size < before.st_size:
+				raise ValueError('marker changed before read')
+			raw = stream.read(before.st_size)
+			after = os.fstat(stream.fileno())
+			named = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+		current_parent = path.parent.lstat()
+		if (not technical_marker_parent(current_parent)
+				or (current_parent.st_dev, current_parent.st_ino) != (parent.st_dev, parent.st_ino)
+				or len(raw) != before.st_size
+				or any(not private_file(info) or (info.st_dev, info.st_ino) != identity
+					or info.st_size < before.st_size or info.st_size > TECHNICAL_MARKER_LIMIT for info in (after, named))):
+			raise ValueError('marker changed during read')
+		return raw
+	finally:
+		os.close(fd)
+
+
+def parse_technical_markers(raw, now):
+	if not raw:
+		return 'empty', [0, 0, 0, 0], {}
+	if len(raw) > TECHNICAL_MARKER_LIMIT or raw.count(b'\n') > 200000:
+		return 'unavailable', None, {}
+	lines = raw.split(b'\n')
+	complete = lines[-1] == b''
+	if complete:
+		lines.pop()
+	if len(lines) > 200000:
+		return 'unavailable', None, {}
+	markers, malformed, duplicates = {}, 0, 0
+	for i, line in enumerate(lines):
+		match = TECHNICAL_MARKER_RE.fullmatch(line) if complete or i < len(lines) - 1 else None
+		if match is None or int(match[1]) > now + 5:
+			malformed += 1
+			continue
+		at, rid, wiki = match.groups()
+		if rid in markers:
+			duplicates += 1
+		else:
+			markers[rid] = (int(at), REQUEST_CPU_WIKIS.index(wiki.decode('ascii')))
+	meta = [len(raw), len(lines), malformed, duplicates]
+	if malformed or duplicates:
+		return 'invalid', meta, {}
+	return 'observed', meta, markers
+
+
+def read_technical_markers(now, path=TECHNICAL_MARKER_PATH):
+	try:
+		raw = technical_marker_snapshot(path)
+		if raw is None:
+			return 'absent', None, {}
+		return parse_technical_markers(raw, now)
+	except FileNotFoundError:
+		# A disappearing file, directory or rotation is not a clean empty log.
+		return 'unavailable', None, {}
+	except (OSError, ValueError, OverflowError):
+		return 'unavailable', None, {}
+
+
+def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation=None):
 	"""Join unique IDs only within the bounded inputs; never infer origin."""
 	ap_lines, ap_bytes, ap_truncated = apache_log
 	fpm_lines, fpm_bytes, fpm_truncated = fpm_log
@@ -1361,7 +1453,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		if rid in apache:
 			duplicates.add(rid)
 		else:
-			apache[rid] = (finished, host.lower(), method, status, request_cpu_transport(client, peer), route, pagination)
+			apache[rid] = (began, finished, host.lower(), method, status, request_cpu_transport(client, peer), route, pagination)
 
 	fpm_times, rows, fpm_ids = [], [], set()
 	fpm_invalid = 0
@@ -1401,6 +1493,8 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 	counts = [0] * len(REQUEST_CPU_COUNTS)
 	groups = {}
 	families, transports, route_sources = {}, {}, {}
+	marker_status, marker_meta, markers = marker_observation or ('unavailable', None, {})
+	positive, rejected = {}, 0
 	total_cpu, matched_cpu, other_cpu = None, None, None
 	other_measured = 0
 	for at, scope, legacy, rid, cpu, method, status, family, is_index in rows:
@@ -1424,7 +1518,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 		elif rid not in apache:
 			counts[4] += 1
 		else:
-			finished, host, ap_method, ap_status, transport, original_route, pagination = apache[rid]
+			began, finished, host, ap_method, ap_status, transport, original_route, pagination = apache[rid]
 			wiki = request_wiki(host, scope)
 			if wiki is None or method != ap_method or status != ap_status or abs(finished - at * 1000000) > 3000000:
 				counts[5] += 1
@@ -1451,13 +1545,26 @@ def project_request_cpu(apache_log, fpm_log, start, end, now):
 			provenance = route_sources.setdefault((wiki, source), [wiki, source, 0, 0])
 			provenance[2] += 1
 			provenance[3] += cpu
+			# Only an already unambiguous Apache/FPM join can be marked.
+			# The marker time is a whole second at the pre-execution hook.
+			if marker_status == 'observed' and rid in markers:
+				marked_at, marked_wiki = markers[rid]
+				if family == 0 and wiki < 8 and marked_wiki == wiki and began // 1000000 <= marked_at <= min(at, finished // 1000000):
+					entry = positive.setdefault(wiki, [wiki, 0, 0])
+					entry[1] += 1
+					entry[2] += cpu
+				else:
+					rejected += 1
 	ap_meta = request_source_meta(ap_bytes, ap_truncated, ap_times, ap_invalid, len(ap_lines))
 	fpm_meta = request_source_meta(fpm_bytes, fpm_truncated, fpm_times, fpm_invalid, len(fpm_lines))
-	return [start, end, now, 'bracketed' if request_sources_bracket(start, end, ap_meta, fpm_meta) else 'partial',
+	result = [start, end, now, 'bracketed' if request_sources_bracket(start, end, ap_meta, fpm_meta) else 'partial',
 		ap_meta, fpm_meta, counts, [total_cpu, matched_cpu, other_cpu, other_measured],
 		[groups[k] for k in sorted(groups)],
 		[[families[k] for k in sorted(families)], [transports[k] for k in sorted(transports)],
 			[route_sources[k] for k in sorted(route_sources)]]]
+	if marker_observation is not None:
+		result.append([marker_status, marker_meta, rejected, [positive[k] for k in sorted(positive)]])
+	return result
 
 
 def request_count(value):
@@ -1518,9 +1625,44 @@ def request_cpu_details_valid(details, groups):
 	return True
 
 
+def request_account_evidence_valid(evidence, details, matched):
+	if not isinstance(evidence, list) or len(evidence) != 4 or len(details) != 3:
+		return False
+	status, meta, rejected, positive = evidence
+	if not request_count(rejected) or not isinstance(positive, list) or len(positive) > 8:
+		return False
+	if status in ('absent', 'unavailable'):
+		return meta is None and rejected == 0 and positive == []
+	if not isinstance(meta, list) or len(meta) != 4 or not all(map(cgroup_int, meta)):
+		return False
+	size, lines, malformed, duplicates = meta
+	if size > TECHNICAL_MARKER_LIMIT or not request_count(lines) or malformed + duplicates > lines:
+		return False
+	if status == 'empty':
+		return meta == [0, 0, 0, 0] and rejected == 0 and positive == []
+	if size == 0 or lines == 0 or size < lines:
+		return False
+	if status == 'invalid':
+		return malformed + duplicates > 0 and rejected == 0 and positive == []
+	if status != 'observed' or malformed or duplicates:
+		return False
+	limits = {g[0]: (g[2], g[3]) for g in details[0] if g[1] == 0}
+	last, total = -1, rejected
+	for row in positive:
+		if not isinstance(row, list) or len(row) != 3:
+			return False
+		wiki, count, used = row
+		if (not request_count(wiki) or not last < wiki < 8 or wiki not in limits
+				or not request_count(count) or count == 0 or not cgroup_int(used)
+				or count > limits[wiki][0] or used > limits[wiki][1]):
+			return False
+		last, total = wiki, total + count
+	return total <= min(matched, lines)
+
+
 def request_cpu_row_valid(row, day, now):
 	# Keep legacy nine-column rows intact. Absence of detail is not zero.
-	if not isinstance(row, list) or len(row) not in (9, 10):
+	if not isinstance(row, list) or len(row) not in (9, 10, 11):
 		return False
 	start, end, captured, coverage, apache, fpm, counts, cpu, groups = row[:9]
 	if (not all(map(cgroup_int, (start, end, captured))) or not day <= start < day + 86400
@@ -1551,7 +1693,8 @@ def request_cpu_row_valid(row, day, now):
 			return False
 		last, n, used = wiki, n + count, used + value
 	return (n == counts[6] and used == (cpu[1] or 0)
-		and (len(row) == 9 or request_cpu_details_valid(row[9], groups)))
+		and (len(row) == 9 or request_cpu_details_valid(row[9], groups))
+		and (len(row) < 11 or request_account_evidence_valid(row[10], row[9], counts[6])))
 
 
 def refresh_request_cpu_reports(directory, now):
@@ -1582,7 +1725,8 @@ def refresh_request_cpu_reports(directory, now):
 		return
 	row = project_request_cpu(
 		request_log_tail('/var/log/wikidebates-correlation/access.log'),
-		request_log_tail('/var/log/php8.4-fpm-webmaster-access.log'), start, end, now)
+		request_log_tail('/var/log/php8.4-fpm-webmaster-access.log'), start, end, now,
+		read_technical_markers(now))
 	if not request_cpu_row_valid(row, day, now):
 		raise ValueError('invalid request CPU projection')
 	publish_private_report(directory, name, {'schema': 1, 'day': day, 'windows': [*rows, row]}, REQUEST_CPU_BYTES)

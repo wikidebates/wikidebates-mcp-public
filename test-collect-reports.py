@@ -629,6 +629,84 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(collector.request_cpu_original_route(7, True, b'index_property_title', b'-'), (12, 0))
 		self.assertEqual(collector.request_cpu_original_route(0, False, b'wiki_property', b'seen'), (0, 1))
 
+	def marker(self, at, n, wiki=b'FR'):
+		return b'v1 ' + str(at).encode('ascii') + b' ' + self.rid(n) + b' ' + wiki + b' account-session\n'
+
+	def test_technical_markers_positive_only(self):
+		t = self.start + 10
+		ap = [self.apache(t, n) for n in range(1, 7)]
+		fpm = [self.fpm(t, n) for n in range(1, 6)] + [
+			self.fpm(t, 6, script=b'/srv/farm.wikidebates.org/w/index.php')]
+		raw = self.marker(t - 1, 1) + self.marker(t, 2, b'EN') + self.marker(t - 2, 3)
+		raw += self.marker(t + 1, 4) + self.marker(t - 1, 6) + self.marker(t, 7)
+		obs = collector.parse_technical_markers(raw, self.now)
+		self.assertEqual(obs[:2], ('observed', [len(raw), 6, 0, 0]))
+		row = collector.project_request_cpu(self.source(ap), self.source(fpm), self.start, self.end, self.now, obs)
+		self.assertEqual(row[6][6], 6)
+		self.assertEqual(row[10], ['observed', [len(raw), 6, 0, 0], 4, [[0, 1, 100000]]])
+		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
+		self.assertTrue(collector.request_cpu_row_valid(row[:10], collector.workload_day(self.start), self.now))
+		self.assertNotIn(self.rid(1).decode('ascii'), json.dumps(row))
+		for bad in (['observed', [len(raw), 6, 0, 0], 4, [[0, 1, 500001]]],
+			['observed', [len(raw), 6, 0, 0], 4, [[0, 6, 100000]]],
+			['observed', [len(raw), 6, 0, 0], 6, [[0, 1, 100000]]],
+			['observed', [len(raw), 6, 0, 0], 0, [[8, 1, 100000]]],
+			['observed', [len(raw), 6, 1, 0], 0, [[0, 1, 100000]]],
+			['absent', None, 0, [[0, 1, 100000]]],
+			['invalid', [len(raw), 6, 1, 0], 0, [[0, 1, 100000]]],
+			['unavailable', ['private-id'], 0, []]):
+			self.assertFalse(collector.request_cpu_row_valid(row[:10] + [bad], collector.workload_day(self.start), self.now))
+		# An ambiguous Apache or FPM match cannot become positive evidence.
+		row = collector.project_request_cpu(self.source(ap + [ap[0]]), self.source(fpm),
+			self.start, self.end, self.now, obs)
+		self.assertEqual(row[10][3], [])
+		self.assertEqual(row[6][3], 1)
+
+	def test_technical_marker_invalid_or_missing(self):
+		t = self.start + 10
+		line = self.marker(t, 1)
+		for raw, expected in ((b'', 'empty'), (line + line, 'invalid'),
+			(line[:-1], 'invalid'), (line + b'bad\n', 'invalid'),
+			(self.marker(self.now + 6, 1), 'invalid')):
+			obs = collector.parse_technical_markers(raw, self.now)
+			self.assertEqual(obs[0], expected)
+			self.assertEqual(obs[2], {})
+			row = collector.project_request_cpu(self.source([self.apache(t, 1)]),
+				self.source([self.fpm(t, 1)]), self.start, self.end, self.now, obs)
+			self.assertEqual(row[10][2:], [0, []])
+			self.assertEqual(row[6][6], 1)
+			self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
+		self.assertEqual(collector.parse_technical_markers(b'\n' * 200001, self.now), ('unavailable', None, {}))
+
+	def test_technical_marker_file_boundary(self):
+		path = self.directory / 'technical-api.log'
+		line = self.marker(self.start + 10, 1)
+		# Use an isolated private fixture directory rather than the root-owned
+		# production directory. The production ownership rule is separate.
+		from types import SimpleNamespace
+		self.assertTrue(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40750, st_uid=0)))
+		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40770, st_uid=0)))
+		self.assertFalse(collector.technical_marker_parent(SimpleNamespace(st_mode=0o40700, st_uid=123)))
+		with mock.patch.object(collector, 'technical_marker_parent', return_value=True):
+			self.assertEqual(collector.read_technical_markers(self.now, path), ('absent', None, {}))
+			path.write_bytes(line)
+			path.chmod(0o600)
+			self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'observed')
+			link = self.directory / 'link.log'
+			link.symlink_to(path)
+			self.assertEqual(collector.read_technical_markers(self.now, link)[0], 'unavailable')
+			hard = self.directory / 'hard.log'
+			hard.hardlink_to(path)
+			self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
+			hard.unlink()
+			path.chmod(0o644)
+			self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
+			path.chmod(0o600)
+			with mock.patch.object(collector, 'TECHNICAL_MARKER_LIMIT', 8):
+				self.assertEqual(collector.read_technical_markers(self.now, path)[0], 'unavailable')
+			path.write_bytes(b'')
+			self.assertEqual(collector.read_technical_markers(self.now, path), ('empty', [0, 0, 0, 0], {}))
+
 	def test_partial_empty_and_duplicate_fpm(self):
 		ap, fpm = self.fixture()
 		ap[0].append(b'broken')
@@ -658,7 +736,8 @@ class RequestCpuTests(unittest.TestCase):
 		ap, fpm = self.fixture()
 		day = collector.workload_day(self.start)
 		path = self.directory / f'request-cpu-{day // 86400 % 14}.json'
-		with mock.patch.object(collector, 'request_log_tail', side_effect=[ap, fpm]) as tail:
+		with mock.patch.object(collector, 'read_technical_markers', return_value=('absent', None, {})), \
+				mock.patch.object(collector, 'request_log_tail', side_effect=[ap, fpm]) as tail:
 			collector.refresh_request_cpu_reports(self.directory, self.now)
 			# Simulate an existing pre-upgrade history, retained without invention.
 			legacy = json.loads(path.read_text())
@@ -666,7 +745,8 @@ class RequestCpuTests(unittest.TestCase):
 			path.write_text(json.dumps(legacy))
 			collector.refresh_request_cpu_reports(self.directory, self.now + 60)
 			self.assertEqual(tail.call_count, 2)
-		with mock.patch.object(collector, 'request_log_tail', side_effect=[self.source([]), self.source([])]):
+		with mock.patch.object(collector, 'read_technical_markers', return_value=('unavailable', None, {})), \
+				mock.patch.object(collector, 'request_log_tail', side_effect=[self.source([]), self.source([])]):
 			collector.refresh_request_cpu_reports(self.directory, self.now + 600)
 		rows = json.loads(path.read_text())['windows']
 		self.assertEqual(len(rows), 2)
@@ -675,6 +755,7 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(rows[1][7][0], None)
 		self.assertEqual(len(rows[0]), 9)
 		self.assertEqual(rows[1][9], [[], [], []])
+		self.assertEqual(rows[1][10], ['unavailable', None, 0, []])
 		rows[0][8][0][2] += 1
 		path.write_text(json.dumps({'schema': 1, 'day': day, 'windows': rows}))
 		with self.assertRaises(ValueError):
