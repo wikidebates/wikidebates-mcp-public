@@ -460,6 +460,30 @@ function checkTaskFixtures(): void {
 		check( executeTask( 'incident_windows', 'fr', 2, static fn () => [], $farm, $reports, $now )['status'] === 'invalid_request',
 			'incident task rejects unsupported scope' );
 		check( incidentWindows( $reports, 11, $now )['status'] === 'invalid_request', 'incident task rejects out of range page' );
+
+		$family = [ 'endpoint' => 'index', 'namespace' => 'special', 'special' => 'form-edit',
+			'action' => 'default', 'pagination' => false, 'revision' => false ];
+		$incident['windows'][0]['request_details'] = [ 'status' => 'observed',
+			'scoreboard_modes' => [ 'K' => 15, 'private-marker' => 9 ], 'wikis' => [
+				'FR' => [ 'dynamic_requests' => 99, 'top_url_requests' => 25, 'top_urls_observed' => 1,
+					'recognized_internal_excluded' => 6, 'sample_lines' => 2,
+					'top_groups' => [ $family + [ 'requests' => 25, 'listed_urls' => 1, 'max_ips_one_url' => 4,
+						'url' => 'private-marker' ], array_replace( $family, [ 'special' => 'private-marker' ] ) ],
+					'sample_groups' => [ $family + [ 'method' => 'GET', 'http_status' => 200, 'sample_lines' => 2,
+						'sample_distinct_ips' => 1, 'ip' => 'private-marker' ] ] ],
+				'private-marker' => [] ],
+			'apache_groups' => [ [ 'endpoint' => 'index', 'namespace' => 'unspecified', 'special' => 'none',
+				'wiki' => 'FR', 'method' => 'GET', 'workers' => 3, 'modes' => [ 'K' => 3, 'private-marker' => 3 ],
+				'clients_in_group' => 2, 'vhost' => 'private-marker' ] ] ];
+		file_put_contents( $incidentPath, json_encode( $incident ) );
+		$details = executeTask( 'incident_requests', 'all', 2, static fn () => [], $farm, $reports, $now )['data']['windows'][0]['request_details'];
+		check( $details['status'] === 'partial' && $details['wikis']['FR']['top_groups'][0]['special'] === 'form-edit' &&
+			count( $details['wikis']['FR']['top_groups'] ) === 1 && $details['wikis']['FR']['sample_groups'][0]['sample_distinct_ips'] === 1 &&
+			$details['apache_groups'][0]['modes']['K'] === 3 && !str_contains( json_encode( $details ), 'private-marker' ),
+			'incident request projection retains only safe families, counts and scoreboard modes' );
+		check( !array_key_exists( 'request_details', incidentWindows( $reports, 2, $now )['windows'][0] ),
+			'legacy incident window response unchanged' );
+
 		chmod( $incidentPath, 0644 );
 		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'nonprivate incident report refused' );
 		unlink( $incidentPath );

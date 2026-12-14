@@ -3,6 +3,7 @@
 import datetime
 import fcntl
 from functools import partial
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import maintenance_jobs
 
 MAX_OUTPUT = 16384
@@ -349,10 +351,242 @@ def project_incident(raw, match, now):
 		'fpm': fpm}
 
 
-def read_incident(fd, name, maximum):
+# Historical text diagnostics are sampled, not an access-log census.
+# Read only the fixed sibling of an already accepted incident JSON.
+DETAIL_FILE_LIMIT = 2 * 1024 * 1024 + 512
+DETAIL_SCAN_BYTES = 32 * 1024 * 1024
+DETAIL_SCAN_LIMIT = 100
+DETAIL_SCAN_SECONDS = 3
+DETAIL_METHODS = ('GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'DELETE', 'PATCH')
+DETAIL_ACTIONS = ("view", "edit", "history", "raw", "render", "purge", "submit", "info", "delete", "rollback", "protect", "watch", "unwatch", "query", "parse", "smwtask", "ask", "askargs", "opensearch", "visualeditor", "feedrecentchanges", "help", "logout", "login", "compare", "revisiondelete", "credits", "markpatrolled")
+DETAIL_SPECIALS = (
+	("form-edit", ("FormEdit", "AddData", "EditData", "AjouterDonnées", "Ajouter_données", "Mit_Formular_bearbeiten", "Daten_hinzufügen", "Daten_bearbeiten", "Modificar_datos", "ModificaDati",)),
+	("run-query", ("RunQuery", "Abfrage_ausführen", "Executar_consulta", "EseguiRicerca",)),
+	("form-start", ("FormStart", "AjouterPage", "Ajouter_page",)),
+	("browse", ("Browse", "Parcourir",)),
+	("ask", ("Ask", "Requête",)),
+	("properties", ("Properties", "Propriétés", "Liste_des_attributs", "Attributs",)),
+	("search", ("Search", "Recherche",)),
+	("what-links-here", ("WhatLinksHere", "Pages_liées",)),
+	("recent-changes", ("RecentChanges", "Modifications_récentes",)),
+	("related-changes", ("RecentChangesLinked", "Suivi_des_liens",)),
+	("random", ("Random", "RandomPage", "Page_au_hasard",)),
+	("move-page", ("MovePage", "Renommer_une_page",)),
+	("login", ("UserLogin", "Connexion",)),
+	("all-pages", ("AllPages", "Toutes_les_pages",)),
+	("categories", ("Categories", "Catégories",)),
+	("special-pages", ("SpecialPages", "Pages_spéciales",)),
+	("export", ("Export", "Exporter",)),
+	("contributions", ("Contributions",)),
+	("wanted-pages", ("WantedPages", "Pages_demandées",)),
+	("list-users", ("ListUsers", "Liste_des_utilisateurs",)),
+)
+DETAIL_WIKI_HEADING = re.compile(r'### (FR|EN|DE|ES|IT|PT|DEV|FARM|MILITOTHÈQUE) ###')
+DETAIL_TOP = re.compile(r'([1-9][0-9]{0,8}) requête\(s\) \| ([0-9]{1,9}) IP \| (\S+)')
+DETAIL_SAMPLE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (?:CET|CEST) \| IP=(\S+) \| ([A-Z]+) (\S+) \| HTTP=([1-5][0-9]{2}) \| bytes=(?:[0-9]+|-)(?: \|.*)?')
+DETAIL_APACHE = re.compile(r'([1-9][0-9]{0,7}) worker\(s\) \| wiki=(FR|EN|DE|ES|IT|PT|DEV|FARM|MILITOTHÈQUE|\?) \| [^|\r\n]+ \| ([A-Z]+) (\S+) \| modes=([^|]+) \| clients=([0-9]{1,8})')
+
+
+def detail_alias(value):
+	return ''.join(ch for ch in value.casefold() if ch not in ' _-')
+
+
+DETAIL_SPECIAL_LOOKUP = {detail_alias(alias): name for name, aliases in DETAIL_SPECIALS for alias in aliases}
+
+
+def classify_incident_url(url):
+	"""Only fixed route and parameter classes. Never return a caller's string."""
+	if not isinstance(url, str) or not url.startswith('/') or len(url) > 8192:
+		return None
+	try:
+		parts = urllib.parse.urlsplit(url)
+		if parts.netloc:
+			return None
+		path = urllib.parse.unquote(parts.path).casefold()
+		pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True, max_num_fields=128)
+	except (ValueError, UnicodeError):
+		return None
+	args = {}
+	for key, value in pairs:
+		args.setdefault(key.casefold(), []).append(value)
+	endpoint = {'/w/index.php': 'index', '/w/api.php': 'api', '/w/load.php': 'load'}.get(path)
+	if endpoint is None:
+		endpoint = 'rest' if path == '/w/rest.php' or path.startswith('/w/rest.php/') else 'wiki' if path.startswith('/wiki/') else 'other'
+	title = path[6:] if endpoint == 'wiki' else args['title'][0] if endpoint == 'index' and len(args.get('title', [])) == 1 else ''
+	namespace, special = ('article-or-other', 'none') if title else ('unspecified', 'none')
+	if ':' in title:
+		prefix, name = title.split(':', 1)
+		prefix = detail_alias(prefix)
+		if prefix in ('special', 'spécial', 'especial', 'speciale', 'spezial'):
+			namespace, special = 'special', DETAIL_SPECIAL_LOOKUP.get(detail_alias(name.split('/', 1)[0]), 'other')
+		elif prefix in ('attribut', 'property', 'attributo', 'propiedad', 'propriedade', 'eigenschaft'):
+			namespace = 'property'
+		elif prefix in ('catégorie', 'category', 'categoría', 'categoria', 'kategorie'):
+			namespace = 'category'
+	action = 'default' if 'action' not in args else 'other'
+	if len(args.get('action', [])) == 1:
+		value = args['action'][0].casefold()
+		if value in DETAIL_ACTIONS:
+			action = value
+	return (endpoint, namespace, special, action,
+		any(key in args for key in ('limit', 'offset', 'pagefrom', 'pageuntil')),
+		any(key in args for key in ('oldid', 'diff')))
+
+
+def detail_family(key):
+	return dict(zip(('endpoint', 'namespace', 'special', 'action', 'pagination', 'revision'), key))
+
+
+def detail_method(value):
+	return value if value in DETAIL_METHODS else 'OTHER'
+
+
+def detail_modes(value):
+	result = {}
+	for part in value.split(', '):
+		match = re.fullmatch(r'([SRWKDCLGI_.])=([0-9]{1,8})', part.strip())
+		if match and match[1] not in result:
+			result[match[1]] = int(match[2])
+	return result
+
+
+def project_incident_details(body, window):
+	"""Read a few known tables only; keep counts separate from sampled lines."""
+	top, samples, apache, scoreboard = {}, {}, [], {}
+	seen = set()
+	wiki, section = None, None
+	inside = False
+	partial = False
+	for raw in body.decode('utf-8', errors='replace').splitlines():
+		if len(raw) > 32768:
+			partial = True
+			continue
+		line = raw.strip()
+		if line == 'Diagnostic détaillé':
+			inside, wiki, section = True, None, None
+			continue
+		heading = DETAIL_WIKI_HEADING.fullmatch(line)
+		if inside and heading:
+			wiki, section = heading[1], None
+			continue
+		if not inside and line.startswith('Scoreboard mod_status : '):
+			scoreboard = detail_modes(line[len('Scoreboard mod_status : '):])
+		if not inside and line == 'Requêtes Apache en cours — regroupées par vhost et chemin :':
+			section = 'apache'
+			continue
+		if inside and wiki and line in ('URL dynamiques les plus demandées', 'Requêtes pertinentes récentes'):
+			section = 'top' if line.startswith('URL') else 'sample'
+			seen.add((wiki, section))
+			continue
+		if not section or not line or set(line) == {'-'}:
+			continue
+		if section == 'apache':
+			match = DETAIL_APACHE.fullmatch(line)
+			if not match:
+				section = None
+				continue
+			key = classify_incident_url(match[4])
+			if key is None or len(apache) >= 15:
+				partial = True
+				continue
+			workers, clients = int(match[1]), int(match[6])
+			modes = detail_modes(match[5])
+			if clients > workers or sum(modes.values()) > workers:
+				partial = True
+				continue
+			apache.append({'wiki': match[2] if match[2] in INCIDENT_WIKIS else 'unknown',
+				'method': detail_method(match[3]), 'endpoint': key[0], 'namespace': key[1],
+				'special': key[2], 'workers': workers, 'clients_in_group': clients, 'modes': modes})
+			continue
+		if section == 'top':
+			match = DETAIL_TOP.fullmatch(line)
+			if not match:
+				section = None
+				continue
+			rows = top.setdefault(wiki, [])
+			key = classify_incident_url(match[3])
+			if key is None or len(rows) >= 15 or int(match[2]) > int(match[1]) or any(row[0] == match[3] for row in rows):
+				partial = True
+				continue
+			rows.append((match[3], key, int(match[1]), int(match[2])))
+		elif section == 'sample':
+			match = DETAIL_SAMPLE.fullmatch(line)
+			if not match:
+				section = None
+				continue
+			rows = samples.setdefault(wiki, [])
+			key = classify_incident_url(match[3])
+			try:
+				ip = ipaddress.ip_address(match[1])
+			except ValueError:
+				partial = True
+				continue
+			if key is None or len(rows) >= 100:
+				partial = True
+				continue
+			rows.append((key, detail_method(match[2]), int(match[4]), ip))
+	if '[Diagnostic tronqué;' in body.decode('utf-8', errors='replace'):
+		partial = True
+	result = {}
+	for wiki in INCIDENT_WIKIS:
+		if not any((wiki, section) in seen for section in ('top', 'sample')):
+			continue
+		totals = {}
+		for _, key, requests, ips in top.get(wiki, []):
+			group = totals.setdefault(key, dict(detail_family(key), requests=0, listed_urls=0, max_ips_one_url=0))
+			group['requests'] += requests
+			group['listed_urls'] += 1
+			group['max_ips_one_url'] = max(group['max_ips_one_url'], ips)
+		observed = {}
+		for key, method, status, ip in samples.get(wiki, []):
+			group = observed.setdefault((key, method, status), dict(detail_family(key), method=method, http_status=status, sample_lines=0, ips=set()))
+			group['sample_lines'] += 1
+			group['ips'].add(ip)
+		sample_groups = []
+		for group in observed.values():
+			group['sample_distinct_ips'] = len(group.pop('ips'))
+			sample_groups.append(group)
+		sample_groups.sort(key=lambda row: -row['sample_lines'])
+		if len(sample_groups) > 30:
+			partial = True
+		traffic = window['wikis'].get(wiki, {})
+		dynamic = traffic.get('dynamicRequests')
+		total = sum(group['requests'] for group in totals.values())
+		if dynamic is not None and total > dynamic:
+			partial = True
+			totals, total = {}, None
+		raw_total, analysed = traffic.get('rawTotalRequests'), traffic.get('totalRequests')
+		internal = raw_total - analysed if raw_total is not None and analysed is not None and raw_total >= analysed else None
+		result[wiki] = {'dynamic_requests': dynamic, 'top_url_requests': total,
+			'top_urls_observed': len(top.get(wiki, [])), 'recognized_internal_excluded': internal,
+			'top_groups': sorted(totals.values(), key=lambda row: -row['requests']),
+			'sample_lines': len(samples.get(wiki, [])), 'sample_groups': sample_groups[:30]}
+	if not seen and not apache and not scoreboard:
+		return {'status': 'unavailable'}
+	return {'status': 'partial' if partial else 'observed', 'wikis': result,
+		'apache_groups': apache, 'scoreboard_modes': scoreboard}
+
+
+def attach_incident_details(fd, candidates):
+	"""Prioritize active-pressure records, then newest saturation-only records."""
+	remaining = DETAIL_SCAN_BYTES
+	deadline = time.monotonic() + DETAIL_SCAN_SECONDS
+	for index, (window, filename) in enumerate(sorted(candidates, key=lambda item: (not item[0]['pressure_active'], -item[0]['at']))):
+		window['request_details'] = {'status': 'not_collected'}
+		if index >= DETAIL_SCAN_LIMIT or remaining < DETAIL_FILE_LIMIT or time.monotonic() >= deadline:
+			continue
+		try:
+			body = read_incident(fd, filename[:-5] + '.txt', remaining, file_limit=DETAIL_FILE_LIMIT)
+			remaining -= len(body)
+			window['request_details'] = project_incident_details(body, window)
+		except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+			window['request_details'] = {'status': 'unavailable'}
+
+
+def read_incident(fd, name, maximum, *, file_limit=INCIDENT_FILE_LIMIT):
 	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
 		info = os.fstat(stream.fileno())
-		if not private_file(info) or not 2 <= info.st_size <= min(INCIDENT_FILE_LIMIT, maximum):
+		if not private_file(info) or not 2 <= info.st_size <= min(file_limit, maximum):
 			raise PermissionError('unsafe incident file')
 		body = stream.read(info.st_size + 1)
 		after = os.fstat(stream.fileno())
@@ -370,6 +604,7 @@ def collect_incident_reports(archive, now):
 	start_stamp = (days[-1] - datetime.timedelta(days=1)).strftime('%Y%m%d')
 	end_stamp = (today + datetime.timedelta(days=1)).strftime('%Y%m%d')
 	invalid, limited, available = 0, False, False
+	candidates = []
 	total_bytes = 0
 	deadline = time.monotonic() + 3
 	try:
@@ -403,8 +638,10 @@ def collect_incident_reports(archive, now):
 								limited = True
 							else:
 								report['windows'].append(window)
+								candidates.append((window, entry.name))
 					except (OSError, ValueError, TypeError, OverflowError, RecursionError):
 						invalid += 1
+			attach_incident_details(fd, candidates)
 		finally:
 			os.close(fd)
 	except OSError:
@@ -431,6 +668,16 @@ def refresh_incident_reports(directory, archive, now):
 	for slot in range(INCIDENT_DAYS, 0, -1):
 		report = reports[slot - 1]
 		body_size = len(json.dumps(report, separators=(',', ':'), allow_nan=False).encode('ascii')) + 1
+		if body_size > INCIDENT_REPORT_LIMIT:
+			# Preserve the original window observations before sacrificing detail.
+			for window in report['windows']:
+				if not window['pressure_active']:
+					window['request_details'] = {'status': 'not_collected'}
+			body_size = len(json.dumps(report, separators=(',', ':'), allow_nan=False).encode('ascii')) + 1
+		if body_size > INCIDENT_REPORT_LIMIT:
+			for window in report['windows']:
+				window.pop('request_details', None)
+			body_size = len(json.dumps(report, separators=(',', ':'), allow_nan=False).encode('ascii')) + 1
 		if body_size > INCIDENT_REPORT_LIMIT:
 			report.update(status='partial', scan_limited=True, windows=[])
 		publish_private_report(directory, f'incidents-{slot}.json', report, INCIDENT_REPORT_LIMIT)

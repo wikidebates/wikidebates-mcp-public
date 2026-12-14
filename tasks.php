@@ -25,6 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
+		'incident_requests' => [ 'scopes' => [ 'all' ], 'description' => 'Historical request-family samples and top-URL counts in pressure windows, by UTC day (pages 1–10). Not a census or PHP-cost attribution. No raw URLs or identities.', 'paginated' => true ],
 	];
 }
 
@@ -33,7 +34,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 5, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 6, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -56,6 +57,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'runtime' => runtimeInventory( $farm ),
 			'deployment_diagnostics' => deploymentDiagnostics(),
 			'incident_windows' => incidentWindows( $reports, $page, $now ),
+			'incident_requests' => incidentWindows( $reports, $page, $now, true ),
 			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
@@ -625,7 +627,7 @@ function readPrivateReport( string $directory, string $filename, int $maximum ):
 }
 
 /** Fixed UTC calendar day, selected only by the existing page number. */
-function incidentWindows( string $directory, int $page, int $now ): array {
+function incidentWindows( string $directory, int $page, int $now, bool $includeRequests = false ): array {
 	if ( $page < 1 || $page > 10 ) {
 		return [ 'status' => 'invalid_request' ];
 	}
@@ -700,6 +702,9 @@ function incidentWindows( string $directory, int $page, int $now ): array {
 			}
 			$safe['fpm'] = $fpm;
 		}
+		if ( $includeRequests ) {
+			$safe['request_details'] = projectIncidentRequestDetails( $row['request_details'] ?? null, $counts );
+		}
 		$windows[] = $safe;
 	}
 	usort( $windows, static fn ( $a, $b ) => $a['at'] <=> $b['at'] );
@@ -709,7 +714,107 @@ function incidentWindows( string $directory, int $page, int $now ): array {
 		'day_utc' => $day, 'collected_at' => $record['collected_at'], 'age_seconds' => $age,
 		'snapshots' => $count( $record['snapshots'] ?? null ), 'scan_invalid' => $count( $record['scan_invalid'] ?? null ),
 		'scan_limited' => ( $record['scan_limited'] ?? null ) === true, 'windows' => $windows,
-		'note' => 'Archived alert/update observations only; missing or omitted wiki data is not zero traffic. No identities, full URLs, raw logs or incident IDs. Windows can overlap; coincidence is not causation. Scan diagnostics cover all ten days.' ];
+		'note' => 'Archived alert/update observations only; missing or omitted wiki data is not zero traffic. No identities, full URLs, raw logs or incident IDs. Windows can overlap; coincidence is not causation. Scan diagnostics cover all ten days.' .
+			( $includeRequests ? ' Request details use at most 15 top dynamic URLs and sampled recent lines per wiki, with separate Apache top groups. Top counts exclude 418 but can include other unsuccessful responses; sample IP counts are not full-window counts. Unknown or absent details are not zero. No per-family FPM cost or verified client origin.' : '' ) ];
+}
+
+/** A second strict projection: no raw request, query values, IPs or hostnames. */
+function projectIncidentRequestDetails( mixed $detail, Closure $counts ): array {
+	$missing = [ 'status' => 'unavailable' ];
+	if ( !is_array( $detail ) || !in_array( $detail['status'] ?? null,
+		[ 'observed', 'partial', 'unavailable', 'not_collected' ], true ) ) {
+		return $missing;
+	}
+	$status = $detail['status'];
+	if ( $status === 'unavailable' || $status === 'not_collected' ) {
+		return [ 'status' => $status ];
+	}
+	$wikis = [ 'FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHÈQUE' ];
+	$methods = [ 'GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'DELETE', 'PATCH', 'OTHER' ];
+	$familyEnums = [
+		'endpoint' => [ 'index', 'wiki', 'api', 'load', 'rest', 'other' ],
+		'namespace' => [ 'article-or-other', 'unspecified', 'special', 'property', 'category' ],
+		'special' => [ 'none', 'other', 'form-edit', 'run-query', 'form-start', 'browse', 'ask', 'properties', 'search', 'what-links-here', 'recent-changes', 'related-changes', 'random', 'move-page', 'login', 'all-pages', 'categories', 'special-pages', 'export', 'contributions', 'wanted-pages', 'list-users' ],
+		'action' => [ 'default', 'other', 'view', 'edit', 'history', 'raw', 'render', 'purge', 'submit', 'info', 'delete', 'rollback', 'protect', 'watch', 'unwatch', 'query', 'parse', 'smwtask', 'ask', 'askargs', 'opensearch', 'visualeditor', 'feedrecentchanges', 'help', 'logout', 'login', 'compare', 'revisiondelete', 'credits', 'markpatrolled' ],
+	];
+	$family = static function ( $row, bool $withQuery = true ) use ( $familyEnums ): ?array {
+		if ( !is_array( $row ) ) {
+			return null;
+		}
+		$safe = [];
+		foreach ( $familyEnums as $name => $values ) {
+			if ( !$withQuery && $name === 'action' ) {
+				continue;
+			}
+			if ( !in_array( $row[$name] ?? null, $values, true ) ) {
+				return null;
+			}
+			$safe[$name] = $row[$name];
+		}
+		if ( $withQuery ) {
+			foreach ( [ 'pagination', 'revision' ] as $key ) {
+				if ( !is_bool( $row[$key] ?? null ) ) {
+					return null;
+				}
+				$safe[$key] = $row[$key];
+			}
+		}
+		return $safe;
+	};
+	$modes = [ 'S', 'R', 'W', 'K', 'D', 'C', 'L', 'G', 'I', '_', '.' ];
+	$result = [ 'status' => $status, 'wikis' => [], 'apache_groups' => [],
+		'scoreboard_modes' => $counts( $detail['scoreboard_modes'] ?? null, $modes ) ];
+	foreach ( $wikis as $wiki ) {
+		$row = is_array( $detail['wikis'] ?? null ) ? ( $detail['wikis'][$wiki] ?? null ) : null;
+		if ( !is_array( $row ) ) {
+			continue;
+		}
+		$safe = $counts( $row, [ 'dynamic_requests', 'top_url_requests', 'top_urls_observed',
+			'recognized_internal_excluded', 'sample_lines' ] ) + [ 'top_groups' => [], 'sample_groups' => [] ];
+		foreach ( [ 'top_groups' => 15, 'sample_groups' => 30 ] as $section => $limit ) {
+			$groups = $row[$section] ?? [];
+			if ( !is_array( $groups ) || count( $groups ) > $limit ) {
+				$result['status'] = 'partial';
+				continue;
+			}
+			foreach ( $groups as $group ) {
+				$projected = $family( $group );
+				if ( $projected === null ) {
+					$result['status'] = 'partial';
+					continue;
+				}
+				if ( $section === 'top_groups' ) {
+					$projected += $counts( $group, [ 'requests', 'listed_urls', 'max_ips_one_url' ] );
+				} else {
+					if ( !in_array( $group['method'] ?? null, $methods, true ) ||
+						!is_int( $group['http_status'] ?? null ) || $group['http_status'] < 100 || $group['http_status'] > 599 ) {
+						$result['status'] = 'partial';
+						continue;
+					}
+					$projected += [ 'method' => $group['method'], 'http_status' => $group['http_status'] ] +
+						$counts( $group, [ 'sample_lines', 'sample_distinct_ips' ] );
+				}
+				$safe[$section][] = $projected;
+			}
+		}
+		$result['wikis'][$wiki] = $safe;
+	}
+	$groups = $detail['apache_groups'] ?? [];
+	if ( !is_array( $groups ) || count( $groups ) > 15 ) {
+		$result['status'] = 'partial';
+		return $result;
+	}
+	foreach ( $groups as $row ) {
+		$projected = $family( $row, false );
+		if ( $projected === null || !in_array( $row['wiki'] ?? null, array_merge( $wikis, [ 'unknown' ] ), true ) ||
+			!in_array( $row['method'] ?? null, $methods, true ) ) {
+			$result['status'] = 'partial';
+			continue;
+		}
+		$result['apache_groups'][] = $projected + [ 'wiki' => $row['wiki'], 'method' => $row['method'],
+			'modes' => $counts( $row['modes'] ?? null, $modes ) ] + $counts( $row, [ 'workers', 'clients_in_group' ] );
+	}
+	return $result;
 }
 
 function snapshotTask( string $task, string $scope, string $farm, string $directory, int $now ): array {
