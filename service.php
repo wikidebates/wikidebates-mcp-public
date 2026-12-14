@@ -47,6 +47,7 @@ const METADATA_PATH = '/.well-known/oauth-protected-resource/mcp';
 const SCOPE = 'wikidebates:diagnostics:read';
 const ADMIN_READ_SCOPE = 'wikidebates:administration:read';
 const ADMIN_PREFLIGHT = 'wikidebates_admin_cache_host_preflight';
+const ADMIN_PAIR = 'wikidebates_admin_cache_policy_observation';
 const SERVER_VERSION = '0.8.1';
 const MAX_BODY = 16384;
 const FARM = InstallationProfile::FARM_ROOT;
@@ -61,7 +62,8 @@ final readonly class Config {
 		public bool $wikidebiaEnabled = false,
 		public bool $githubMinervaProtectionEnabled = false,
 		public string $administrationReadSocket = '',
-		public array $githubWorkflowDispatchTargets = []
+		public array $githubWorkflowDispatchTargets = [],
+		public string $administrationPairSocket = ''
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -71,6 +73,10 @@ final readonly class Config {
 		}
 		if ( $administrationReadSocket !== '' && !administrationSocketPath( $administrationReadSocket ) ) {
 			throw new RuntimeException( 'Invalid private administration socket' );
+		}
+		if ( $administrationPairSocket !== '' && ( !administrationSocketPath( $administrationPairSocket ) ||
+			$administrationPairSocket === $administrationReadSocket ) ) {
+			throw new RuntimeException( 'Invalid private paired observation socket' );
 		}
 		if ( count( $githubRepositorySettingsTargets ) > 500 ) {
 			throw new RuntimeException( 'Too many approved GitHub repositories' );
@@ -103,7 +109,8 @@ final readonly class Config {
 			( $settings['wikidebia_enabled'] ?? false ) === true,
 			( $settings['github_minerva_protection_enabled'] ?? false ) === true,
 			$settings['administration_read_socket'] ?? '',
-			$settings['github_workflow_dispatch_targets'] ?? []
+			$settings['github_workflow_dispatch_targets'] ?? [],
+			$settings['administration_pair_socket'] ?? ''
 		);
 	}
 }
@@ -135,6 +142,9 @@ function administrationExchange( string $path, array $request ): ?array {
 	$connection = @stream_socket_client( 'unix://' . $path, $errno, $error, 0.5, STREAM_CLIENT_CONNECT );
 	if ( !$connection ) { return null; }
 	try {
+		if ( ( $request['operation'] ?? null ) === 'cache.policy_observation' ) {
+			return administrationSocketReady( $path ) ? administrationStreamExchange( $connection, $wire, 42 ) : null;
+		}
 		if ( !administrationSocketReady( $path ) || !stream_set_timeout( $connection, 7 ) ||
 			@fwrite( $connection, $wire ) !== strlen( $wire )
 		) {
@@ -212,6 +222,132 @@ function administrationReadPreflight( Config $config, RequestContext $context, s
 		// It is not an MCP parameter and must never be logged or persisted.
 		return projectAdministrationPreflight( $exchange( $config->administrationReadSocket, [
 			'schema' => 1, 'operation' => 'cache.host_preflight', 'wiki' => $wiki, 'token' => $match[1]
+		] ), $wiki, time() );
+	} catch ( Throwable ) {
+		return [ 'status' => 'unavailable', 'activation_authorized' => false ];
+	}
+}
+
+
+/** A single absolute monotonic deadline for the longer paired observation.
+ * Never accept a timeout or transport parameter from MCP.
+ */
+function administrationStreamExchange( $connection, string $wire, int $seconds ): ?array {
+	if ( $seconds < 1 || $seconds > 42 || strlen( $wire ) > 12288 ||
+		!stream_set_blocking( $connection, false ) ) {
+		return null;
+	}
+	$deadline = hrtime( true ) + $seconds * 1000000000;
+	$offset = 0;
+	$raw = '';
+	while ( true ) {
+		$left = $deadline - hrtime( true );
+		if ( $left <= 0 ) { return null; }
+		$read = $offset === strlen( $wire ) ? [ $connection ] : [];
+		$write = $read === [] ? [ $connection ] : [];
+		$except = [];
+		$ready = @stream_select( $read, $write, $except, intdiv( $left, 1000000000 ),
+			intdiv( $left % 1000000000, 1000 ) );
+		if ( $ready !== 1 || hrtime( true ) >= $deadline ) { return null; }
+		if ( $write !== [] ) {
+			$length = @fwrite( $connection, substr( $wire, $offset ) );
+			if ( !is_int( $length ) || $length <= 0 ) { return null; }
+			$offset += $length;
+			continue;
+		}
+		$part = @fread( $connection, 4097 - strlen( $raw ) );
+		if ( !is_string( $part ) || $part === '' ) { return null; }
+		$raw .= $part;
+		if ( strlen( $raw ) > 4096 ) { return null; }
+		if ( str_contains( $raw, "\n" ) ) {
+			if ( !str_ends_with( $raw, "\n" ) || substr_count( $raw, "\n" ) !== 1 ) { return null; }
+			$row = json_decode( $raw, true, 8, JSON_THROW_ON_ERROR );
+			return is_array( $row ) ? $row : null;
+		}
+	}
+}
+
+/** Fixed names from the private paired observation protocol, never values or digests. */
+const ADMIN_PAIR_LABELS = [
+	'language', 'default_skin', 'cache_epoch', 'cache_prefix', 'main_cache', 'parser_cache',
+	'message_cache', 'session_cache', 'main_stash', 'object_caches', 'wan_cache', 'file_cache',
+	'minerva_enabled', 'minerva_directory', 'minerva_ttl', 'minerva_epoch', 'minerva_max_bytes',
+	'parent_retention', 'file_review', 'indirect_review', 'deadline_review', 'profile_transition',
+	'html_profile_review', 'graph_read_review', 'graph_navigation_review', 'literal_file_review',
+	'standard_mobile', 'standard_vector', 'reading_fragments', 'reading_shared', 'database_messages',
+	'local_message_cache', 'sidebar_cache', 'site_css', 'site_js', 'user_css', 'user_js',
+	'php', 'mediawiki', 'facts',
+];
+
+function projectAdministrationPair( mixed $row, string $wiki, int $now ): array {
+	$unavailable = [ 'status' => 'unavailable', 'activation_authorized' => false ];
+	if ( !in_array( $wiki, [ 'fr', 'en' ], true ) || !is_array( $row ) ) { return $unavailable; }
+	if ( $row === [ 'status' => 'rejected', 'activation_authorized' => false ] ) { return $row; }
+	if ( count( $row ) !== 6 || !in_array( $row['status'] ?? null, [ 'matching_observation', 'different' ], true ) ||
+		( $row['wiki'] ?? null ) !== $wiki || ( $row['activation_authorized'] ?? null ) !== false ||
+		!is_int( $row['observed_at'] ?? null ) || $row['observed_at'] < $now - 30 || $row['observed_at'] > $now + 1 ||
+		!is_array( $row['differences'] ?? null ) || !array_is_list( $row['differences'] ) ||
+		count( $row['differences'] ) > count( ADMIN_PAIR_LABELS ) || !array_key_exists( 'facts', $row )
+	) {
+		return $unavailable;
+	}
+	$labels = [];
+	foreach ( $row['differences'] as $label ) {
+		if ( !is_string( $label ) || !in_array( $label, ADMIN_PAIR_LABELS, true ) || isset( $labels[$label] ) ) {
+			return $unavailable;
+		}
+		$labels[$label] = true;
+	}
+	$facts = null;
+	if ( $row['status'] === 'different' ) {
+		if ( $labels === [] || $row['facts'] !== null ) { return $unavailable; }
+	} else {
+		$observed = $row['facts'];
+		if ( $labels !== [] || !is_array( $observed ) || count( $observed ) !== 13 ||
+			!in_array( $observed['file_replay_mode'] ?? null, [ 'disabled', 'scoped', 'global', 'invalid' ], true ) ||
+			!array_key_exists( 'scope_count', $observed ) ||
+			!in_array( $observed['fence'] ?? null, [ 'not_required', 'unavailable', 'matching_at_observation' ], true ) ||
+			!is_array( $observed['guards'] ?? null ) || count( $observed['guards'] ) !== 4
+		) {
+			return $unavailable;
+		}
+		$scope = $observed['scope_count'];
+		if ( $observed['file_replay_mode'] === 'scoped' ?
+			( !is_int( $scope ) || $scope < 1 || $scope > 256 ) : $scope !== null
+		) {
+			return $unavailable;
+		}
+		$facts = [ 'file_replay_mode' => $observed['file_replay_mode'], 'scope_count' => $scope, 'guards' => [] ];
+		foreach ( [ 'store', 'move', 'merge', 'hook' ] as $key ) {
+			if ( !is_bool( $observed['guards'][$key] ?? null ) ) { return $unavailable; }
+			$facts['guards'][$key] = $observed['guards'][$key];
+		}
+		foreach ( [ 'indirect_effective', 'deadline_effective', 'file_cache', 'minerva_enabled', 'parent_retention',
+			'standard_mobile', 'standard_vector', 'reading_fragments', 'reading_shared_requested' ] as $key ) {
+			if ( !is_bool( $observed[$key] ?? null ) ) { return $unavailable; }
+			$facts[$key] = $observed[$key];
+		}
+		$facts['fence'] = $observed['fence'];
+	}
+	return [ 'status' => $row['status'], 'wiki' => $wiki, 'differences' => array_keys( $labels ), 'facts' => $facts,
+		'activation_authorized' => false, 'observed_at' => $row['observed_at'],
+		'note' => 'Paired diagnostic bootstrap only. Matching does not establish a source audit, drain, safe guards or authorization to activate.' ];
+}
+
+function administrationReadPair( Config $config, RequestContext $context, string $authorization,
+	string $wiki, Closure $exchange
+): array {
+	$token = $context->getAccessToken();
+	if ( $config->administrationPairSocket === '' || !in_array( $wiki, [ 'fr', 'en' ], true ) ||
+		$token?->hasScope( SCOPE ) !== true || $token?->hasScope( ADMIN_READ_SCOPE ) !== true ||
+		strlen( $authorization ) > 8199 ||
+		!preg_match( '/\ABearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z/iD', $authorization, $match )
+	) {
+		return [ 'status' => 'rejected', 'activation_authorized' => false ];
+	}
+	try {
+		return projectAdministrationPair( $exchange( $config->administrationPairSocket, [
+			'schema' => 1, 'operation' => 'cache.policy_observation', 'wiki' => $wiki, 'token' => $match[1]
 		] ), $wiki, time() );
 	} catch ( Throwable ) {
 		return [ 'status' => 'unavailable', 'activation_authorized' => false ];
@@ -337,6 +473,7 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 		'github_minerva_protection_enabled' => $config->githubRepositoryCreationEnabled && $config->githubMinervaProtectionEnabled &&
 			( $config->githubRepositorySettingsTargets[MinervaInitialProtection::REPOSITORY_ID] ?? null ) === 'MinervaNeue',
 		'administration_read_enabled' => $config->administrationReadSocket !== '',
+		'administration_pair_enabled' => $config->administrationPairSocket !== '',
 		'administration_read_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( ADMIN_READ_SCOPE ) === true,
 		'github_workflow_dispatch_enabled' => $config->githubRepositoryCreationEnabled && $config->githubWorkflowDispatchTargets !== [],
 		'github_workflow_dispatch_granted' => $token?->hasScope( WorkflowDispatchPolicy::SCOPE ) === true,
@@ -435,7 +572,7 @@ function serve(
 		authorizationServers: [ $config->issuer ],
 		scopesSupported: array_merge( [ SCOPE ], $config->githubRepositoryCreationEnabled ? githubScopes( $config ) : [],
 			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [],
-			$config->administrationReadSocket !== '' ? [ ADMIN_READ_SCOPE ] : [] ),
+			( $config->administrationReadSocket !== '' || $config->administrationPairSocket !== '' ) ? [ ADMIN_READ_SCOPE ] : [] ),
 		resourceName: 'Wikidebates'
 	);
 	$registry = new Registry();
@@ -596,6 +733,22 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] ]
 		);
 		$toolScopes[ADMIN_PREFLIGHT] = [ SCOPE, ADMIN_READ_SCOPE ];
+	}
+
+	if ( $config->administrationPairSocket !== '' ) {
+		$adminExchange ??= static fn ( string $path, array $payload ): ?array => administrationExchange( $path, $payload );
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $wiki ): array =>
+				administrationReadPair( $config, $context, $request->getHeaderLine( 'Authorization' ), $wiki, $adminExchange ),
+			name: ADMIN_PAIR,
+			description: 'Compare fixed effective CLI and PHP-FPM cache settings for one wiki using an independently authenticated local broker. Reports only finite difference labels and diagnostic facts, never configuration values, activation approval or arbitrary execution.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'wiki' => [ 'type' => 'string', 'enum' => [ 'fr', 'en' ] ],
+			], 'required' => [ 'wiki' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] ]
+		);
+		$toolScopes[ADMIN_PAIR] = [ SCOPE, ADMIN_READ_SCOPE ];
 	}
 	$server = $server->build();
 	mirrorOAuthToolDescriptors( $registry );

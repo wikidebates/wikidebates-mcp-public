@@ -760,7 +760,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 			'diagnostics_read_granted' => true, 'github_repository_create_granted' => $granted,
 			'github_repository_settings_enabled' => false, 'github_repository_settings_granted' => false,
 			'github_minerva_protection_enabled' => false,
-			'administration_read_enabled' => false, 'administration_read_granted' => false,
+			'administration_read_enabled' => false, 'administration_pair_enabled' => false, 'administration_read_granted' => false,
 			'github_workflow_dispatch_enabled' => false, 'github_workflow_dispatch_granted' => false,
 			'wikidebia_enabled' => false, 'wikidebia_granted' => false ],
 			'validated scope observation without revealing credentials' );
@@ -1411,5 +1411,111 @@ function checkAdministrationIntegration( Config $config, $validator, Closure $si
 }
 
 checkAdministrationIntegration( $config, $validator, $sign, $status, $message );
+
+
+function checkAdministrationPairIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$path = '/run/example-admin/policy.sock';
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, administrationPairSocket: $path );
+	$both = new Config( $config->issuer, $config->subjectSha256, $config->client,
+		administrationReadSocket: '/run/example-admin/broker.sock', administrationPairSocket: $path );
+	$now = time();
+	$calls = [];
+	$fixture = [
+		'status' => 'matching_observation', 'wiki' => 'fr', 'differences' => [],
+		'facts' => [ 'file_replay_mode' => 'scoped', 'scope_count' => 8,
+			'guards' => array_fill_keys( [ 'store', 'move', 'merge', 'hook' ], true ),
+			'indirect_effective' => false, 'deadline_effective' => false, 'file_cache' => true,
+			'minerva_enabled' => true, 'parent_retention' => true, 'standard_mobile' => true,
+			'standard_vector' => true, 'reading_fragments' => true, 'reading_shared_requested' => false,
+			'fence' => 'not_required' ],
+		'activation_authorized' => false, 'observed_at' => $now,
+	];
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): array {
+		$calls[] = [ $socket, $request ];
+		return array_replace( $fixture, [ 'wiki' => $request['wiki'], 'observed_at' => time() ] );
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, adminExchange: $exchange );
+	};
+	$read = $sign();
+	$admin = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$list = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $admin, $list )->getBody(), ADMIN_PAIR ), 'paired observation disabled by default' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $tools ) === 7 && !isset( $tools[ADMIN_PREFLIGHT] ) && $tools[ADMIN_PAIR]['securitySchemes'] === [
+		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ]
+	], 'separate paired operation only' );
+	$tools = array_column( json_decode( (string)$send( $both, $admin, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $tools ) === 8 && isset( $tools[ADMIN_PREFLIGHT], $tools[ADMIN_PAIR] ), 'both local tools coexist' );
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE ], 'paired-only configuration advertises dedicated scope' );
+	$call = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => ADMIN_PAIR, 'arguments' => $args ] );
+	check( $send( $enabled, $read, $call( [ 'wiki' => 'fr' ] ) )->getStatusCode() === 403, 'paired observation needs admin scope' );
+	check( $send( $enabled, $sign( [ 'scope' => ADMIN_READ_SCOPE ] ), $call( [ 'wiki' => 'fr' ] ) )->getStatusCode() === 403,
+		'paired observation also needs diagnostic scope' );
+	foreach ( [ [ 'wiki' => 'all' ], [ 'wiki' => 'fr', 'token' => 'caller-supplied' ],
+		[ 'wiki' => 'fr', 'path' => '/private' ], [ 'wiki' => 'fr', 'timeout' => 1000 ] ] as $bad ) {
+		$send( $enabled, $admin, $call( $bad ) );
+	}
+	check( $calls === [], 'unauthorized or extra arguments never reach paired broker' );
+	$body = (string)$send( $enabled, $admin, $call( [ 'wiki' => 'en' ] ) )->getBody();
+	$result = json_decode( $body, true )['result']['structuredContent'];
+	check( $result['status'] === 'matching_observation' && $result['wiki'] === 'en' &&
+		$result['activation_authorized'] === false && $result['facts']['scope_count'] === 8 &&
+		!str_contains( $body, $admin ) && !str_contains( $body, $path ), 'valid paired observation projected' );
+	check( $calls === [ [ $path, [ 'schema' => 1, 'operation' => 'cache.policy_observation', 'wiki' => 'en', 'token' => $admin ] ] ],
+		'paired broker receives original token and fixed operation only' );
+	$different = array_replace( $fixture, [ 'status' => 'different', 'differences' => [ 'object_caches', 'facts' ], 'facts' => null ] );
+	check( projectAdministrationPair( $different, 'fr', $now )['differences'] === [ 'object_caches', 'facts' ],
+		'only allowed mismatch labels returned' );
+	foreach ( [
+		[ 'secret' => 'never-emit' ], [ 'wiki' => 'en' ], [ 'observed_at' => $now - 31 ], [ 'observed_at' => $now + 2 ],
+		[ 'activation_authorized' => true ], [ 'differences' => [ 'cache_epoch' ] ], [ 'facts' => null ],
+		[ 'facts' => array_replace( $fixture['facts'], [ 'scope_count' => true ] ) ],
+		[ 'facts' => array_replace( $fixture['facts'], [ 'fence' => '/private' ] ) ],
+		[ 'facts' => array_replace( $fixture['facts'], [ 'guards' => [ 'store' => true ] ] ) ],
+		[ 'facts' => array_replace( $fixture['facts'], [ 'reading_shared_requested' => 'false' ] ) ],
+		[ 'facts' => $fixture['facts'] + [ 'proofs' => 'private' ] ],
+		[ 'status' => 'different', 'differences' => [ 'cache_epoch', 'cache_epoch' ], 'facts' => null ],
+		[ 'status' => 'different', 'differences' => [ '/private' ], 'facts' => null ],
+		[ 'status' => 'different', 'differences' => [], 'facts' => null ],
+	] as $bad ) {
+		check( projectAdministrationPair( array_replace( $fixture, $bad ), 'fr', $now )['status'] === 'unavailable',
+			'invalid paired broker output refused' );
+	}
+	check( projectAdministrationPair( [ 'status' => 'rejected', 'activation_authorized' => false ], 'fr', $now )['status'] === 'rejected',
+		'broker refusal retained' );
+	try {
+		new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $path,
+			administrationPairSocket: $path );
+		check( false, 'same socket rejected' );
+	} catch ( RuntimeException ) { check( true, 'same socket rejected' ); }
+	check( administrationExchange( '/run/example-admin/no-such.sock', [ 'operation' => 'cache.policy_observation' ] ) === null,
+		'missing paired socket fails closed' );
+	// Real local stream framing, no real broker or production service.
+	foreach ( [ [ "{\"status\":\"unavailable\"}\n", [ 'status' => 'unavailable' ] ],
+		[ "{}\n{}\n", null ], [ str_repeat( 'x', 4097 ), null ] ] as [ $response, $expected ] ) {
+		[ $client, $peer ] = stream_socket_pair( STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP );
+		try {
+			fwrite( $peer, $response );
+			check( administrationStreamExchange( $client, "{}\n", 1 ) === $expected, 'bounded local response frame' );
+			check( fgets( $peer ) === "{}\n", 'exact request frame' );
+		} finally { fclose( $client ); fclose( $peer ); }
+	}
+	[ $client, $peer ] = stream_socket_pair( STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP );
+	try {
+		$start = hrtime( true );
+		check( administrationStreamExchange( $client, "{}\n", 1 ) === null &&
+			hrtime( true ) - $start < 2500000000, 'absolute timeout for silent local peer' );
+	} finally { fclose( $client ); fclose( $peer ); }
+}
+
+checkAdministrationPairIntegration( $config, $validator, $sign, $status, $message );
 
 echo "MCP_SERVICE_TEST=PASS\n";
