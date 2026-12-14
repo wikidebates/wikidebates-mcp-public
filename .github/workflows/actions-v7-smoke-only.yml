@@ -1,0 +1,51 @@
+{
+	"name": "Public synthetic Actions v7 smoke",
+	"on": {
+		"push": {
+			"branches": [
+				"validation/actions-v7-smoke-20261214"
+			],
+			"paths": [
+				".github/workflows/actions-v7-smoke-only.yml"
+			]
+		}
+	},
+	"permissions": {
+		"contents": "read"
+	},
+	"jobs": {
+		"smoke": {
+			"runs-on": "ubuntu-latest",
+			"timeout-minutes": 5,
+			"steps": [
+				{
+					"uses": "actions/checkout@v7",
+					"with": {
+						"ref": "d2fda369fbd178a682ff06eab98995ea79f60ed6",
+						"persist-credentials": false
+					}
+				},
+				{
+					"uses": "actions/setup-python@v7",
+					"with": {
+						"python-version": "3.13"
+					}
+				},
+				{
+					"name": "Verify checkout and write a synthetic artifact",
+					"shell": "bash",
+					"run": "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = \"d2fda369fbd178a682ff06eab98995ea79f60ed6\"\npython3 - <<'PY'\nimport json\nimport os\nimport sys\nfrom pathlib import Path\nassert sys.version_info[:2] == (3, 13)\nPath(os.environ['RUNNER_TEMP'], 'actions-smoke.json').write_text(json.dumps({'synthetic': True, 'python': sys.version.split()[0]}) + '\\n')\nprint('PUBLIC_ACTIONS_V7_SMOKE=PASS')\nPY"
+				},
+				{
+					"uses": "actions/upload-artifact@v7",
+					"with": {
+						"name": "actions-v7-smoke",
+						"path": "${{ runner.temp }}/actions-smoke.json",
+						"if-no-files-found": "error",
+						"retention-days": 1
+					}
+				}
+			]
+		}
+	}
+}
