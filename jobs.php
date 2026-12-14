@@ -29,7 +29,8 @@ function discoverJobs(): array {
 	$tasks = [];
 	foreach ( jobCatalog() as $id => $entry ) {
 		$tasks[] = [ 'task' => $id, 'description' => $entry['description'], 'wikis' => [ 'fr', 'en' ],
-			'title_required' => $entry['title'], 'wiki_mutation' => false, 'execution' => 'queued_cli' ];
+			'title_required' => $entry['title'], 'wiki_mutation' => false,
+			'execution' => $id === 'python_runtime' ? 'queued_python' : 'queued_cli' ];
 	}
 	return $tasks;
 }

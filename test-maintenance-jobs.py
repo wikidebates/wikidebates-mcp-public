@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fixture tests for the PHP/Python shared queue and the fixed dispatcher."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -186,6 +187,63 @@ class JobsTests(unittest.TestCase):
 		script.write_text('<?php echo "changed";')
 		with self.assertRaises(PermissionError):
 			worker.command_for(farm,{'task':'cache_queue_summary','wiki':'fr','title':''})
+
+	def test_python_runtime_real_dispatch(self):
+		# Use the actual collector's bounded subprocess transport, not a
+		# simulated result. The ordinary queue and both projectors are used.
+		spec = importlib.util.spec_from_file_location('collector', SOURCE/'collect-reports.py')
+		collector = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(collector)
+		farm = Path(self.tmp.name)/'farm'
+		farm.mkdir()
+		for wiki in ('fr', 'en'):
+			job = self.submit('python_runtime', wiki=wiki)['job']
+			self.assertEqual(self.submit('python_runtime', wiki=wiki)['job']['id'], job['id'])
+			argv = worker.command_for(farm, {'task':'python_runtime','wiki':wiki,'title':''})
+			self.assertEqual(argv, ['/usr/bin/python3','-I','-B',str(SOURCE/'maintenance_jobs.py'),'--python-runtime',wiki])
+			state = worker.run_one(self.directory, farm, self.heads,
+				lambda cmd, seconds, fd: collector.bounded(cmd, seconds, fd, farm=farm),
+				lambda fd: self.heads, None, lambda:True)
+			self.assertEqual(state, 'succeeded')
+			result = self.status(job['id'])['job']['result']
+			self.assertEqual(result['major'], 3)
+			self.assertTrue(result['isolated'])
+			self.assertTrue(result['bytecode_disabled'])
+			self.assertEqual(result['non_root'], os.geteuid() != 0)
+			self.assertIs(type(result['cryptography_discoverable']), bool)
+			self.assertIs(type(result['jwt_discoverable']), bool)
+			self.assertEqual(set(result), set(worker.CATALOG['python_runtime']['fields']))
+
+	def test_python_runtime_rejects_non_catalog_invocations(self):
+		from unittest.mock import patch
+		farm = Path(self.tmp.name)/'farm'
+		entry = worker.CATALOG['python_runtime']
+		job = {'task':'python_runtime','wiki':'fr','title':''}
+		for bad in ('--help','/tmp/program.py','print(1)'):
+			self.assertEqual(self.submit('python_runtime',bad)['status'],'invalid_request')
+			with self.assertRaises(ValueError):
+				worker.command_for(farm,job | {'title':bad})
+		for change in ({'blob':'0'*40},{'script':'other.py'}):
+			with patch.dict(entry,change):
+				with self.assertRaises((ValueError,PermissionError)):
+					worker.command_for(farm,job)
+		argv = worker.command_for(farm,job)
+		for bad in (argv+['extra'], argv[:-1]+['de'], [argv[0], '-B', *argv[3:]]):
+			run = subprocess.run(bad,capture_output=True,timeout=5)
+			self.assertNotEqual(run.returncode,0)
+			self.assertEqual(run.stdout,b'')
+
+	def test_python_runtime_projection(self):
+		raw = {'type':'wikidebates-python-runtime-v1','wiki':'fr','major':3,'minor':13,'micro':5,
+			'implementation':'cpython','isolated':True,'bytecode_disabled':True,'non_root':True,
+			'jwt_discoverable':False,'cryptography_discoverable':True,'private':'not-returned'}
+		result = worker.result_fields('python_runtime',raw,'fr')
+		self.assertNotIn('private',result)
+		for changed in ({'major':True},{'minor':-1},{'implementation':'private-path'},
+			{'isolated':False},{'bytecode_disabled':1},{'non_root':'yes'},{'wiki':'en'},
+			{'jwt_discoverable':None},{'cryptography_discoverable':0}):
+			with self.assertRaises(ValueError):
+				worker.result_fields('python_runtime',raw | changed,'fr')
 
 
 if __name__ == '__main__':

@@ -3,6 +3,7 @@
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -166,11 +168,31 @@ def finish(directory, job, state, result, now):
 		raise RuntimeError('claim changed')
 
 
+def runtime_report(wiki):
+	"""Fixed system-interpreter probe. No wiki bootstrap or submitted code."""
+	if wiki not in ('fr', 'en') or not sys.flags.isolated or not sys.dont_write_bytecode:
+		raise ValueError('invalid Python runtime invocation')
+	return {'type': 'wikidebates-python-runtime-v1', 'wiki': wiki,
+		'major': sys.version_info.major, 'minor': sys.version_info.minor,
+		'micro': sys.version_info.micro, 'implementation': sys.implementation.name,
+		'isolated': bool(sys.flags.isolated), 'bytecode_disabled': sys.dont_write_bytecode,
+		'non_root': os.geteuid() != 0,
+		'cryptography_discoverable': importlib.util.find_spec('cryptography') is not None,
+		'jwt_discoverable': importlib.util.find_spec('jwt') is not None}
+
+
 def command_for(farm, job):
 	if not valid_parameters(job['task'], job['wiki'], job['title']):
 		raise ValueError('invalid job arguments')
 	entry = CATALOG[job['task']]
-	script = farm / entry['script']
+	# Python diagnostics are release-local code, not a path or interpreter
+	# selected by the request. The reviewed catalog pins the exact program.
+	if job['task'] == 'python_runtime':
+		if entry['script'] != 'maintenance_jobs.py':
+			raise ValueError('invalid runtime program')
+		script = Path(__file__).absolute()
+	else:
+		script = farm / entry['script']
 	# Only the separately reviewed exact coverage script needs a larger bound.
 	size_limit = 81920 if job['task'] == 'cache_coverage' else 65536
 	if script.resolve(strict=True) != script or not script.is_file() or script.stat().st_size > size_limit:
@@ -179,6 +201,8 @@ def command_for(farm, job):
 	blob = hashlib.sha1(b'blob '+str(len(body)).encode('ascii')+b'\0'+body, usedforsecurity=False).hexdigest()
 	if blob != entry['blob']:
 		raise PermissionError('reviewed script differs')
+	if job['task'] == 'python_runtime':
+		return ['/usr/bin/python3', '-I', '-B', str(script), '--python-runtime', job['wiki']]
 	argv = ['/usr/bin/php', str(script), '--wiki', job['wiki']]
 	match job['task']:
 		case 'cache_queue_summary':
@@ -279,7 +303,15 @@ def result_fields(task, raw, wiki):
 	if type(raw) is not dict:
 		raise ValueError('invalid result')
 	values = dict(raw)
-	if task == 'cache_queue_summary':
+	if task == 'python_runtime':
+		if (raw.get('type') != 'wikidebates-python-runtime-v1' or raw.get('wiki') != wiki
+			or raw.get('major') != 3 or type(raw.get('major')) is not int
+			or any(type(raw.get(k)) is not int or not 0 <= raw[k] <= 999 for k in ('minor', 'micro'))
+			or raw.get('implementation') not in ('cpython', 'pypy')
+			or raw.get('isolated') is not True or raw.get('bytecode_disabled') is not True
+			or any(type(raw.get(k)) is not bool for k in ('non_root', 'cryptography_discoverable', 'jwt_discoverable'))):
+			raise ValueError('invalid Python runtime report')
+	elif task == 'cache_queue_summary':
 		if raw.get('wiki') != wiki+'wikidebates' or raw.get('mode') != 'summary':
 			raise ValueError('wrong cache report')
 	elif task == 'cache_coverage':
@@ -357,3 +389,14 @@ def run_one(directory, farm, heads, bounded, current_heads, fd, still_current):
 		state = 'failed'
 	finish(directory, job, state, result, int(time.time()))
 	return state
+
+
+if __name__ == '__main__':
+	# The worker module is also the single fixed, reviewed probe program.
+	# There is deliberately no command, script path, source or argv API.
+	if len(sys.argv) != 3 or sys.argv[1] != '--python-runtime' or sys.argv[2] not in ('fr', 'en'):
+		raise SystemExit(2)
+	try:
+		print(json.dumps(runtime_report(sys.argv[2]), separators=(',', ':'), allow_nan=False))
+	except (ValueError, ImportError, OSError):
+		raise SystemExit(2)
