@@ -1344,18 +1344,19 @@ def request_cpu_transport(client, peer):
 # Positive-only records from the reviewed MediaWiki pre-execution hook.
 # The same FPM UID can write this journal; this is not tamper-proof
 # evidence against a compromised local process or a stolen session.
-TECHNICAL_MARKER_PATH = Path('/var/log/wikidebates-correlation/technical-api.log')
+TECHNICAL_MARKER_PATH = Path('/home/users/webmaster/files/wikidebates-technical-api-log/technical-api.log')
 TECHNICAL_MARKER_LIMIT = 16 * 1024 * 1024
 TECHNICAL_MARKER_RE = re.compile(rb'v1 ([0-9]{10}) (' + REQUEST_ID + rb') (FR|EN|DE|ES|IT|PT|DEV|FARM) account-session')
 
 
 def technical_marker_parent(info):
-	return stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+	return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+		and stat.S_IMODE(info.st_mode) == 0o700)
 
 
 def technical_marker_snapshot(path):
 	"""Read the bounded active journal without locking out FPM appenders.
-	Require a trusted directory and the same private inode throughout.
+	Require an owner-private directory and the same private inode throughout.
 	No caller-provided path is accepted by the collector or the web task.
 	"""
 	path = Path(path)

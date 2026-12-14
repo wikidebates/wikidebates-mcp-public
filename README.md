@@ -140,10 +140,10 @@ below; activate separately only after reviewing the deployed config.
 The optional eleventh row field is positive account-session evidence
 from the reviewed Wikidebates MediaWiki API hook (not enabled by this
 release). The collector attempts a fixed read of
-`/var/log/wikidebates-correlation/technical-api.log`, only under the
-existing CLI lock. Require a root-owned nonwritable parent, a regular
-single-link 0600 file owned by the collector, stable inode and size
-bounds, and read the whole active file up to 16 MiB / 200000 records.
+`/home/users/webmaster/files/wikidebates-technical-api-log/technical-api.log`, only under the
+existing CLI lock. Require a mode 0700 directory and a regular
+single-link 0600 file both owned by the collector, canonical path,
+stable inode and size bounds, and read the whole active file up to 16 MiB / 200000 records.
 There is no lock that would block or discard FPM appends. Any malformed
 or duplicate marker invalidates all marker evidence for that observation.
 A positive row is a subset of already unambiguous matched API requests:
@@ -155,7 +155,10 @@ individual markers. Missing, invalid, empty or unavailable files do
 not interrupt ordinary request accounting. A readable file does not
 prove that the hook is active, and missing markers do not identify
 external visitors. Rotation and concurrent writes can cause omissions;
-the journal is not tamper-proof against the FPM UID. Positive markers
+the journal and its directory are not tamper-proof against the FPM UID.
+The location respects the existing FPM open_basedir; the former /var/log
+marker location is not read. Rotate under the webmaster UID (logrotate su),
+not root, with no privileged scripts in the user-writable tree. Positive markers
 do not establish exclusive internal causation. Old nine/ten-column
 rows remain unchanged. The separate operator configuration and
 account allowlist require review and activation.

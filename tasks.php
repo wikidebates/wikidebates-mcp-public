@@ -38,7 +38,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 13, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 14, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -1182,7 +1182,7 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 		'account_evidence_columns' => [ 'source_status', 'source_meta', 'rejected_marker_matches', 'positive_api_subset' ],
 		'account_source_columns' => [ 'bytes_read', 'lines', 'malformed', 'duplicate_records' ],
 		'account_positive_columns' => [ 'wiki_index', 'marked_api_count', 'cpu_usec' ],
-		'account_evidence_note' => 'Optional positive-only pre-execution account/session markers from the reviewed MediaWiki hook. The fixed private journal is read whole within 16 MiB and 200000 lines; any malformed/duplicate record invalidates marker evidence. A positive subset requires unique Apache/FPM join, API script, same farm wiki and marker time inside the request before FPM completion. Source status only describes the file, not active hook or configured accounts. Missing, empty, unavailable, invalid or unmatched markers prove nothing about origin. Even a positive marker does not prove a dedicated account, internal command or exclusive cause. No identities or individual markers exported; no suppression. Older rows lack this field.',
+		'account_evidence_note' => 'Optional positive-only pre-execution account/session markers from the reviewed MediaWiki hook. The fixed owner-private journal outside the web root is read whole within 16 MiB and 200000 lines; any malformed/duplicate record invalidates marker evidence. A positive subset requires unique Apache/FPM join, API script, same farm wiki and marker time inside the request before FPM completion. Source status only describes the file, not active hook or configured accounts. Missing, empty, unavailable, invalid or unmatched markers prove nothing about origin. Even a positive marker does not prove a dedicated account, internal command or exclusive cause. No identities or individual markers exported; no suppression. Older rows lack this field.',
 		'note' => 'Bounded active-log tails only. Bracketed means parsed timestamps span the window, not complete coverage. Gaps, rotations, late writes, duplicates outside tails and unmatched requests are possible. CPU estimate is duration times CPU percent; full request CPU assigned to its completion window, not CPU consumed only during that interval. API groups use script path, not actions. No authenticated origin or suppression.'
 	] + $missing;
 }
