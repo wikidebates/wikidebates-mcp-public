@@ -1157,6 +1157,61 @@ function validRequestAccountEvidence( mixed $evidence, array $details, int $matc
 	return $total <= min( $matched, $lines );
 }
 
+/** Optional original-route subset of matched FR/EN special requests. */
+function validRequestAuthEvidence( mixed $evidence, array $details ): bool {
+	$count = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 200000;
+	$number = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 9007199254740991;
+	if ( !is_array( $evidence ) || !array_is_list( $evidence ) || count( $evidence ) < 1 ||
+		count( $evidence ) > 48 || count( $details ) !== 3 ) {
+		return false;
+	}
+	$limits = $provenance = $sums = [];
+	foreach ( $details[0] as $family ) {
+		if ( $family[0] < 2 && in_array( $family[1], [ 3, 11 ], true ) ) {
+			$wiki = $family[0];
+			$limits[$wiki] ??= [ 0, 0, 0, 0 ];
+			for ( $i = 0; $i < 4; $i++ ) {
+				$limits[$wiki][$i] += $family[$i + 2];
+			}
+		}
+	}
+	foreach ( $details[2] as $source ) {
+		if ( $source[1] === 0 ) {
+			$provenance[$source[0]] = [ $source[2], $source[3] ];
+		}
+	}
+	$last = -1;
+	foreach ( $evidence as $entry ) {
+		if ( !is_array( $entry ) || !array_is_list( $entry ) || count( $entry ) !== 8 ) {
+			return false;
+		}
+		[ $wiki, $kind, $verb, $seen, $n, $used, $refused, $refusedCpu ] = $entry;
+		if ( !$count( $wiki ) || !isset( $limits[$wiki], $provenance[$wiki] ) ||
+			!$count( $kind ) || $kind >= 4 || !$count( $verb ) || $verb >= 3 ||
+			!$count( $seen ) || $seen >= 2 || !$count( $n ) || $n === 0 ||
+			!$count( $refused ) || $refused > $n || !$number( $used ) || !$number( $refusedCpu ) ||
+			$refusedCpu > $used || ( $refused === 0 && $refusedCpu !== 0 ) ) {
+			return false;
+		}
+		$key = ( ( $wiki * 4 + $kind ) * 3 + $verb ) * 2 + $seen;
+		if ( $key <= $last ) {
+			return false;
+		}
+		$last = $key;
+		$sums[$wiki] ??= [ 0, 0, 0, 0 ];
+		for ( $i = 0; $i < 4; $i++ ) {
+			$sums[$wiki][$i] += $entry[$i + 4];
+			if ( $sums[$wiki][$i] > $limits[$wiki][$i] ) {
+				return false;
+			}
+		}
+		if ( $sums[$wiki][0] > $provenance[$wiki][0] || $sums[$wiki][1] > $provenance[$wiki][1] ) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /** Read normalized aggregates only; raw logs and request identifiers stay in CLI memory. */
 function requestCpuWindows( string $directory, int $page, int $now ): array {
 	if ( $page < 1 || $page > 10 ) {
@@ -1183,7 +1238,7 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 	$safe = [];
 	$last = null;
 	foreach ( $record['windows'] as $row ) {
-		if ( !$list( $row, 9 ) && !$list( $row, 10 ) && !$list( $row, 11 ) ) {
+		if ( !$list( $row, 9 ) && !$list( $row, 10 ) && !$list( $row, 11 ) && !$list( $row, 12 ) ) {
 			return $missing;
 		}
 		[ $start, $end, $captured, $coverage, $ap, $fpm, $counts, $cpu, $groups ] = $row;
@@ -1234,7 +1289,8 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 		}
 		if ( $n !== $counts[6] || $used !== ( $cpu[1] ?? 0 ) ||
 			( count( $row ) >= 10 && !validRequestCpuDetails( $row[9], $groups ) ) ||
-			( count( $row ) === 11 && !validRequestAccountEvidence( $row[10], $row[9], $counts[6] ) ) ) {
+			( count( $row ) >= 11 && !validRequestAccountEvidence( $row[10], $row[9], $counts[6] ) ) ||
+			( count( $row ) === 12 && !validRequestAuthEvidence( $row[11], $row[9] ) ) ) {
 			return $missing;
 		}
 		$safe[] = $row;
@@ -1247,7 +1303,7 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 	return [
 		'status' => $page === 1 ? ( $age > 720 ? 'stale' : 'observed' ) : 'historical',
 		'day_utc' => $missing['day_utc'], 'latest_end_age_seconds' => $age, 'window_count' => count( $safe ), 'windows' => $safe,
-		'columns' => [ 'start_at', 'end_at', 'captured_at', 'coverage', 'apache', 'fpm', 'counts', 'cpu', 'groups', 'details_optional', 'account_evidence_optional' ],
+		'columns' => [ 'start_at', 'end_at', 'captured_at', 'coverage', 'apache', 'fpm', 'counts', 'cpu', 'groups', 'details_optional', 'account_evidence_optional', 'auth_evidence_optional' ],
 		'source_columns' => [ 'bytes_read', 'tail_truncated', 'first_at', 'last_at', 'unparsed', 'lines' ],
 		'count_order' => [ 'old_format', 'invalid_token', 'no_id', 'ambiguous', 'unmatched', 'inconsistent', 'matched', 'other_script' ],
 		'cpu_columns' => [ 'scoped_measured_usec', 'matched_usec', 'other_script_measured_usec', 'other_script_measured_count' ],
@@ -1267,6 +1323,10 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 		'account_evidence_columns' => [ 'source_status', 'source_meta', 'rejected_marker_matches', 'positive_api_subset' ],
 		'account_source_columns' => [ 'bytes_read', 'lines', 'malformed', 'duplicate_records' ],
 		'account_positive_columns' => [ 'wiki_index', 'marked_api_count', 'cpu_usec' ],
+		'auth_columns' => [ 'wiki_index', 'auth_kind_index', 'method_index', 'return_key_seen', 'matched', 'cpu_usec', 'http_403_418_429_count', 'http_403_418_429_cpu_usec' ],
+		'auth_kind_order' => [ 'login', 'signup', 'mobile_options', 'unclassified' ],
+		'auth_method_order' => [ 'GET', 'POST', 'OTHER' ],
+		'auth_evidence_note' => 'Optional FR/EN subset of matched special-page requests with both original Apache route and authentication labels. Not an exhaustive partition: compare its counts with special families 3 and 11. Missing rows or labels are unknown, not zero. Unclassified is not proof of a non-authentication page. Return-key flag 1 means a literal returnto or returntoquery key was positively observed in the original query; 0 means no positive observation, not absence (no POST body or decoded query evidence). No query values, identities or extension attribution. Never add this subset to family totals.',
 		'account_evidence_note' => 'Optional positive-only pre-execution account/session markers from the reviewed MediaWiki hook. The fixed owner-private journal outside the web root is read whole within 16 MiB and 200000 lines; any malformed/duplicate record invalidates marker evidence. A positive subset requires unique Apache/FPM join, API script, same farm wiki and marker time inside the request before FPM completion. Source status only describes the file, not active hook or configured accounts. Missing, empty, unavailable, invalid or unmatched markers prove nothing about origin. Even a positive marker does not prove a dedicated account, internal command or exclusive cause. No identities or individual markers exported; no suppression. Older rows lack this field.',
 		'note' => 'Bounded active-log tails only. Bracketed means parsed timestamps span the window, not complete coverage. Gaps, rotations, late writes, duplicates outside tails and unmatched requests are possible. CPU estimate is duration times CPU percent; full request CPU assigned to its completion window, not CPU consumed only during that interval. API groups use script path, not actions. No authenticated origin or suppression.'
 	] + $missing;

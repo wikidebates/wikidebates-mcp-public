@@ -199,6 +199,43 @@ reload. If validation fails, restore the original correlation file.
 The labels are compatible with the earlier parser, which ignores the
 extra quoted field. No authentication or suppression changes.
 
+#### Optional authentication-navigation observations (FR/EN pilot)
+
+The same request CPU window can carry a twelfth field, a nonempty
+numeric subset of matched FR/EN special-page requests with both the
+original Apache route label and a new optional trailing field
+`"wd-auth-v1:login:seen"`. Allowed title labels are exactly
+`login`, `signup`, `mobile`, and `-` (unclassified).
+The last component is `seen` or `-`, a positive observation of
+a literal `returnto` or `returntoquery` key in the original URL
+query, never its value. No POST body is inspected. Label absence,
+unclassified titles, and no positive observation are not proof of
+non-authentication traffic or parameter absence.
+
+Each compact row contains wiki, title kind, GET/POST/OTHER method,
+positive return-key flag, count, estimated CPU microseconds and the
+subset of HTTP 403/418/429 counts and CPU. Only an unambiguous join
+already classified as an original special route qualifies; API and
+other scripts do not. At most 48 rows per window. Both readers validate
+sorted unique keys and upper bounds against the special-family counts,
+CPU and refusal subset and the original-route provenance totals. This
+is a subset of the existing totals, not another additive workload.
+The denominator is the sum of families 3 and 11; mixed old/new logs
+must not be interpreted as full coverage. Rows with nine, ten or eleven
+fields retain their exact prior meaning. No raw titles, URL values,
+request IDs, IPs, user agents or new journal/schedule are introduced.
+
+**Deployment order:** first install and verify both updated readers
+through the existing reviewed source/deployment process with the
+current Apache format unchanged. Only then review, test and enable
+the optional finite label in the existing correlation LogFormat.
+The older full-match parser will not accept the extra field. On
+rollback, remove the extra Apache field before reverting the readers;
+retain daily report history (new 12-field rows require the new reader).
+Neither reader can authorize an Apache change, blocking, cache purge,
+alert suppression or a live deployment. The exact operator-side label
+configuration, syntax and real HTTP samples are separate prerequisites.
+
 ## Approved workflow dispatch (disabled by default)
 
 The existing GitHub operation catalog optionally supports `workflow.dispatch`.

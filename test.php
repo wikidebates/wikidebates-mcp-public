@@ -761,6 +761,32 @@ function checkTaskFixtures(): void {
 			$writeReq( array_replace( $req, [ 'windows' => [ $expected ] ] ) );
 			check( requestCpuWindows( $reports, $reqPage, $now )['windows'] === [ $expected ], 'unknown technical marker evidence retained' );
 		}
+		$authRow = array_replace( $reqRow, [ 8 => [ [ 0, 2, 200000, 0, 0, 0, 0 ] ] ] );
+		$authRow[] = [ [ [ 0, 3, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ] ], [ [ 0, 0, 2, 200000 ] ] ];
+		$authRow[] = [ 'unavailable', null, 0, [] ];
+		$authRow[] = [ [ 0, 0, 0, 1, 1, 100000, 0, 0 ], [ 0, 1, 1, 0, 1, 100000, 1, 100000 ] ];
+		$writeReq( array_replace( $req, [ 'windows' => [ array_slice( $authRow, 0, 11 ), $authRow ] ] ) );
+		check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'auth rows still obey nonoverlapping windows' );
+		$writeReq( array_replace( $req, [ 'windows' => [ $authRow ] ] ) );
+		$actual = requestCpuWindows( $reports, $reqPage, $now );
+		check( $actual['windows'] === [ $authRow ] && count( $actual['auth_kind_order'] ) === 4 &&
+			count( $actual['auth_method_order'] ) === 3 && $actual['notification_policy'] === 'unchanged',
+			'optional authentication-route subset exposed' );
+		foreach ( [
+			[], [ $authRow[11][0], $authRow[11][0] ], array_reverse( $authRow[11] ),
+			[ [ 0, 0, 0, 1, 3, 200000, 0, 0 ] ], [ [ 0, 0, 0, 1, 1, 200001, 0, 0 ] ],
+			[ [ 0, 4, 0, 1, 1, 100000, 0, 0 ] ], [ [ 0, 0, 3, 1, 1, 100000, 0, 0 ] ],
+			[ [ 0, 0, 0, 2, 1, 100000, 0, 0 ] ], [ [ 0, 0, 0, 1, 1, 100000, 0, 1 ] ],
+			[ [ 0, 0, 0, 1, 2, 200000, 2, 100000 ] ],
+			[ [ 2, 0, 0, 1, 1, 100000, 0, 0 ] ], [ [ 0, 'private-title', 0, 1, 1, 100000, 0, 0 ] ]
+		] as $bad ) {
+			$writeReq( array_replace( $req, [ 'windows' => [ array_replace( $authRow, [ 11 => $bad ] ) ] ] ) );
+			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent authentication subset refused' );
+		}
+		$wrongSource = $authRow;
+		$wrongSource[9][2] = [ [ 0, 1, 2, 200000 ] ];
+		$writeReq( array_replace( $req, [ 'windows' => [ $wrongSource ] ] ) );
+		check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'authentication subset requires original route evidence' );
 		$writeReq( $req );
 		if ( $reqPage === 1 && $reqEnd + 721 < $day + 86400 ) {
 			check( requestCpuWindows( $reports, 1, $reqEnd + 721 )['status'] === 'stale', 'request CPU freshness' );
