@@ -22,9 +22,12 @@ final class MinervaInitialProtection {
 		'farm-integration', 'minerva-search-http' ];
 
 	/** Serialize this fixed operation on the MCP host; no caller-supplied path. */
-	public static function withLocalLock( string $directory, Closure $apply ): array {
+	public static function withLocalLock( string $directory, Closure $apply, string $kind = 'minerva-protection' ): array {
 		$unavailable = [ 'status' => 'lock_unavailable', 'write_attempted' => false ];
-		$path = $directory . '/minerva-protection.lock';
+		if ( !in_array( $kind, [ 'minerva-protection', 'workflow-dispatch' ], true ) ) {
+			return $unavailable;
+		}
+		$path = $directory . '/' . $kind . '.lock';
 		clearstatcache( true );
 		$dir = @lstat( $directory );
 		if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||

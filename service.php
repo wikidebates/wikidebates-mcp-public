@@ -57,7 +57,8 @@ final readonly class Config {
 		public bool $githubRepositoryCreationEnabled = false,
 		public array $githubRepositorySettingsTargets = [],
 		public bool $wikidebiaEnabled = false,
-		public bool $githubMinervaProtectionEnabled = false
+		public bool $githubMinervaProtectionEnabled = false,
+		public array $githubWorkflowDispatchTargets = []
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -73,6 +74,14 @@ final readonly class Config {
 				throw new RuntimeException( 'Invalid approved GitHub repository' );
 			}
 		}
+		if ( count( $githubWorkflowDispatchTargets ) > 20 ) {
+			throw new RuntimeException( 'Too many approved workflows' );
+		}
+		foreach ( $githubWorkflowDispatchTargets as $alias => $target ) {
+			if ( !WorkflowDispatchPolicy::validAlias( $alias ) || !WorkflowDispatchPolicy::validTarget( $target ) ) {
+				throw new RuntimeException( 'Invalid approved workflow target' );
+			}
+		}
 	}
 
 	public static function fromArray( array $settings ): ?self {
@@ -86,7 +95,8 @@ final readonly class Config {
 			( $settings['github_repository_creation_enabled'] ?? false ) === true,
 			$settings['github_repository_settings_targets'] ?? [],
 			( $settings['wikidebia_enabled'] ?? false ) === true,
-			( $settings['github_minerva_protection_enabled'] ?? false ) === true
+			( $settings['github_minerva_protection_enabled'] ?? false ) === true,
+			$settings['github_workflow_dispatch_targets'] ?? []
 		);
 	}
 }
@@ -209,6 +219,8 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 		'github_repository_settings_granted' => $token?->hasScope( GitHubRepositoryCreation::SETTINGS_SCOPE ) === true,
 		'github_minerva_protection_enabled' => $config->githubRepositoryCreationEnabled && $config->githubMinervaProtectionEnabled &&
 			( $config->githubRepositorySettingsTargets[MinervaInitialProtection::REPOSITORY_ID] ?? null ) === 'MinervaNeue',
+		'github_workflow_dispatch_enabled' => $config->githubRepositoryCreationEnabled && $config->githubWorkflowDispatchTargets !== [],
+		'github_workflow_dispatch_granted' => $token?->hasScope( WorkflowDispatchPolicy::SCOPE ) === true,
 		'wikidebia_enabled' => $config->wikidebiaEnabled,
 		'wikidebia_granted' => $token?->hasScope( WDIA_SCOPE ) === true,
 	];
@@ -267,7 +279,9 @@ function serve(
 	?Closure $githubReceipt = null,
 	?Closure $githubMergeSettings = null,
 	string $wikidebiaDirectory = WDIA_DIRECTORY,
-	?Closure $githubMinervaProtection = null
+	?Closure $githubMinervaProtection = null,
+	?Closure $githubWorkflowDispatch = null,
+	?Closure $githubWorkflowLock = null
 ): ResponseInterface {
 	if ( $config === null || $validator === null ) {
 		return reject( 503 );
@@ -396,6 +410,10 @@ function serve(
 		$githubMinervaProtection ??= static fn ( string $head ): array =>
 			MinervaInitialProtection::withLocalLock( InstallationProfile::PRIVATE_ROOT . '/audit',
 				static fn (): array => GitHubRepositoryCreation::production()->createMinervaProtection( $head ) );
+		$githubWorkflowDispatch ??= static fn ( array $target ): array =>
+			GitHubRepositoryCreation::production()->dispatchWorkflow( $target );
+		$githubWorkflowLock ??= static fn ( Closure $apply ): array =>
+			MinervaInitialProtection::withLocalLock( InstallationProfile::PRIVATE_ROOT . '/audit', $apply, 'workflow-dispatch' );
 		$server->addTool(
 			handler: static fn ( RequestContext $context, bool $check_authorization = false,
 				string $authorization_operation = 'all' ): array|CallToolResult =>
@@ -411,7 +429,8 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
 		)->addTool(
 			handler: static fn ( RequestContext $context, string $operation, array $parameters ): array =>
-				executeGithubOperation( $operation, $parameters, $context->getAccessToken(), $config, $githubCreate, $githubAudit, $githubMergeSettings, $githubMinervaProtection ),
+				executeGithubOperation( $operation, $parameters, $context->getAccessToken(), $config, $githubCreate, $githubAudit, $githubMergeSettings, $githubMinervaProtection,
+					$githubWorkflowDispatch, $githubReceipt, $githubWorkflowLock ),
 			name: GITHUB_EXECUTE,
 			description: 'Execute a reviewed GitHub write operation. Call wikidebates_github_discover first. No arbitrary endpoints; each operation has its own authorization and target restrictions. Verify ambiguous outcomes before retrying.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true ),
@@ -425,7 +444,7 @@ function serve(
 			handler: static fn ( RequestContext $context, string $operation, array $parameters ): array =>
 				executeGithubInspection( $operation, $parameters, $context->getAccessToken(), $config, $githubInspect, $githubReceipt ),
 			name: GITHUB_INSPECT,
-			description: 'Read repository metadata, classic default-branch protection, active rules, ruleset inventory, or an own-operation audit receipt. No GitHub repository mutation. Discover available operations first. Receipts require the corresponding GitHub operation scope.',
+			description: 'Read repository metadata, classic default-branch protection, active rules, ruleset inventory, or an own-operation audit receipt (including workflow dispatch). No GitHub repository mutation. Discover available operations first. Receipts require the corresponding GitHub operation scope.',
 			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'operation' => [ 'type' => 'string', 'enum' => array_keys( githubInspectionCatalog() ) ],
