@@ -116,12 +116,36 @@ class JobsTests(unittest.TestCase):
 			result = worker.result_fields('cache_coverage', raw, 'fr')
 			self.assertTrue(result['complete'])
 			self.assertEqual(result['arguments_all_admitted'], 1)
+			self.assertFalse(result['durability_observed'])
+			self.assertIsNone(result['arguments_all_durable'])
 			self.assertEqual(result['arguments_uncertain'], 1)
 			self.assertEqual(result['arguments_reading_busy'], 1)
 			self.assertEqual(result['arguments_minerva_admitted' if standard else 'arguments_minerva_android_admitted'], 1)
 			self.assertIsNone(result['arguments_minerva_android_admitted' if standard else 'arguments_minerva_admitted'])
 			self.assertNotIn('private-marker', json.dumps(result))
 			self.assertNotIn('page_ids', result)
+			for g in obs['groups'].values():
+				g['admitted_durability'] = {v: {'independent-elapsed': 1} for v in g['variants']}
+				g['durable_joint'] = {'all-durable': 1, 'all-durable-source-elapsed': 1}
+			obs['groups']['arguments']['admitted_durability']['reading'] = {'derived-after-source': 1}
+			result = worker.result_fields('cache_coverage', raw, 'fr')
+			self.assertTrue(result['durability_observed'])
+			self.assertEqual(result['arguments_all_durable'], 1)
+			self.assertEqual(result['arguments_reading_durable_source_elapsed'], 1)
+			self.assertEqual(result['arguments_reading_derived_after_source'], 1)
+			self.assertEqual(result['arguments_reading_strict_only'], 0)
+			for invalid in ({'strict-only': 1}, {'independent-elapsed': 2},
+				{'derived-after-source': 1, 'unexpected': 0}, {}):
+				obs['groups']['arguments']['admitted_durability']['reading'] = invalid
+				with self.assertRaises(ValueError):
+					worker.result_fields('cache_coverage', raw, 'fr')
+			obs['groups']['arguments']['admitted_durability']['reading'] = {'derived-after-source': 1}
+			obs['groups']['arguments']['admitted_durability']['vector'] = {'derived-after-source': 1}
+			with self.assertRaises(ValueError):
+				worker.result_fields('cache_coverage', raw, 'fr')
+			obs['groups']['arguments']['admitted_durability']['vector'] = {'independent-elapsed': 1}
+			for g in obs['groups'].values():
+				del g['admitted_durability'], g['durable_joint']
 			with self.assertRaises(ValueError):
 				worker.result_fields('cache_coverage', raw, 'en')
 			obs['groups']['arguments']['joint']['all-admitted'] = 2
@@ -137,8 +161,68 @@ class JobsTests(unittest.TestCase):
 			result = worker.result_fields('cache_coverage', raw, 'fr')
 			self.assertFalse(result['complete'])
 			self.assertIsNone(result['arguments_checked'])
+			self.assertIsNone(result['arguments_all_durable'])
 		self.assertEqual(self.submit('cache_coverage','--execute')['status'],'invalid_request')
 		self.assertEqual(self.submit('cache_coverage')['status'],'accepted')
+
+	def test_sparse_coverage_public_result(self):
+		j = self.submit('cache_coverage')['job']
+		claim = worker.claim(self.directory, self.heads, int(time.time()))
+		self.assertEqual(claim['id'], j['id'])
+		worker.finish(self.directory, claim, 'succeeded', {
+			'complete': True, 'arguments_vector_strict_only': 0,
+			'arguments_all_durable': 12, 'arguments_minerva_iphone_durable': None
+		}, int(time.time()))
+		with worker.locked_store(self.directory) as rows:
+			self.assertNotIn('arguments_minerva_iphone_durable', rows[0]['result'])
+			self.assertEqual(rows[0]['result']['arguments_vector_strict_only'], 0)
+		result = self.status(j['id'])['job']['result']
+		self.assertIs(result['complete'], True)
+		self.assertEqual(result['arguments_vector_strict_only'], 0)
+		self.assertEqual(result['arguments_all_durable'], 12)
+		self.assertIsNone(result['arguments_minerva_iphone_durable'])
+		self.assertIsNone(result['durability_observed'])
+
+	def test_coverage_queue_capacity(self):
+		# Conservative serialized-size upper bound: deliberately use the
+		# maximum widths even for mutually exclusive counts. This tests
+		# storage only, not whether these synthetic totals are observable.
+		fields = worker.CATALOG['cache_coverage']['fields']
+		now = 2**63 - 1
+		for profile in ('standard', 'separate'):
+			result = {}
+			for key, kind in fields.items():
+				inactive = (profile == 'standard' and ('_minerva_android_' in key or '_minerva_iphone_' in key)) or (
+					profile == 'separate' and '_minerva_' in key and '_minerva_android_' not in key and '_minerva_iphone_' not in key)
+				if inactive:
+					result[key] = None
+				elif key == 'graph_epoch':
+					result[key] = now
+				elif key.endswith('_population'):
+					result[key] = 100000
+				elif kind == 'count':
+					result[key] = 200
+				elif kind == 'bool':
+					result[key] = True
+				elif key == 'mobile_profile':
+					result[key] = profile
+				else:
+					result[key] = max(kind, key=len)
+			result['arguments_vector_strict_only'] = 0
+			rows = [{'id': format(i, '032x'), 'owner': 'c'*64, 'farm_head': self.heads[0],
+				'core_head': self.heads[1], 'task': 'cache_coverage', 'wiki': 'fr', 'title': '',
+				'created': now, 'updated': now, 'state': 'queued', 'result': None}
+				for i in range(worker.MAX_RECORDS)]
+			worker.save(self.directory, rows)
+			for _ in rows:
+				job = worker.claim(self.directory, self.heads, now)
+				worker.finish(self.directory, job, 'succeeded', result, now)
+			with worker.locked_store(self.directory) as stored:
+				self.assertEqual(len(stored), worker.MAX_RECORDS)
+				self.assertTrue(all(row['state'] == 'succeeded' for row in stored))
+				self.assertTrue(all(None not in row['result'].values() for row in stored))
+				self.assertTrue(all(row['result']['arguments_vector_strict_only'] == 0 for row in stored))
+				self.assertLessEqual((self.directory/'queue.json').stat().st_size, worker.MAX_BYTES)
 
 	def test_coverage_fixed_command(self):
 		import hashlib
@@ -153,6 +237,13 @@ class JobsTests(unittest.TestCase):
 		job = {'task':'cache_coverage','wiki':'fr','title':''}
 		with self.assertRaises(PermissionError):
 			worker.command_for(farm,job)
+		with patch.dict(entry, {'successor_blob':digest}):
+			self.assertEqual(worker.command_for(farm,job),
+				['/usr/bin/php',str(script),'--wiki','fr','--reviewed-graph','--regime-observation'])
+			script.write_bytes(body+b'x')
+			with self.assertRaises(PermissionError):
+				worker.command_for(farm,job)
+			script.write_bytes(body)
 		with patch.dict(entry, {'blob':digest}):
 			self.assertEqual(worker.command_for(farm,job),
 				['/usr/bin/php',str(script),'--wiki','fr','--reviewed-graph','--regime-observation'])

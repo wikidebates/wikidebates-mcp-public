@@ -162,6 +162,11 @@ def finish(directory, job, state, result, now):
 			if row['id'] == job['id'] and row['state'] == 'running' and row['updated'] == job['updated']:
 				row['state'] = state
 				row['updated'] = max(now, row['updated'])
+				# Store coverage sparsely: inactive variants and old-collector
+				# fields are null in the public schema, not missing evidence
+				# to be converted to zero. The PHP reader restores those nulls.
+				if state == 'succeeded' and job['task'] == 'cache_coverage' and type(result) is dict:
+					result = {key: value for key, value in result.items() if value is not None}
 				row['result'] = result if state == 'succeeded' else None
 				save(directory, rows)
 				return
@@ -199,7 +204,12 @@ def command_for(farm, job):
 		raise PermissionError('script path not canonical')
 	body = script.read_bytes()
 	blob = hashlib.sha1(b'blob '+str(len(body)).encode('ascii')+b'\0'+body, usedforsecurity=False).hexdigest()
-	if blob != entry['blob']:
+	approved = {entry['blob']}
+	if job['task'] == 'cache_coverage' and 'successor_blob' in entry:
+		# Exact reviewed #472 scheduler-only successor; retain the
+		# previously reviewed installation during rollout.
+		approved.add(entry['successor_blob'])
+	if blob not in approved:
 		raise PermissionError('reviewed script differs')
 	if job['task'] == 'python_runtime':
 		return ['/usr/bin/python3', '-I', '-B', str(script), '--python-runtime', job['wiki']]
@@ -253,6 +263,7 @@ def coverage_fields(raw, wiki):
 	if type(groups) is not dict or set(groups) != {'arguments', 'other'}:
 		raise ValueError('invalid coverage groups')
 	population = 0
+	durability_present = []
 	for name, group in groups.items():
 		if type(group) is not dict:
 			raise ValueError('invalid coverage group')
@@ -294,6 +305,55 @@ def coverage_fields(raw, wiki):
 				raise ValueError('inconsistent variant coverage')
 			for key, value in zip(states, counts):
 				out[name+'_'+variant+'_'+key.replace('-', '_')] = value
+
+		# Old reviewed collectors have neither field. Never project missing
+		# evidence as zero. A partial new schema is an invalid observation.
+		present = 'admitted_durability' in group or 'durable_joint' in group
+		durability_present.append(present)
+		if not present:
+			continue
+		proofs = group.get('admitted_durability')
+		if proofs == []:
+			proofs = {}
+		paired = group.get('durable_joint')
+		if type(proofs) is not dict or set(proofs)-set(required):
+			raise ValueError('invalid durability variants')
+		if type(paired) is not dict or set(paired) != {'all-durable', 'all-durable-source-elapsed'}:
+			raise ValueError('invalid joint durability')
+		all_durable = count(paired['all-durable'], joint['all-admitted'])
+		all_elapsed = count(paired['all-durable-source-elapsed'], all_durable)
+		out[name+'_all_durable'] = all_durable
+		out[name+'_all_durable_source_elapsed'] = all_elapsed
+		states = ('strict-only', 'legacy-seal', 'v3-no-separation', 'unclassified',
+			'independent-pending', 'independent-elapsed', 'derived-pending', 'derived-elapsed', 'derived-after-source')
+		for variant in required:
+			admitted = out[name+'_'+variant+'_admitted']
+			row = proofs.get(variant, {})
+			if type(row) is not dict or set(row)-set(states):
+				raise ValueError('unknown durability state')
+			values = {key: count(row.get(key, 0), admitted) for key in states}
+			if sum(values.values()) != admitted:
+				raise ValueError('durability does not reconcile with admission')
+			if variant != 'reading' and any(values[key] for key in
+				('derived-pending', 'derived-elapsed', 'derived-after-source')):
+				raise ValueError('invalid derived HTML durability')
+			elapsed = sum(values[key] for key in ('independent-elapsed', 'derived-elapsed', 'derived-after-source'))
+			durable = elapsed + values['independent-pending'] + values['derived-pending']
+			if all_durable > durable or all_elapsed > elapsed:
+				raise ValueError('joint durability exceeds variant counts')
+			prefix = name+'_'+variant+'_'
+			out[prefix+'durable'] = durable
+			out[prefix+'durable_source_elapsed'] = elapsed
+			# Unclassified = admitted - durable - strict-only - legacy-seal
+			# - v3-no-separation. Keep the queue bounded, while validating
+			# every original classification (including unclassified).
+			for key in ('strict-only', 'legacy-seal', 'v3-no-separation'):
+				out[prefix+key.replace('-', '_')] = values[key]
+			if variant == 'reading':
+				out[prefix+'derived_after_source'] = values['derived-after-source']
+	if any(durability_present) != all(durability_present):
+		raise ValueError('mixed durability observation schema')
+	out['durability_observed'] = all(durability_present)
 	if population > 100000:
 		raise ValueError('population exceeds reviewed bound')
 	return out
