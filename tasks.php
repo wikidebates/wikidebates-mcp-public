@@ -25,7 +25,7 @@ function taskCatalog(): array {
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
-		'request_cpu_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded local Apache and FPM request-ID joins, CPU estimates by wiki, path family, connection class and API GET/POST in nonoverlapping completion windows (UTC start day, pages 1–10). Not authenticated origin or exhaustive coverage.', 'paginated' => true ],
+		'request_cpu_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded local Apache and FPM request-ID joins, CPU estimates by wiki, original-route label or script/path family, connection class and API GET/POST in nonoverlapping completion windows (UTC start day, pages 1–10). Not authenticated origin or exhaustive coverage.', 'paginated' => true ],
 		'cgroup_cpu_intervals' => [ 'scopes' => [ 'all' ], 'description' => 'Cumulative CPU accounting differences across existing collection ticks, by UTC end day (pages 1–10). Fixed nested cgroup roles; not origin or notification decisions.', 'paginated' => true ],
 		'internal_workload_observations' => [ 'scopes' => [ 'all' ], 'description' => 'Passive CPU samples by UTC day (page 1 today, through page 10); compact rows with column labels and coverage. Not continuous monitoring or attribution.', 'paginated' => true ],
 		'fpm_collector_sources' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded source fingerprints of the FPM monitoring collector and optional workload modules; not proof of execution or activation.' ],
@@ -38,7 +38,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 11, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 12, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -945,12 +945,12 @@ function cgroupCpuIntervals( string $directory, int $page, int $now ): array {
 	] + $missing;
 }
 
-/** Independent fixed-shape validation of both partitions of matched request CPU. */
+/** Independent fixed-shape validation of the partitions of matched request CPU. */
 function validRequestCpuDetails( mixed $details, array $groups ): bool {
 	$list = static fn ( $v, int $n ): bool => is_array( $v ) && array_is_list( $v ) && count( $v ) === $n;
 	$count = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 200000;
 	$number = static fn ( $v ): bool => is_int( $v ) && $v >= 0 && $v <= 9007199254740991;
-	if ( !$list( $details, 2 ) ) {
+	if ( !$list( $details, 2 ) && !$list( $details, 3 ) ) {
 		return false;
 	}
 	$totals = $apiMinimum = [];
@@ -958,7 +958,11 @@ function validRequestCpuDetails( mixed $details, array $groups ): bool {
 		$totals[$g[0]] = [ $g[1], $g[2] ];
 		$apiMinimum[$g[0]] = [ $g[3] + $g[5], $g[4] + $g[6] ];
 	}
-	foreach ( [ [ $details[0], 11, 6 ], [ $details[1], 4, 4 ] ] as [ $axis, $categories, $width ] ) {
+	$axes = [ [ $details[0], count( $details ) === 3 ? 18 : 11, 6 ], [ $details[1], 4, 4 ] ];
+	if ( count( $details ) === 3 ) {
+		$axes[] = [ $details[2], 2, 4 ];
+	}
+	foreach ( $axes as [ $axis, $categories, $width ] ) {
 		if ( !is_array( $axis ) || !array_is_list( $axis ) || count( $axis ) > 9 * $categories ) {
 			return false;
 		}
@@ -1101,13 +1105,17 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 		'cpu_columns' => [ 'scoped_measured_usec', 'matched_usec', 'other_script_measured_usec', 'other_script_measured_count' ],
 		'wiki_order' => $wikis,
 		'group_columns' => [ 'wiki_index', 'matched', 'cpu_usec', 'api_get', 'api_get_cpu_usec', 'api_post', 'api_post_cpu_usec' ],
-		'detail_axes' => [ 'path_families', 'connection_classes' ],
+		'detail_axes' => [ 'path_families', 'connection_classes', 'route_sources_optional' ],
 		'family_order' => [ 'api', 'rest', 'load', 'wiki_special', 'wiki_property', 'wiki_category',
-			'wiki_other_title', 'index_uri', 'index_other_uri', 'other_php', 'unknown' ],
+			'wiki_other_title', 'index_uri', 'index_other_uri', 'other_php', 'unknown',
+			'index_special_title', 'index_property_title', 'index_category_title',
+			'wiki_property_pagination_seen', 'wiki_category_pagination_seen', 'index_property_pagination_seen', 'index_category_pagination_seen' ],
 		'family_columns' => [ 'wiki_index', 'family_index', 'matched', 'cpu_usec', 'http_403_418_429_count', 'http_403_418_429_cpu_usec' ],
 		'connection_order' => [ 'both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown' ],
 		'connection_columns' => [ 'wiki_index', 'connection_index', 'matched', 'cpu_usec' ],
-		'detail_note' => 'Legacy nine-column rows have no details. Both axes partition the same matched requests; never sum across axes. FPM URI path and script only, no query parameters or POST body; index_uri may include special pages. wiki_other_title is not proof of an ordinary article. HTTP codes are not proof of a particular extension or fast rejection. Connection classes are not authentication, and a non-loopback peer is not proof of a visitor.',
+		'route_source_order' => [ 'apache_route_label', 'fpm_script_or_path' ],
+		'route_source_columns' => [ 'wiki_index', 'route_source_index', 'matched', 'cpu_usec' ],
+		'detail_note' => 'Legacy nine-column rows have no details; older two-axis details have no route-source partition. All axes partition the same matched requests; never sum across axes. Optional Apache labels record recognized original path or title parameter prefixes and positively observed pagination parameter names; no raw values. Labels are observational, not canonical MediaWiki namespace resolution. Missing pagination label does not prove absence; FPM fallback has no query or POST-body evidence. index_uri and wiki_other_title may include special pages or other namespaces/actions. HTTP codes are not proof of a particular extension or fast rejection. Connection classes are not authentication, and a non-loopback peer is not proof of a visitor.',
 		'note' => 'Bounded active-log tails only. Bracketed means parsed timestamps span the window, not complete coverage. Gaps, rotations, late writes, duplicates outside tails and unmatched requests are possible. CPU estimate is duration times CPU percent; full request CPU assigned to its completion window, not CPU consumed only during that interval. API groups use script path, not actions. No authenticated origin or suppression.'
 	] + $missing;
 }

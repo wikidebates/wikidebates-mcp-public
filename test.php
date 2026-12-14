@@ -632,7 +632,7 @@ function checkTaskFixtures(): void {
 		$detailRow = [ ...$reqRow, [ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ] ] ] ];
 		$writeReq( array_replace( $req, [ 'windows' => [ $detailRow ] ] ) );
 		$actual = requestCpuWindows( $reports, $reqPage, $now );
-		check( $actual['windows'] === [ $detailRow ] && count( $actual['family_order'] ) === 11 &&
+		check( $actual['windows'] === [ $detailRow ] && count( $actual['family_order'] ) === 18 &&
 			count( $actual['connection_order'] ) === 4 && $actual['attribution'] === 'not_established',
 			'request CPU detail partitions exposed without attribution' );
 		foreach ( [
@@ -644,6 +644,20 @@ function checkTaskFixtures(): void {
 		] as $bad ) {
 			$writeReq( array_replace( $req, [ 'windows' => [ array_replace( $detailRow, [ 9 => $bad ] ) ] ] ) );
 			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent CPU detail partition refused' );
+		}
+		$originalRow = array_replace( $reqRow, [ 8 => [ [ 0, 2, 200000, 0, 0, 0, 0 ] ] ] );
+		$originalRow[] = [ [ [ 0, 14, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ] ], [ [ 0, 0, 2, 200000 ] ] ];
+		$writeReq( array_replace( $req, [ 'windows' => [ $originalRow ] ] ) );
+		$actual = requestCpuWindows( $reports, $reqPage, $now );
+		check( $actual['windows'] === [ $originalRow ] && count( $actual['route_source_order'] ) === 2,
+			'original route label and source partition' );
+		foreach ( [
+			array_replace( $originalRow, [ 9 => array_slice( $originalRow[9], 0, 2 ) ] ),
+			array_replace( $originalRow, [ 9 => [ $originalRow[9][0], $originalRow[9][1], [ [ 0, 0, 2, 199999 ] ] ] ] ),
+			array_replace( $originalRow, [ 9 => [ $originalRow[9][0], $originalRow[9][1], [ [ 0, 2, 2, 200000 ] ] ] ] )
+		] as $bad ) {
+			$writeReq( array_replace( $req, [ 'windows' => [ $bad ] ] ) );
+			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent original route partition refused' );
 		}
 		$writeReq( $req );
 		if ( $reqPage === 1 && $reqEnd + 721 < $day + 86400 ) {
