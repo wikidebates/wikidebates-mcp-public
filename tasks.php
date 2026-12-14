@@ -23,6 +23,7 @@ function taskCatalog(): array {
 		'cache_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest bounded cache-queue, last parallel run and sampled failure-code counts; not cache coverage.' ],
 		'cache_policy' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Bounded CLI cache configuration inventory, not FPM or cache generation approval.' ],
 		'graph_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest SQL graph reader and checkpoint observation. Not a current authorization or coverage proof.' ],
+		'dependency_index_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest bounded dependency index marker phase, epoch match and stored counters. Not a schema, row-set audit or reader proof.' ],
 		'job_queue_status' => [ 'scopes' => [ 'all', 'fr', 'en' ], 'description' => 'Latest MediaWiki queued-job count; no job contents.' ],
 		'incident_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Anonymous pressure windows by UTC calendar day: page 1 today, page 2 yesterday, through page 10. Historical observations, not proof of cause. No raw logs.', 'paginated' => true ],
 		'request_cpu_windows' => [ 'scopes' => [ 'all' ], 'description' => 'Bounded local Apache and FPM request-ID joins, CPU estimates by wiki, original-route label or script/path family, connection class, API GET/POST and optional positive technical-account markers in nonoverlapping completion windows (UTC start day, pages 1–10). Not authenticated origin or exhaustive coverage.', 'paginated' => true ],
@@ -38,7 +39,7 @@ function discoverTasks(): array {
 	foreach ( taskCatalog() as $id => $entry ) {
 		$result[] = [ 'task' => $id, 'read_only' => true ] + $entry;
 	}
-	return [ 'catalog_version' => 15, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
+	return [ 'catalog_version' => 16, 'tasks' => $result, 'maintenance_tasks' => discoverJobs(),
 		'filesystem' => discoverSourceRoots(),
 		'report_max_age_seconds' => REPORT_MAX_AGE, 'maintenance_execution' => 'one queued task per collector tick' ];
 }
@@ -66,7 +67,7 @@ function executeTask( string $task, string $scope, int $page, Closure $diagnosti
 			'internal_workload_observations' => internalWorkloadObservations( $reports, $page, $now ),
 			'cgroup_cpu_intervals' => cgroupCpuIntervals( $reports, $page, $now ),
 			'request_cpu_windows' => requestCpuWindows( $reports, $page, $now ),
-			'cache_status', 'cache_policy', 'graph_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
+			'cache_status', 'cache_policy', 'graph_status', 'dependency_index_status', 'job_queue_status' => snapshotTask( $task, $scope, $farm, $reports, $now ),
 		};
 		return [ 'task' => $task, 'scope' => $scope, 'read_only' => true, 'observed_at' => $now, 'data' => $data ];
 	} catch ( Throwable ) {
@@ -672,13 +673,97 @@ function snapshotFields(): array {
 			'checkpoint' => 'count', 'valid_until' => 'count', 'contract_matches' => 'bool',
 			'pending' => 'count', 'quarantine' => 'bool', 'fence_matches' => 'bool',
 		],
+		'dependency_index_status' => [
+			'phase' => [ 'unmarked', 'generation', 'build', 'audit', 'discard' ],
+			'epoch_matches_observed' => 'bool', 'rows' => 'count', 'checked' => 'count',
+		],
 		'job_queue_status' => [ 'queued' => 'count' ],
 	];
+}
+
+/** Validate the same aggregate marker projection at the collector and HTTP boundaries. */
+function validDependencyIndexProjection( array $row ): bool {
+	foreach ( [ 'phase', 'epoch_matches_observed', 'rows', 'checked' ] as $key ) {
+		if ( !array_key_exists( $key, $row ) ) {
+			return false;
+		}
+	}
+	$phase = $row['phase'];
+	$matches = $row['epoch_matches_observed'];
+	$rows = $row['rows'];
+	$checked = $row['checked'];
+	if ( $phase === 'unmarked' ) {
+		return $matches === null && $rows === null && $checked === null;
+	}
+	if ( !is_bool( $matches ) ) {
+		return false;
+	}
+	if ( $phase === 'discard' ) {
+		return $rows === null && $checked === null;
+	}
+	if ( !is_int( $rows ) || $rows < 0 || $rows > 150000 ) {
+		return false;
+	}
+	return match ( $phase ) {
+		'generation' => $checked === null,
+		'build' => $checked === 0,
+		'audit' => is_int( $checked ) && $checked >= 0 && $checked <= $rows,
+		default => false,
+	};
+}
+
+/** MariaDB may return decimal integer fields as strings. Never coerce malformed values. */
+function dependencyMarkerInt( mixed $value, int $min, int $max ): ?int {
+	if ( is_string( $value ) && preg_match( '/^(?:0|[1-9][0-9]{0,18})$/D', $value ) &&
+		(string)(int)$value === $value ) {
+		$value = (int)$value;
+	}
+	return is_int( $value ) && $value >= $min && $value <= $max ? $value : null;
+}
+
+/** Project exactly one observed control row. This is not a schema or row-set audit. */
+function projectDependencyIndexMarker( array $row ): array {
+	$unavailable = [ 'status' => 'unavailable' ];
+	foreach ( [ 'graph_epoch', 'generation_id', 'generation_epoch', 'generation_rows',
+		'build_id', 'build_epoch', 'build_phase', 'build_rows', 'build_checked' ] as $key ) {
+		if ( !array_key_exists( $key, $row ) ) {
+			return $unavailable;
+		}
+	}
+	$epoch = dependencyMarkerInt( $row['graph_epoch'], 1, PHP_INT_MAX - 1 );
+	$generation = $row['generation_id'] !== null;
+	$build = $row['build_id'] !== null;
+	if ( $epoch === null || ( $generation && $build ) ||
+		( !$generation && ( $row['generation_epoch'] !== null || $row['generation_rows'] !== null ) ) ||
+		( !$build && ( $row['build_epoch'] !== null || $row['build_phase'] !== null ||
+			$row['build_rows'] !== null || $row['build_checked'] !== null ) ) ) {
+		return $unavailable;
+	}
+	$values = [ 'phase' => 'unmarked', 'epoch_matches_observed' => null, 'rows' => null, 'checked' => null ];
+	if ( $generation || $build ) {
+		$prefix = $generation ? 'generation_' : 'build_';
+		$id = dependencyMarkerInt( $row[$prefix . 'id'], 1, 1 );
+		$markerEpoch = dependencyMarkerInt( $row[$prefix . 'epoch'], 1, $epoch );
+		$rows = dependencyMarkerInt( $row[$prefix . 'rows'], 0, 150000 );
+		$checked = $build ? dependencyMarkerInt( $row['build_checked'], 0, 150000 ) : null;
+		$phase = $generation ? 'generation' : $row['build_phase'];
+		if ( $id === null || $markerEpoch === null || $rows === null ||
+			( $build && ( $checked === null || !in_array( $phase, [ 'build', 'audit', 'discard' ], true ) ) ) ) {
+			return $unavailable;
+		}
+		// Discard retains historical counters that do not describe the remaining rows.
+		$values = [ 'phase' => $phase, 'epoch_matches_observed' => $markerEpoch === $epoch,
+			'rows' => $phase === 'discard' ? null : $rows, 'checked' => $phase === 'discard' ? null : $checked ];
+	}
+	return validDependencyIndexProjection( $values ) ? [ 'status' => 'observed' ] + $values : $unavailable;
 }
 
 /** Rebuild the public result from a strict scalar schema. Never relay raw reports. */
 function selectSnapshotFields( string $task, array $report ): array {
 	$schema = snapshotFields()[$task] ?? [];
+	if ( $task === 'dependency_index_status' && !validDependencyIndexProjection( $report ) ) {
+		$report = [];
+	}
 	$result = [];
 	foreach ( $schema as $name => $type ) {
 		$value = $report[$name] ?? null;
@@ -1396,6 +1481,10 @@ function snapshotTask( string $task, string $scope, string $farm, string $direct
 		if ( !in_array( $status, [ 'observed', 'partial', 'unavailable' ], true ) ) {
 			$status = 'unavailable';
 		}
+		if ( $task === 'dependency_index_status' &&
+			( $status !== 'observed' || !validDependencyIndexProjection( $section ) ) ) {
+			$status = 'unavailable';
+		}
 		$values = selectSnapshotFields( $task, $section );
 		if ( $status === 'unavailable' ) {
 			$values = selectSnapshotFields( $task, [] );
@@ -1409,5 +1498,6 @@ function snapshotTask( string $task, string $scope, string $farm, string $direct
 	return [ 'source' => 'private_cli_snapshot', 'wikis' => $result,
 		'note' => 'Historical observations, not live queries. An expired or stale observation cannot establish current readiness.' .
 			( $task === 'cache_status' ? ' Parallel counters describe the last checkpoint, not unique pages or current cache coverage; trial-ended and retired are not complete sweeps. Failure reasons cover at most the 30 most recent open records, with up to five known codes and separate unknown and unlisted counts. Age ranges are whole minutes at collection, not live timestamps; attempt ranges are cumulative ledger counts, not attempts of the current revision. Null ranges mean unavailable or incomplete metadata.' : '' ) .
-			( $task === 'cache_policy' ? ' Configured CLI store families only: no backend access, keyspace values, source provenance, FPM parity, drain or activation proof.' : '' ) ];
+			( $task === 'cache_policy' ? ' Configured CLI store families only: no backend access, keyspace values, source provenance, FPM parity, drain or activation proof.' : '' ) .
+			( $task === 'dependency_index_status' ? ' Stored control markers and counters only. Epoch equality at collection does not establish a clean fence, exact row set, owned schema, successful independent audit or reader authorization. Unmarked does not mean empty; discard counters are not progress.' : '' ) ];
 }
