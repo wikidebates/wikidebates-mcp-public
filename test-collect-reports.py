@@ -562,9 +562,45 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(row[6], [1, 1, 1, 1, 1, 2, 2, 1])
 		self.assertEqual(row[7], [640000, 200000, 100000, 1])
 		self.assertEqual(row[8], [[0, 2, 200000, 1, 100000, 1, 100000]])
+		self.assertEqual(row[9], [[[0, 0, 2, 200000, 0, 0]], [[0, 2, 2, 200000]]])
+		self.assertTrue(collector.request_cpu_row_valid(row[:9], collector.workload_day(self.start), self.now))
 		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
 		self.assertNotIn('private', json.dumps(row))
 		self.assertNotIn('192.0.2', json.dumps(row))
+
+	def test_family_and_transport_classification(self):
+		index = b'/srv/farm.wikidebates.org/w/index.php'
+		for path, wanted in (
+			(b'/wiki/Sp%C3%A9cial:Recherche', 3), (b'/wiki/Especial:Buscar', 3),
+			(b'/wiki/Attribut:Th%C3%A8me', 4), (b'/wiki/Categoria:Test', 5),
+			(b'/wiki/Article?action=edit', 6), (b'/w/index.php?title=Special:Search', 7),
+			(b'/w/index.php', 7), (b'/rewritten', 8), (b'/wiki/', 10),
+			(b'//foreign.invalid/wiki/X', 10), (b'/wiki/%FF', 10),
+		):
+			self.assertEqual(collector.request_cpu_family(path, index), wanted, path)
+		self.assertEqual(collector.request_cpu_family(b'/x', b'/srv/w/rest.php'), 1)
+		self.assertEqual(collector.request_cpu_family(b'/x', b'/srv/w/load.php'), 2)
+		self.assertEqual(collector.request_cpu_family(b'/x', b'/srv/w/other.php'), 9)
+		for client, peer, expected in (
+			(b'127.0.0.2', b'::1', 0), (b'::ffff:127.0.0.1', b'127.0.0.1', 0),
+			(b'192.0.2.1', b'::1', 1), (b'::1', b'192.0.2.1', 2),
+			(b'-', b'::1', 3), (b'::1', b'not-ip', 3),
+		):
+			self.assertEqual(collector.request_cpu_transport(client, peer), expected)
+		t = self.start + 10
+		ap = self.apache(t, 12, status=b'403').replace(b'192.0.2.1 192.0.2.2', b'127.0.0.1 ::1')
+		fpm = self.fpm(t, 12, status=b'403', script=index).replace(b'/w/api.php?private=value', b'/wiki/Sp%C3%A9cial:Recherche')
+		row = collector.project_request_cpu(self.source([ap]), self.source([fpm]), self.start, self.end, self.now)
+		self.assertEqual(row[9], [[[0, 3, 1, 100000, 1, 100000]], [[0, 0, 1, 100000]]])
+		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(self.start), self.now))
+		self.assertNotIn('Recherche', json.dumps(row))
+		self.assertNotIn('127.0.0.1', json.dumps(row))
+		for bad in ([[[0, 3, 1, 100000, 1, 100000]], []],
+			[[[0, 3, 1, 100000, 0, 1]], [[0, 0, 1, 100000]]],
+			[[[0, 3, 1, 100001, 1, 100000]], [[0, 0, 1, 100000]]],
+			[[[0, 11, 1, 100000, 1, 100000]], [[0, 0, 1, 100000]]],
+			[[[0, 3, 1, 100000, 1, 100000]], [[0, 0, 1, 100000], [0, 0, 1, 100000]]]):
+			self.assertFalse(collector.request_cpu_row_valid(row[:9] + [bad], collector.workload_day(self.start), self.now))
 
 	def test_partial_empty_and_duplicate_fpm(self):
 		ap, fpm = self.fixture()
@@ -597,6 +633,10 @@ class RequestCpuTests(unittest.TestCase):
 		path = self.directory / f'request-cpu-{day // 86400 % 14}.json'
 		with mock.patch.object(collector, 'request_log_tail', side_effect=[ap, fpm]) as tail:
 			collector.refresh_request_cpu_reports(self.directory, self.now)
+			# Simulate an existing pre-upgrade history, retained without invention.
+			legacy = json.loads(path.read_text())
+			legacy['windows'][0] = legacy['windows'][0][:9]
+			path.write_text(json.dumps(legacy))
 			collector.refresh_request_cpu_reports(self.directory, self.now + 60)
 			self.assertEqual(tail.call_count, 2)
 		with mock.patch.object(collector, 'request_log_tail', side_effect=[self.source([]), self.source([])]):
@@ -606,6 +646,8 @@ class RequestCpuTests(unittest.TestCase):
 		self.assertEqual(rows[1][0] - rows[0][1], 300)
 		self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 		self.assertEqual(rows[1][7][0], None)
+		self.assertEqual(len(rows[0]), 9)
+		self.assertEqual(rows[1][9], [[], []])
 		rows[0][8][0][2] += 1
 		path.write_text(json.dumps({'schema': 1, 'day': day, 'windows': rows}))
 		with self.assertRaises(ValueError):
