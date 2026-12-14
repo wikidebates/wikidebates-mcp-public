@@ -1184,6 +1184,280 @@ def refresh_cgroup_reports(directory, snapshot=None):
 			pass
 
 
+
+# Fixed, local request accounting. Raw log data and identifiers never leave
+# this CLI process. Windows are assigned by PHP completion, not CPU accrual.
+REQUEST_CPU_LIMIT = 8 * 1024 * 1024
+REQUEST_CPU_BYTES = 524288
+REQUEST_CPU_WINDOW = 300
+REQUEST_CPU_LAG = 30
+REQUEST_CPU_WIKIS = ('FR', 'EN', 'DE', 'ES', 'IT', 'PT', 'DEV', 'FARM', 'MILITOTHEQUE')
+REQUEST_CPU_COUNTS = ('old_format', 'invalid_token', 'no_id', 'ambiguous',
+	'unmatched', 'inconsistent', 'matched', 'other_script')
+REQUEST_ID = rb'[A-Za-z0-9_@-]{16,128}'
+REQUEST_DECIMAL = rb'[0-9]{1,12}(?:\.[0-9]{1,6})?'
+APACHE_REQUEST_RE = re.compile(rb'(' + REQUEST_ID + rb') (\d{15,17}) (\d{15,17}) (\S+) \S+ \S+ ([A-Z]+) (\d{3}) ".*"')
+FPM_REQUEST_RE = re.compile(rb'(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}) (\S+) "([A-Z]+) .*?" (\d{3}) (' + REQUEST_DECIMAL + rb')ms \d+KB (.+)')
+FPM_CPU_RE = re.compile(rb'(-|' + REQUEST_ID + rb')\|(' + REQUEST_DECIMAL + rb')')
+REQUEST_MONTHS = (b'Jan', b'Feb', b'Mar', b'Apr', b'May', b'Jun',
+	b'Jul', b'Aug', b'Sep', b'Oct', b'Nov', b'Dec')
+
+
+def request_log_tail(path):
+	"""Read at most 8 MiB from one regular, nonlinked, still named log.
+	Append is allowed; rename or observed truncation invalidates the read.
+	Only complete lines are used. No old rotations or raw log persistence.
+	"""
+	path = Path(path)
+	if path.resolve() != path:
+		raise ValueError('linked request log')
+	with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+		before = os.fstat(stream.fileno())
+		if not stat.S_ISREG(before.st_mode):
+			raise ValueError('not a regular request log')
+		offset = max(0, before.st_size - REQUEST_CPU_LIMIT)
+		stream.seek(offset)
+		raw = stream.read(before.st_size - offset)
+		after = os.fstat(stream.fileno())
+		named = path.lstat()
+		if (len(raw) != before.st_size - offset or after.st_size < before.st_size
+				or named.st_size < before.st_size
+				or (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino)
+				or not stat.S_ISREG(named.st_mode)):
+			raise ValueError('request log rotated or truncated during read')
+	lines = raw.split(b'\n')[int(offset > 0):-1]
+	if len(lines) > 200000:
+		raise ValueError('request log line limit')
+	return lines, len(raw), offset > 0
+
+
+def request_fpm_stamp(stamp):
+	# %b is locale dependent in strptime; PHP's English month names are fixed.
+	month = REQUEST_MONTHS.index(stamp[3:6]) + 1
+	offset = int(stamp[22:24]) * 60 + int(stamp[24:26])
+	if stamp[21:22] == b'-':
+		offset = -offset
+	return int(datetime.datetime(int(stamp[7:11]), month, int(stamp[:2]),
+		int(stamp[12:14]), int(stamp[15:17]), int(stamp[18:20]),
+		tzinfo=datetime.timezone(datetime.timedelta(minutes=offset))).timestamp())
+
+
+def request_source_meta(size, truncated, times, invalid, lines):
+	return [size, truncated, min(times) if times else None,
+		max(times) if times else None, invalid, lines]
+
+
+def request_sources_bracket(start, end, apache, fpm):
+	return (apache[2] is not None and fpm[2] is not None
+		and apache[2] <= start - 4 and apache[3] >= end + 4
+		and fpm[2] <= start and fpm[3] >= end and apache[4] == fpm[4] == 0)
+
+
+def request_wiki(host, scope):
+	if scope == 'militotheque':
+		return 8 if host in (b'militotheque.org', b'www.militotheque.org') else None
+	if scope == 'farm':
+		for index, name in enumerate(REQUEST_CPU_WIKIS[:8]):
+			if host == name.lower().encode('ascii') + b'.wikidebates.org':
+				return index
+	return None
+
+
+def project_request_cpu(apache_log, fpm_log, start, end, now):
+	"""Join unique IDs only within the bounded inputs; never infer origin."""
+	ap_lines, ap_bytes, ap_truncated = apache_log
+	fpm_lines, fpm_bytes, fpm_truncated = fpm_log
+	apache, duplicates, ap_times = {}, set(), []
+	ap_invalid = 0
+	for line in ap_lines:
+		match = APACHE_REQUEST_RE.fullmatch(line) if len(line) <= 65536 else None
+		if not match:
+			ap_invalid += 1
+			continue
+		rid, began, finished, host, method, status = match.groups()
+		began, finished = int(began), int(finished)
+		if began > finished or finished > (now + 5) * 1000000:
+			ap_invalid += 1
+			continue
+		ap_times.append(finished // 1000000)
+		if rid in apache:
+			duplicates.add(rid)
+		else:
+			apache[rid] = (finished, host.lower(), method, status)
+
+	fpm_times, rows, fpm_ids = [], [], set()
+	fpm_invalid = 0
+	fpm_duplicates = set()
+	for line in fpm_lines:
+		match = FPM_REQUEST_RE.fullmatch(line) if len(line) <= 65536 else None
+		if not match:
+			fpm_invalid += 1
+			continue
+		stamp, token, method, status, duration, script = match.groups()
+		try:
+			at = request_fpm_stamp(stamp)
+			if not 0 <= at <= now + 5:
+				raise ValueError('invalid completion time')
+		except (ValueError, OverflowError):
+			fpm_invalid += 1
+			continue
+		fpm_times.append(at)
+		cpu_match = FPM_CPU_RE.fullmatch(token)
+		rid, cpu = None, None
+		if cpu_match:
+			rid, pct = cpu_match.groups()
+			# milliseconds * percent / 100 -> CPU milliseconds; convert to us.
+			usec = float(duration) * float(pct) * 10
+			if math.isfinite(usec) and 0 <= usec <= 1000000000000:
+				cpu = round(usec)
+			if rid != b'-':
+				if rid in fpm_ids:
+					fpm_duplicates.add(rid)
+				else:
+					fpm_ids.add(rid)
+		if start <= at < end:
+			scope = ('farm' if b'/farm.wikidebates.org/' in script else
+				'militotheque' if b'/militotheque.org/' in script else 'other')
+			rows.append((at, scope, token == b'-', rid, cpu, method, status, script.endswith(b'/api.php')))
+
+	counts = [0] * len(REQUEST_CPU_COUNTS)
+	groups = {}
+	total_cpu, matched_cpu, other_cpu = None, None, None
+	other_measured = 0
+	for at, scope, legacy, rid, cpu, method, status, api in rows:
+		if scope == 'other':
+			counts[7] += 1
+			if cpu is not None:
+				other_measured += 1
+				other_cpu = (other_cpu or 0) + cpu
+			continue
+		if legacy:
+			counts[0] += 1
+			continue
+		if cpu is None:
+			counts[1] += 1
+			continue
+		total_cpu = (total_cpu or 0) + cpu
+		if rid == b'-':
+			counts[2] += 1
+		elif rid in duplicates or rid in fpm_duplicates:
+			counts[3] += 1
+		elif rid not in apache:
+			counts[4] += 1
+		else:
+			finished, host, ap_method, ap_status = apache[rid]
+			wiki = request_wiki(host, scope)
+			if wiki is None or method != ap_method or status != ap_status or abs(finished - at * 1000000) > 3000000:
+				counts[5] += 1
+				continue
+			counts[6] += 1
+			matched_cpu = (matched_cpu or 0) + cpu
+			group = groups.setdefault(wiki, [wiki, 0, 0, 0, 0, 0, 0])
+			group[1] += 1
+			group[2] += cpu
+			if api and method in (b'GET', b'POST'):
+				index = 3 if method == b'GET' else 5
+				group[index] += 1
+				group[index + 1] += cpu
+	ap_meta = request_source_meta(ap_bytes, ap_truncated, ap_times, ap_invalid, len(ap_lines))
+	fpm_meta = request_source_meta(fpm_bytes, fpm_truncated, fpm_times, fpm_invalid, len(fpm_lines))
+	return [start, end, now, 'bracketed' if request_sources_bracket(start, end, ap_meta, fpm_meta) else 'partial',
+		ap_meta, fpm_meta, counts, [total_cpu, matched_cpu, other_cpu, other_measured],
+		[groups[k] for k in sorted(groups)]]
+
+
+def request_count(value):
+	return type(value) is int and 0 <= value <= 200000
+
+
+def request_source_valid(source, now):
+	if not isinstance(source, list) or len(source) != 6:
+		return False
+	size, truncated, first, last, invalid, lines = source
+	return (cgroup_int(size) and size <= REQUEST_CPU_LIMIT and type(truncated) is bool
+		and request_count(invalid) and request_count(lines) and invalid <= lines
+		and ((first is None and last is None and invalid == lines)
+			or (cgroup_int(first) and cgroup_int(last) and first <= last <= now + 5 and invalid < lines)))
+
+
+def request_cpu_row_valid(row, day, now):
+	if not isinstance(row, list) or len(row) != 9:
+		return False
+	start, end, captured, coverage, apache, fpm, counts, cpu, groups = row
+	if (not all(map(cgroup_int, (start, end, captured))) or not day <= start < day + 86400
+			or start % REQUEST_CPU_WINDOW or end != start + REQUEST_CPU_WINDOW
+			or not end + REQUEST_CPU_LAG <= captured < end + REQUEST_CPU_LAG + REQUEST_CPU_WINDOW
+			or captured > now or not request_source_valid(apache, captured) or not request_source_valid(fpm, captured)
+			or coverage != ('bracketed' if request_sources_bracket(start, end, apache, fpm) else 'partial')
+			or not isinstance(counts, list) or len(counts) != 8 or not all(map(request_count, counts))
+			or sum(counts) > fpm[5] - fpm[4] or not isinstance(cpu, list) or len(cpu) != 4
+			or not request_count(cpu[3]) or cpu[3] > counts[7] or not isinstance(groups, list)
+			or len(groups) > len(REQUEST_CPU_WIKIS)):
+		return False
+	for value, count in zip(cpu[:3], (sum(counts[2:7]), counts[6], cpu[3])):
+		if (value is None) != (count == 0) or (value is not None and not cgroup_int(value)):
+			return False
+	if (cpu[1] or 0) > (cpu[0] or 0):
+		return False
+	last, n, used = -1, 0, 0
+	for group in groups:
+		if not isinstance(group, list) or len(group) != 7:
+			return False
+		wiki, count, value, get, get_cpu, post, post_cpu = group
+		if (not request_count(wiki) or not last < wiki < len(REQUEST_CPU_WIKIS)
+				or not all(map(request_count, (count, get, post))) or count == 0
+				or not all(map(cgroup_int, (value, get_cpu, post_cpu)))
+				or get + post > count or get_cpu + post_cpu > value
+				or (get == 0 and get_cpu != 0) or (post == 0 and post_cpu != 0)):
+			return False
+		last, n, used = wiki, n + count, used + value
+	return n == counts[6] and used == (cpu[1] or 0)
+
+
+def refresh_request_cpu_reports(directory, now):
+	"""At most one bounded log scan per completed five-minute UTC slot."""
+	private_dir(directory)
+	end = (now - REQUEST_CPU_LAG) // REQUEST_CPU_WINDOW * REQUEST_CPU_WINDOW
+	start = end - REQUEST_CPU_WINDOW
+	day = workload_day(start)
+	oldest = workload_day(now) - (WORKLOAD_DAYS - 1) * 86400
+	name = f'request-cpu-{day // 86400 % WORKLOAD_DAYS}.json'
+	record = read_cgroup_report(directory, name, REQUEST_CPU_BYTES)
+	if record is not None:
+		if (not isinstance(record, dict) or type(record.get('schema')) is not int or record['schema'] != 1
+				or type(record.get('day')) is not int or record['day'] % 86400
+				or record['day'] // 86400 % WORKLOAD_DAYS != day // 86400 % WORKLOAD_DAYS
+				or record['day'] > day or not isinstance(record.get('windows'), list)
+				or len(record['windows']) > 288):
+			raise ValueError('invalid request CPU history')
+		if record['day'] != day:
+			if record['day'] >= oldest:
+				raise ValueError('request CPU slot collision')
+			record = None
+	rows = record['windows'] if record is not None else []
+	if (not all(request_cpu_row_valid(row, day, now) for row in rows)
+			or any(a[1] > b[0] for a, b in zip(rows, rows[1:]))):
+		raise ValueError('invalid stored request CPU windows')
+	if rows and start < rows[-1][1]:
+		return
+	row = project_request_cpu(
+		request_log_tail('/var/log/wikidebates-correlation/access.log'),
+		request_log_tail('/var/log/php8.4-fpm-webmaster-access.log'), start, end, now)
+	if not request_cpu_row_valid(row, day, now):
+		raise ValueError('invalid request CPU projection')
+	publish_private_report(directory, name, {'schema': 1, 'day': day, 'windows': [*rows, row]}, REQUEST_CPU_BYTES)
+	for slot in range(WORKLOAD_DAYS):
+		path = directory / f'request-cpu-{slot}.json'
+		if path.name == name:
+			continue
+		try:
+			info = path.lstat()
+			if private_file(info) and info.st_mtime < oldest:
+				path.unlink()
+		except FileNotFoundError:
+			pass
+
+
 def publish(directory, lang, report):
 	if lang not in ('fr', 'en'):
 		raise ValueError('invalid wiki')
@@ -1191,7 +1465,7 @@ def publish(directory, lang, report):
 
 
 def publish_private_report(directory, filename, report, maximum):
-	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3])|cgroup-cpu-(?:state|[0-9]|1[0-3]))\.json', filename):
+	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3])|cgroup-cpu-(?:state|[0-9]|1[0-3])|request-cpu-(?:[0-9]|1[0-3]))\.json', filename):
 		raise ValueError('invalid private report name')
 	private_dir(directory)
 	target = directory / filename
@@ -1274,6 +1548,10 @@ def main():
 			refresh_cgroup_reports(directory)
 		except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
 			print('MCP_CGROUP_CPU_UNAVAILABLE', flush=True)
+		try:
+			refresh_request_cpu_reports(directory, int(time.time()))
+		except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
+			print('MCP_REQUEST_CPU_UNAVAILABLE', flush=True)
 		try:
 			state = maintenance_jobs.run_one( private / 'jobs-v1', farm, heads, run, current_heads, fd,
 				lambda: (private / 'current').resolve() == release )

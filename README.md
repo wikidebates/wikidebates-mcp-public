@@ -84,6 +84,30 @@ can include unrelated work. CPU accounting is not host utilization,
 external-request attribution or permission to suppress alerts.
 No new schedule, scope, broker, probe privilege or source file.
 
+### PHP request CPU windows
+
+The `request_cpu_windows` read-only task (all, UTC start day, pages
+1–10) joins the fixed Apache correlation and PHP-FPM access logs
+locally under the existing CLI collection lock. It reads at most 8 MiB
+from each active log, never a caller-selected path or archived log.
+A 30-second lag and fixed five-minute completion slots avoid repeated
+scans of a published window. Only unique request IDs within the bounded
+inputs, matching method/status/completion time and reviewed wiki/script
+mapping, qualify. Duplicate, missing and inconsistent IDs remain separate.
+The report contains numeric wiki totals, API GET/POST subsets, estimated
+CPU microseconds, unmeasured/other-script counts and bounded source
+coverage. Raw identities, URLs, IPs, user agents and log lines are never
+persisted or returned by this collector. CPU estimates are rounded from
+duration times CPU percent; a request's whole cost belongs to its
+completion slot, not necessarily the time it consumed CPU.
+Bracketing timestamps do not prove complete coverage: late writes,
+rotation, truncation and gaps remain possible. Missing measurements
+are null, not zero. Up to 288 nonoverlapping windows per UTC start day
+in 14 private daily slots; page 1 becomes stale after 720 seconds.
+The web reader independently validates aggregates and totals.
+No new schedule, permissions, source files, origin proof or notification
+changes. Missing or unsafe logs do not block existing collection.
+
 ## Approved workflow dispatch (disabled by default)
 
 The existing GitHub operation catalog optionally supports `workflow.dispatch`.
