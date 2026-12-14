@@ -562,6 +562,42 @@ function checkTaskFixtures(): void {
 		symlink( $root . '/private.php', $workPath );
 		check( internalWorkloadObservations( $reports, 1, $now )['status'] === 'unavailable', 'linked workload report refused' );
 
+		$cgPath = $reports . '/cgroup-cpu-' . ( intdiv( $day, 86400 ) % 14 ) . '.json';
+		$cgValues = array_fill( 0, 12, [ 'observed', 123 ] );
+		$cgValues[7] = [ 'unavailable', null ];
+		$cgRow = [ $now - 300, $now, 300000000, 5000, $cgValues ];
+		$cg = [ 'schema' => 1, 'day' => $day, 'limited' => false, 'collected_at' => $now,
+			'collection_status' => 'observed', 'intervals' => [ $cgRow ], 'private' => 'secret-boot-id' ];
+		$writeCg = static function ( array $data ) use ( $cgPath ): void {
+			file_put_contents( $cgPath, json_encode( $data, JSON_THROW_ON_ERROR ) );
+			chmod( $cgPath, 0600 );
+		};
+		$writeCg( $cg );
+		$actual = executeTask( 'cgroup_cpu_intervals', 'all', 1, static fn () => [], $farm, $reports, $now )['data'];
+		check( $actual['status'] === 'observed' && $actual['intervals'] === [ $cgRow ] &&
+			$actual['parent_order'][5] === 'system' && $actual['attribution'] === 'not_established' &&
+			$actual['notification_policy'] === 'unchanged' && !str_contains( json_encode( $actual ), 'secret-boot-id' ),
+			'cgroup interval projection preserves hierarchy and excludes baseline identifiers' );
+		check( cgroupCpuIntervals( $reports, 1, $now + 421 )['status'] === 'stale', 'cgroup freshness' );
+		check( cgroupCpuIntervals( $reports, 2, $now + 86400 )['status'] === 'historical', 'cgroup UTC day' );
+		$writeCg( array_replace( $cg, [ 'collection_status' => 'baseline', 'intervals' => [] ] ) );
+		check( cgroupCpuIntervals( $reports, 1, $now )['status'] === 'baseline', 'cgroup first baseline not zero' );
+		foreach ( [ [ 'intervals' => [ $cgRow, $cgRow ] ],
+			[ 'intervals' => [ array_replace( $cgRow, [ 2 => 1 ] ) ] ],
+			[ 'intervals' => [ array_replace( $cgRow, [ 4 => array_replace( $cgValues, [ 7 => [ 'unavailable', 0 ] ] ) ] ) ] ],
+			[ 'intervals' => [ array_replace( $cgRow, [ 4 => array_replace( $cgValues, [ 0 => [ 'counter_regressed', null ] ] ) ] ) ] ],
+			[ 'collection_status' => 'unexpected' ] ] as $bad ) {
+			$writeCg( array_replace( $cg, $bad ) );
+			check( cgroupCpuIntervals( $reports, 1, $now )['status'] === 'unavailable', 'malformed cgroup report refused' );
+		}
+		$writeCg( $cg );
+		chmod( $cgPath, 0644 );
+		check( cgroupCpuIntervals( $reports, 1, $now )['status'] === 'unavailable', 'nonprivate cgroup report refused' );
+		unlink( $cgPath );
+		symlink( $root . '/private.php', $cgPath );
+		check( cgroupCpuIntervals( $reports, 1, $now )['status'] === 'unavailable', 'linked cgroup report refused' );
+		check( readPrivateReport( $reports, 'cgroup-cpu-state.json', 8192 ) === null, 'baseline filename not exposed to web reader' );
+
 		chmod( $incidentPath, 0644 );
 		check( incidentWindows( $reports, 2, $now )['status'] === 'unavailable', 'nonprivate incident report refused' );
 		unlink( $incidentPath );

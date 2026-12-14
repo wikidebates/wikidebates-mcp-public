@@ -414,6 +414,105 @@ class WorkloadReportTests(unittest.TestCase):
 			self.assertEqual([x[1] for x in result['samples']], [self.now + 1, self.now + 2])
 
 
+
+class CgroupCpuTests(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.directory = Path(self.tmp.name).resolve()
+		# Retention uses file mtimes, so keep fixture dates relative to this run.
+		self.now = collector.workload_day(int(collector.time.time())) + 3600
+		self.boot = '12345678-1234-1234-1234-123456789abc'
+
+	def snapshot(self, offset=0, boot=None):
+		return {'schema': 1, 'boot': boot or self.boot, 'at': self.now + offset,
+			'monotonic_us': (10000 + offset) * 1000000, 'scan_us': 5000,
+			'counters': [[1, i + 10, 1000000 * (100 + i + offset)] for i in range(len(collector.CGROUP_ROLES))]}
+
+	def record(self, at):
+		return json.loads((self.directory / f'cgroup-cpu-{at // 86400 % 14}.json').read_text())
+
+	def test_kernel_parser_and_fixed_tree(self):
+		self.assertEqual(collector.cgroup_usage(b'usage_usec 12\nuser_usec 10\nsystem_usec 2\n'), 12)
+		for bad in (b'', b'usage_usec -1', b'usage_usec 1\nusage_usec 2', b'usage_usec 9007199254740992'):
+			with self.assertRaises(ValueError):
+				collector.cgroup_usage(bad)
+		root = self.directory / 'cg'
+		root.mkdir()
+		(root / 'cpu.stat').write_text('usage_usec 42\n')
+		fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+		try:
+			device = os.fstat(fd).st_dev
+			line = f'30 20 {os.major(device)}:{os.minor(device)} / /sys/fs/cgroup ro - cgroup2 cgroup rw\n'.encode()
+			self.assertTrue(collector.cgroup_mount_matches(line, device))
+			self.assertFalse(collector.cgroup_mount_matches(line.replace(b'cgroup2', b'tmpfs'), device))
+			self.assertFalse(collector.cgroup_mount_matches(line.replace(b' / /sys/', b' /subtree /sys/'), device))
+			self.assertEqual(collector.read_cgroup_counter(fd, root, '', device)[2], 42)
+			(root / 'linked').symlink_to(root)
+			with self.assertRaises(OSError):
+				collector.read_cgroup_counter(fd, root, 'linked', device)
+		finally:
+			os.close(fd)
+
+	def test_delta_missing_restart_regression_and_boot(self):
+		before, after = self.snapshot(), self.snapshot(300)
+		after['counters'][4] = None
+		after['counters'][5][1] += 1
+		after['counters'][6][2] = 0
+		state, row = collector.cgroup_interval(before, after)
+		self.assertEqual(state, 'observed')
+		self.assertEqual(row[2], 300000000)
+		self.assertEqual(row[4][0], ['observed', 300000000])
+		self.assertEqual(row[4][4:7], [['unavailable', None], ['identity_changed', None], ['counter_regressed', None]])
+		self.assertEqual(collector.cgroup_interval(None, after), ('baseline', None))
+		missing = self.snapshot(300)
+		missing['counters'][0] = None
+		self.assertEqual(collector.cgroup_interval(None, missing), ('unavailable', None))
+		self.assertEqual(collector.cgroup_interval(before, missing), ('unavailable', None))
+		clock = self.snapshot(300)
+		clock['at'] += 100
+		self.assertEqual(collector.cgroup_interval(before, clock), ('gap_or_clock_change', None))
+		self.assertEqual(collector.cgroup_interval(before, self.snapshot(901)), ('gap_or_clock_change', None))
+		self.assertEqual(collector.cgroup_interval(before, self.snapshot(300, 'abcdefab-1234-1234-1234-123456789abc')), ('reboot', None))
+		after['counters'][0][1] += 1
+		self.assertEqual(collector.cgroup_interval(before, after), ('root_changed', None))
+
+	def test_history_baseline_midnight_and_privacy(self):
+		day = collector.workload_day(self.now)
+		self.now = day - 100
+		collector.refresh_cgroup_reports(self.directory, self.snapshot())
+		self.assertEqual(self.record(self.now)['collection_status'], 'baseline')
+		collector.refresh_cgroup_reports(self.directory, self.snapshot(300))
+		record = self.record(self.now + 300)
+		self.assertEqual(len(record['intervals']), 1)
+		self.assertEqual(record['intervals'][0][:3], [self.now, self.now + 300, 300000000])
+		self.assertNotIn(self.boot, json.dumps(record))
+		collector.refresh_cgroup_reports(self.directory, self.snapshot(600))
+		self.assertEqual(len(self.record(self.now + 600)['intervals']), 2)
+		self.assertEqual((self.directory / collector.CGROUP_BASELINE).stat().st_mode & 0o777, 0o600)
+
+	def test_interrupted_history_cannot_overlap(self):
+		collector.refresh_cgroup_reports(self.directory, self.snapshot())
+		original = collector.publish_private_report
+		def interrupt(directory, name, value, maximum):
+			if name != collector.CGROUP_BASELINE:
+				raise OSError('fixture interruption')
+			return original(directory, name, value, maximum)
+		with mock.patch.object(collector, 'publish_private_report', side_effect=interrupt):
+			with self.assertRaises(OSError):
+				collector.refresh_cgroup_reports(self.directory, self.snapshot(300))
+		collector.refresh_cgroup_reports(self.directory, self.snapshot(600))
+		self.assertEqual(self.record(self.now + 600)['intervals'][0][:2], [self.now + 300, self.now + 600])
+
+	def test_nonprivate_state_refused(self):
+		collector.refresh_cgroup_reports(self.directory, self.snapshot())
+		path = self.directory / collector.CGROUP_BASELINE
+		path.chmod(0o644)
+		with self.assertRaises(ValueError):
+			collector.refresh_cgroup_reports(self.directory, self.snapshot(300))
+		self.assertEqual(self.record(self.now)['intervals'], [])
+
+
 class IncidentReportTests(unittest.TestCase):
 	def test_archive_projection_and_publication(self):
 		with tempfile.TemporaryDirectory() as name:

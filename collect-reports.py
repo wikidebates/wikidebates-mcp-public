@@ -941,6 +941,249 @@ def refresh_workload_reports(directory, cache, now):
 		'limited': record['limited'], 'samples': rows}, WORKLOAD_BYTES)
 
 
+
+# CPU accounting of fixed cgroup-v2 trees. Parent and child values overlap.
+CGROUP_ROLES = ('root', 'init', 'system', 'users', 'apache', 'php_fpm',
+	'mariadb', 'mysql', 'cron', 'ssh', 'root_user', 'monitor_user')
+CGROUP_STATES = ('observed', 'unavailable', 'identity_changed', 'counter_regressed')
+CGROUP_MAX_INTERVAL_US = 900000000
+CGROUP_MAX_SCAN_US = 2000000
+CGROUP_LIMIT = 900
+CGROUP_BYTES = 524288
+CGROUP_MAX_INT = 9007199254740991
+CGROUP_BASELINE = 'cgroup-cpu-state.json'
+
+
+def cgroup_paths(uid):
+	return ('', 'init.scope', 'system.slice', 'user.slice',
+		'system.slice/apache2.service', 'system.slice/php8.4-fpm.service',
+		'system.slice/mariadb.service', 'system.slice/mysql.service',
+		'system.slice/cron.service', 'system.slice/ssh.service',
+		'user.slice/user-0.slice', f'user.slice/user-{uid}.slice')
+
+
+def cgroup_int(value):
+	return type(value) is int and 0 <= value <= CGROUP_MAX_INT
+
+
+def read_kernel_file(fd, name, maximum):
+	# Pseudo-files can have st_size == 0; bound the actual read.
+	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+		info = os.fstat(stream.fileno())
+		if not stat.S_ISREG(info.st_mode) or info.st_dev != os.fstat(fd).st_dev:
+			raise ValueError('not a regular file on the observed kernel mount')
+		data = stream.read(maximum + 1)
+	if len(data) > maximum:
+		raise ValueError('oversized kernel observation')
+	return data
+
+
+def cgroup_mount_matches(raw, device):
+	# Require the root of the visible cgroup2 mount, not a visible subtree or v1 mount.
+	major_minor = f'{os.major(device)}:{os.minor(device)}'.encode('ascii')
+	matches = []
+	for line in raw.splitlines():
+		left, sep, right = line.partition(b' - ')
+		fields = left.split()
+		if sep and len(fields) >= 6 and fields[4] == b'/sys/fs/cgroup':
+			matches.append(fields[2] == major_minor and fields[3] == b'/' and right.split()[:1] == [b'cgroup2'])
+	return matches == [True]
+
+
+def cgroup_usage(raw):
+	values = [line.split()[1:] for line in raw.splitlines() if line.split()[:1] == [b'usage_usec']]
+	if len(values) != 1 or len(values[0]) != 1 or not re.fullmatch(rb'[0-9]{1,16}', values[0][0]):
+		raise ValueError('invalid cgroup CPU counter')
+	value = int(values[0][0])
+	if not cgroup_int(value):
+		raise ValueError('cgroup CPU counter out of range')
+	return value
+
+
+def read_cgroup_counter(root_fd, root, relative, device):
+	flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+	fd = os.dup(root_fd)
+	try:
+		for part in relative.split('/') if relative else ():
+			child = os.open(part, flags, dir_fd=fd)
+			os.close(fd)
+			fd = child
+			if os.fstat(fd).st_dev != device:
+				raise ValueError('cgroup mount changed')
+		before = os.fstat(fd)
+		usage = cgroup_usage(read_kernel_file(fd, 'cpu.stat', 4096))
+		after = (root / relative).lstat()
+		identity = (before.st_dev, before.st_ino)
+		if (identity != (after.st_dev, after.st_ino) or not stat.S_ISDIR(after.st_mode)
+				or not all(map(cgroup_int, identity))):
+			raise ValueError('cgroup identity changed')
+		return [*identity, usage]
+	finally:
+		os.close(fd)
+
+
+def cgroup_snapshot():
+	# Fixed host paths only. Boot and inode identifiers remain in private CLI state.
+	root = Path('/sys/fs/cgroup')
+	start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
+	with open('/proc/self/mountinfo', 'rb') as handle:
+		mounts = handle.read(262145)
+	with open('/proc/sys/kernel/random/boot_id', 'rb') as handle:
+		boot = handle.read(65).strip()
+	if len(mounts) > 262144 or not re.fullmatch(rb'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot):
+		raise ValueError('invalid cgroup host identity')
+	fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		info = os.fstat(fd)
+		if not cgroup_mount_matches(mounts, info.st_dev):
+			raise ValueError('unsupported cgroup mount')
+		rows = []
+		for relative in cgroup_paths(os.geteuid()):
+			try:
+				rows.append(read_cgroup_counter(fd, root, relative, info.st_dev))
+			except (OSError, ValueError):
+				rows.append(None)
+		if (root.lstat().st_dev, root.lstat().st_ino) != (info.st_dev, info.st_ino):
+			raise ValueError('cgroup root changed')
+	finally:
+		os.close(fd)
+	end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000
+	result = {'schema': 1, 'boot': boot.decode('ascii'), 'at': int(time.time()),
+		'monotonic_us': end, 'scan_us': end - start, 'counters': rows}
+	if not valid_cgroup_snapshot(result):
+		raise ValueError('invalid cgroup snapshot')
+	return result
+
+
+def valid_cgroup_snapshot(row):
+	return (isinstance(row, dict) and set(row) == {'schema', 'boot', 'at', 'monotonic_us', 'scan_us', 'counters'}
+		and type(row['schema']) is int and row['schema'] == 1
+		and isinstance(row['boot'], str) and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', row['boot'])
+		and cgroup_int(row['at']) and cgroup_int(row['monotonic_us']) and cgroup_int(row['scan_us'])
+		and row['scan_us'] <= CGROUP_MAX_SCAN_US
+		and isinstance(row['counters'], list) and len(row['counters']) == len(CGROUP_ROLES)
+		and all(value is None or (isinstance(value, list) and len(value) == 3 and all(map(cgroup_int, value)))
+			for value in row['counters']))
+
+
+def cgroup_interval(previous, current):
+	"""Never bridge a reboot, clock jump, long gap or changed root identity."""
+	if not valid_cgroup_snapshot(current):
+		raise ValueError('invalid current cgroup state')
+	if current['counters'][0] is None:
+		return 'unavailable', None
+	if previous is None:
+		return 'baseline', None
+	if not valid_cgroup_snapshot(previous):
+		raise ValueError('invalid previous cgroup state')
+	if previous['boot'] != current['boot']:
+		return 'reboot', None
+	elapsed = current['monotonic_us'] - previous['monotonic_us']
+	wall = current['at'] - previous['at']
+	if not 1000000 <= elapsed <= CGROUP_MAX_INTERVAL_US or wall < 1 or abs(wall * 1000000 - elapsed) > 3000000:
+		return 'gap_or_clock_change', None
+	a, b = previous['counters'], current['counters']
+	if a[0] is None or b[0] is None:
+		return 'unavailable', None
+	if a[0][:2] != b[0][:2] or b[0][2] < a[0][2]:
+		return 'root_changed', None
+	values = []
+	for old, new in zip(a, b):
+		if old is None or new is None:
+			values.append(['unavailable', None])
+		elif old[:2] != new[:2]:
+			values.append(['identity_changed', None])
+		elif new[2] < old[2]:
+			values.append(['counter_regressed', None])
+		else:
+			values.append(['observed', new[2] - old[2]])
+	return 'observed', [previous['at'], current['at'], elapsed, max(previous['scan_us'], current['scan_us']), values]
+
+
+def cgroup_row_valid(row, day, now):
+	if not isinstance(row, list) or len(row) != 5:
+		return False
+	start, end, elapsed, scan, values = row
+	return (all(map(cgroup_int, (start, end, elapsed, scan))) and day <= end < day + 86400
+		and 1 <= end - start <= 903 and end <= now and 1000000 <= elapsed <= CGROUP_MAX_INTERVAL_US
+		and abs((end - start) * 1000000 - elapsed) <= 3000000 and scan <= CGROUP_MAX_SCAN_US
+		and isinstance(values, list) and len(values) == len(CGROUP_ROLES)
+		and all(isinstance(value, list) and len(value) == 2 and value[0] in CGROUP_STATES
+			and (cgroup_int(value[1]) if value[0] == 'observed' else value[1] is None) for value in values)
+		and values[0][0] == 'observed')
+
+
+def read_cgroup_report(directory, name, maximum):
+	fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		try:
+			raw, _ = read_monitor_source(fd, name, maximum, (0o600,))
+		except FileNotFoundError:
+			return None
+		return json.loads(raw)
+	finally:
+		os.close(fd)
+
+
+def refresh_cgroup_reports(directory, snapshot=None):
+	"""Use the existing collection lock and tick; state advances before history."""
+	private_dir(directory)
+	current = cgroup_snapshot() if snapshot is None else snapshot
+	if not valid_cgroup_snapshot(current):
+		raise ValueError('invalid cgroup snapshot')
+	now = current['at']
+	day = workload_day(now)
+	oldest = day - (WORKLOAD_DAYS - 1) * 86400
+	name = f'cgroup-cpu-{day // 86400 % WORKLOAD_DAYS}.json'
+	previous = read_cgroup_report(directory, CGROUP_BASELINE, 8192)
+	outcome, row = cgroup_interval(previous, current)
+	record = read_cgroup_report(directory, name, CGROUP_BYTES)
+	if record is not None:
+		if (not isinstance(record, dict) or type(record.get('schema')) is not int or record['schema'] != 1
+				or type(record.get('day')) is not int or record['day'] % 86400 != 0
+				or record['day'] // 86400 % WORKLOAD_DAYS != day // 86400 % WORKLOAD_DAYS
+				or record['day'] > day or type(record.get('limited')) is not bool
+				or not isinstance(record.get('intervals'), list) or len(record['intervals']) > CGROUP_LIMIT):
+			raise ValueError('invalid cgroup history')
+		if record['day'] != day:
+			if record['day'] >= oldest:
+				raise ValueError('cgroup history slot collision')
+			record = None
+	if record is None:
+		record = {'schema': 1, 'day': day, 'limited': False, 'intervals': []}
+	rows = record['intervals']
+	if (not all(cgroup_row_valid(item, day, now) for item in rows)
+			or any(a[1] > b[0] for a, b in zip(rows, rows[1:]))):
+		raise ValueError('invalid stored cgroup intervals')
+	if row is not None and (not cgroup_row_valid(row, day, now) or (rows and row[0] < rows[-1][1])):
+		raise ValueError('overlapping cgroup interval')
+	# Commit the baseline first. An interruption can lose one interval, never
+	# replay an already published interval or silently double-count CPU.
+	publish_private_report(directory, CGROUP_BASELINE, current, 8192)
+	fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		os.fsync(fd)
+	finally:
+		os.close(fd)
+	if row is not None:
+		rows.append(row)
+		if len(rows) > CGROUP_LIMIT:
+			record['limited'] = True
+			del rows[0]
+	publish_private_report(directory, name, {'schema': 1, 'day': day, 'limited': record['limited'],
+		'collected_at': now, 'collection_status': outcome, 'intervals': rows}, CGROUP_BYTES)
+	for slot in range(WORKLOAD_DAYS):
+		path = directory / f'cgroup-cpu-{slot}.json'
+		if path.name == name:
+			continue
+		try:
+			info = path.lstat()
+			if private_file(info) and info.st_mtime < oldest:
+				path.unlink()
+		except FileNotFoundError:
+			pass
+
+
 def publish(directory, lang, report):
 	if lang not in ('fr', 'en'):
 		raise ValueError('invalid wiki')
@@ -948,7 +1191,7 @@ def publish(directory, lang, report):
 
 
 def publish_private_report(directory, filename, report, maximum):
-	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3]))\.json', filename):
+	if not re.fullmatch(r'(?:fr|en|incidents-(?:[1-9]|10)|fpm-sources|workload-(?:[0-9]|1[0-3])|cgroup-cpu-(?:state|[0-9]|1[0-3]))\.json', filename):
 		raise ValueError('invalid private report name')
 	private_dir(directory)
 	target = directory / filename
@@ -1027,6 +1270,10 @@ def main():
 			refresh_workload_reports(directory, cache, int(time.time()))
 		except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
 			print('MCP_WORKLOAD_REPORT_UNAVAILABLE', flush=True)
+		try:
+			refresh_cgroup_reports(directory)
+		except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
+			print('MCP_CGROUP_CPU_UNAVAILABLE', flush=True)
 		try:
 			state = maintenance_jobs.run_one( private / 'jobs-v1', farm, heads, run, current_heads, fd,
 				lambda: (private / 'current').resolve() == release )
