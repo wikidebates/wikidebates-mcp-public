@@ -668,6 +668,7 @@ function checkGithubIntegration( Config $config, $validator, Closure $sign, Clos
 			'diagnostics_read_granted' => true, 'github_repository_create_granted' => $granted,
 			'github_repository_settings_enabled' => false, 'github_repository_settings_granted' => false,
 			'github_minerva_protection_enabled' => false,
+			'administration_read_enabled' => false, 'administration_read_granted' => false,
 			'wikidebia_enabled' => false, 'wikidebia_granted' => false ],
 			'validated scope observation without revealing credentials' );
 	}
