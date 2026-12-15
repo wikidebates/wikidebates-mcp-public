@@ -271,7 +271,7 @@
 		"python_runtime": {
 			"description": "Execute a fixed, reviewed Python system-interpreter probe on the server. Report version, isolation, non-root identity and package discoverability; no wiki bootstrap or submitted code.",
 			"script": "maintenance_jobs.py",
-			"blob": "c5caf396e8299e8a7bc530338f56ce5780f4a725",
+			"blob": "7c5cd39ce29fcaf0cc28af61f0f447d6d4a4b320",
 			"title": false,
 			"fields": {
 				"major": "count",
@@ -286,6 +286,46 @@
 				"non_root": "bool",
 				"cryptography_discoverable": "bool",
 				"jwt_discoverable": "bool"
+			}
+		},
+		"redundant_title_census": {
+			"description": "Count redundant literal relation display titles on a bounded public page-ID interval; no page edits.",
+			"script": "extensions/Wikidebates/maintenance/AuditRedundantDisplayedTitles.php",
+			"blob": "01f11d9d33c056957e41edfddc75aae07172fd15",
+			"title": false,
+			"cursor": true,
+			"dependencies": {
+				"extensions/Wikidebates/src/ArgumentTargetMaintenance.php": "22ce75613c22c313604c26ce61759192e16ed721",
+				"extensions/Wikidebates/src/ArgumentTitleUpdate.php": "03892dce7c5fb053f380b07a8ef03c79c2a3b7b3",
+				"extensions/Wikidebates/src/ArgumentDisplayedTitlePolicy.php": "55c9c5fd96a64691c57beafcfdbbdbd7f73c0fa3",
+				"extensions/Wikidebates/src/TemplateSyntax.php": "35b5181d7d49a48ee045d9cda19e0ed6aef17f9a",
+				"extensions/Wikidebates/src/ArgumentCandidates.php": "fd6dec9c22848c9f30091be56999fadff1d41a28",
+				"extensions/Wikidebates/src/AutoParentLink.php": "e7a1ad6ea0353c3ae07a098be837d0f9b25239f3"
+			},
+			"fields": {
+				"start_after": "count",
+				"after": "count",
+				"limit": "count",
+				"scanned": "count",
+				"eligible": "count",
+				"candidate_removals": "count",
+				"saved": "count",
+				"skipped": "count",
+				"unavailable": "count",
+				"roots_inspected": "count",
+				"roots_outside": "count",
+				"roots_unparsed": "count",
+				"roots_ambiguous": "count",
+				"ambiguous_fields": "count",
+				"ambiguous_relations": "count",
+				"unverified_equal": "count",
+				"distinct_or_absent": "count",
+				"end_reached": "bool",
+				"read_only": "bool",
+				"authorization": "bool"
+			},
+			"dependency_successors": {
+				"extensions/Wikidebates/src/ArgumentTargetMaintenance.php": "98ce0c5b6fd6d8c35072032bb602a5718a04dd0b"
 			}
 		}
 	}

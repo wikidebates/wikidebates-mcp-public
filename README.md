@@ -350,6 +350,31 @@ The separate private `administration_pair_socket` option registers `wikidebates_
 The existing read-only maintenance queue also accepts `python_runtime` with `wiki` set to `fr` or `en` and an empty title. The wiki is only a request label for this host-level probe. The collector launches the exact release-local, catalog-fingerprinted Python program with the system interpreter, isolated mode and bytecode generation disabled. The result contains only bounded version components, implementation, isolation flags, non-root status and discoverability (not import or compatibility certification) of the two fixed packages `cryptography` and `jwt`. Use the existing process tool to retrieve the result; no shell, caller-supplied Python, filesystem path or new scope is exposed. The existing per-job time limit, deployment checks, queue cap, cancellation of queued jobs and release validation remain in force. This read-only task does not authorize maintenance writes, provision administrative services or enable local deployment submission. A source change or synthetic test is not evidence that the operation has been installed in production.
 
 
+### Bounded redundant relation title census
+
+The read-only maintenance queue supports `redundant_title_census` with
+`wiki` set to `fr` or `en`, an empty title, integer `after` (0 through
+4294967295), and integer `limit` (1 through 1000). Both numbers are
+required for this task and forbidden for the other tasks. It executes
+only the exact reviewed Core audit entrypoint and six source dependency
+pins, including the separately reviewed compatible successor of the
+target-maintenance dependency. The fixed CLI requests the exact wiki
+identity and anonymous aggregate-only mode; the worker rejects receipts
+with inconsistent cursor, classification, or non-mutation markers.
+No titles, source text, per-page traces, arbitrary options or write
+authorization are returned. The fixed Python runtime probe remains
+available and retains its exact release-local program fingerprint.
+
+Start with `wikidebates_submit(task="redundant_title_census", wiki="fr", after=0, limit=100)`
+after the reviewed source is installed. Retrieve the result through
+the existing process tool. Continue only from the successful returned
+`after` value and stop at `end_reached=true`. Keep FR and EN independent.
+Several live observations are not a sealed corpus snapshot. Unavailable
+and ambiguous cases require separate review. The existing per-job time
+limit, queue capacity, retention and deployment checks are unchanged.
+This adapter does not provide an unattended exhaustive scan, a migration
+writer or authorization to activate a release. Source tests use fixtures.
+
 ### Optional isolated Python client tools (not provisioned by this source)
 
 The three separately scoped tools submit an exact Git artifact for independent review,
