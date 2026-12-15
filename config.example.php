@@ -10,6 +10,8 @@ return [
 	'administration_read_socket' => '',
 	// Separate opt-in for paired cache-policy diagnostics; no broker is installed by this file.
 	'administration_pair_socket' => '',
+	// Empty disables all Python tools. Requires a separate independently provisioned SEQPACKET socket.
+	'python_client_socket' => '',
 	// Empty disables settings writes; keyed by explicitly approved immutable repository ID.
 	'github_repository_settings_targets' => [],
 	// Requires the exact Minerva ID/name in the settings allowlist and settings OAuth scope.

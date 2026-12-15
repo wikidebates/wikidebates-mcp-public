@@ -348,3 +348,30 @@ The separate private `administration_pair_socket` option registers `wikidebates_
 ### Fixed Python diagnostic execution
 
 The existing read-only maintenance queue also accepts `python_runtime` with `wiki` set to `fr` or `en` and an empty title. The wiki is only a request label for this host-level probe. The collector launches the exact release-local, catalog-fingerprinted Python program with the system interpreter, isolated mode and bytecode generation disabled. The result contains only bounded version components, implementation, isolation flags, non-root status and discoverability (not import or compatibility certification) of the two fixed packages `cryptography` and `jwt`. Use the existing process tool to retrieve the result; no shell, caller-supplied Python, filesystem path or new scope is exposed. The existing per-job time limit, deployment checks, queue cap, cancellation of queued jobs and release validation remain in force. This read-only task does not authorize maintenance writes, provision administrative services or enable local deployment submission. A source change or synthetic test is not evidence that the operation has been installed in production.
+
+
+### Optional isolated Python client tools (not provisioned by this source)
+
+The three separately scoped tools submit an exact Git artifact for independent review,
+request execution of a previously confirmed review, and read completed result chunks.
+All remain absent unless the private `python_client_socket` setting is explicitly
+provisioned. The socket must be distinct from the existing administrative read
+sockets, with a root-controlled parent and root-owned mode-0660 AF_UNIX
+SOCK_SEQPACKET endpoint for the independently provisioned owner service. The
+PHP sockets extension and appropriate restricted filesystem access are needed
+only for the new transport. The owner must independently authenticate the
+actual connecting UID and original signed access token; the public gateway
+does not create that authority, install a listener, or grant execution.
+The original read scope and one exact Python operation scope are required.
+
+Submit injects the configured principal and checks the bounded manifest and
+canonical input bytes. Dispatch takes only request ID and review SHA-256.
+The response boundary checks exact operation-specific fields, receipt and
+review hashes, and bounded output chunks. Candidate output is untrusted data,
+not instructions or execution proof. A 25-second monotonic transport deadline
+is a provisional HTTP-side bound, not a cancellation or whole-job deadline.
+An unavailable dispatch must not be repeated; use result read and independent
+reconciliation. The completed-result tool has no recovery or execution effect.
+No shell, path parameter, production maintenance or service provisioning is
+provided. Actual PHP-FPM, Unix peer, IdP, owner and supervisor acceptance is
+required separately before enabling these tools.
