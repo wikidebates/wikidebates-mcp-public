@@ -1764,4 +1764,131 @@ function checkAdministrationPairIntegration( Config $config, $validator, Closure
 
 checkAdministrationPairIntegration( $config, $validator, $sign, $status, $message );
 
+
+function checkPythonClientIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$path = '/run/example-python/client.sock';
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, pythonClientSocket: $path );
+	$calls = [];
+	$fixture = null;
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): ?array {
+		$calls[] = [ $socket, $request ];
+		return $fixture;
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, pythonClientExchange: $exchange );
+	};
+	$read = $sign();
+	$list = $message( 'tools/list' );
+	$disabled = array_column( json_decode( (string)$send( $config, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $disabled ) === 6 && count( $tools ) === 9, 'Python adds exactly three opt-in tools' );
+	foreach ( PYTHON_TOOLS as $operation => $name ) {
+		check( !isset( $disabled[$name] ) && $tools[$name]['securitySchemes'] === [
+			[ 'type' => 'oauth2', 'scopes' => [ SCOPE, PYTHON_SCOPES[$operation] ] ]
+		], 'Python descriptor dedicated scope ' . $operation );
+	}
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === array_merge( [ SCOPE ], array_values( PYTHON_SCOPES ) ), 'Python metadata scopes' );
+	check( requestBodyLimit( $config ) === MAX_BODY && requestBodyLimit( $enabled ) === PYTHON_HTTP_LIMIT &&
+		requestBodyLimit( new Config( $config->issuer, $config->subjectSha256, $config->client, wikidebiaEnabled: true,
+			pythonClientSocket: $path ) ) === 1048576, 'existing body limits preserved unless opted in' );
+	$now = time();
+	$id = str_repeat( 'a', 32 );
+	$sha = str_repeat( 'b', 64 );
+	$raw = str_repeat( 'x', 65536 );
+	$manifest = [ 'request_id' => $id, 'issued_at' => $now - 1, 'expires_at' => $now + 300,
+		'source' => [ 'repository_id' => 123, 'commit' => str_repeat( 'c', 40 ), 'tree' => str_repeat( 'd', 40 ),
+			'blob' => str_repeat( 'e', 40 ), 'sha256' => $sha, 'size' => 42 ],
+		'input' => [ 'size' => strlen( $raw ), 'sha256' => hash( 'sha256', $raw ) ],
+		'profile' => [ 'id' => 'python-offline-v1', 'sha256' => $sha ] ];
+	$submit = [ 'manifest' => $manifest, 'input' => base64_encode( $raw ) ];
+	$params = pythonParameters( 'python.submit', $submit, $config->subjectSha256, $now );
+	check( $params !== null && $params['manifest']['principal_sha256'] === $config->subjectSha256, 'principal comes from server' );
+	$review = hash( 'sha256', pythonCanonical( [ 'schema' => 1, 'purpose' => 'python-validation-review',
+		'manifest_sha256' => hash( 'sha256', pythonCanonical( $params['manifest'] ) ), 'manifest' => $params['manifest'],
+		'path' => 'script.py', 'authorization_granted' => false ] ) );
+	$receipt = [ 'schema' => 1, 'purpose' => 'python-validation-result', 'request_id' => $id,
+		'review_sha256' => $review, 'principal_sha256' => $config->subjectSha256, 'script_sha256' => $sha,
+		'input_sha256' => hash( 'sha256', $raw ), 'status' => 'succeeded', 'output_is_untrusted' => true,
+		'observation' => [ 'unit' => 'wikidebates-python-offline@' . $id . '.service', 'invocation_id' => str_repeat( '1', 32 ),
+			'attempt_sha256' => $sha, 'profile_sha256' => $sha, 'started_at' => $now - 1, 'finished_at' => $now,
+			'manager_result' => 'success', 'main_code' => 1, 'main_status' => 0, 'cgroup_empty' => true ],
+		'stdout' => [ 'size' => 3, 'sha256' => hash( 'sha256', 'abc' ), 'at_limit' => false ],
+		'stderr' => [ 'size' => 0, 'sha256' => hash( 'sha256', '' ), 'at_limit' => false ] ];
+	$receiptHash = hash( 'sha256', pythonCanonical( $receipt ) );
+	$dispatch = [ 'request_id' => $id, 'review_sha256' => $review ];
+	$result = [ 'request_id' => $id, 'stream' => 'stdout', 'offset' => 0, 'limit' => 8 ];
+	$cases = [
+		'python.submit' => [ $submit, [ 'schema' => 1, 'status' => 'recorded', 'execution_authorized' => false,
+			'result' => [ 'request_id' => $id, 'review_sha256' => $review, 'status' => 'review_required', 'execution_authorized' => false ] ] ],
+		'python.dispatch' => [ $dispatch, [ 'schema' => 1, 'status' => 'recorded', 'execution_authorized' => false,
+			'result' => [ 'request_id' => $id, 'receipt_sha256' => $receiptHash, 'status' => 'succeeded' ] ] ],
+		'python.result.read' => [ $result, [ 'schema' => 1, 'status' => 'observed', 'execution_authorized' => false,
+			'result' => [ 'receipt' => $receipt, 'receipt_sha256' => $receiptHash, 'stream' => 'stdout', 'offset' => 0,
+				'next_offset' => 3, 'complete' => true, 'encoding' => 'base64', 'data' => 'YWJj' ] ] ],
+	];
+	foreach ( $cases as $operation => [ $args, $answer ] ) {
+		$fixture = $answer;
+		$call = static fn ( array $input ): array => $message( 'tools/call', [
+			'name' => PYTHON_TOOLS[$operation], 'arguments' => $input ] );
+		$token = $sign( [ 'scope' => SCOPE . ' ' . PYTHON_SCOPES[$operation] ] );
+		$calls = [];
+		check( $send( $enabled, null, $call( $args ) )->getStatusCode() === 401 &&
+			$send( $enabled, $read, $call( $args ) )->getStatusCode() === 403 &&
+			$send( $enabled, $sign( [ 'scope' => PYTHON_SCOPES[$operation] ] ), $call( $args ) )->getStatusCode() === 403,
+			'Python requires original identity and both scopes ' . $operation );
+		foreach ( array_diff_key( PYTHON_SCOPES, [ $operation => true ] ) as $other ) {
+			check( $send( $enabled, $sign( [ 'scope' => SCOPE . ' ' . $other ] ), $call( $args ) )->getStatusCode() === 403,
+				'Python rejects another operation scope' );
+		}
+		$send( $enabled, $token, $call( $args + [ 'token' => 'caller-supplied' ] ) );
+		$send( $enabled, $token, $call( $args + [ 'path' => '/not-allowed' ] ) );
+		check( $calls === [], 'Python rejects extra inputs before exchange' );
+		$response = $send( $enabled, $token, $call( $args ) );
+		$body = (string)$response->getBody();
+		$returned = json_decode( $body, true, flags: JSON_THROW_ON_ERROR )['result']['structuredContent'] ?? null;
+		check( $returned === $answer && count( $calls ) === 1 && $calls[0] === [ $path,
+			[ 'schema' => 1, 'operation' => $operation, 'token' => $token ] +
+				pythonParameters( $operation, $args, $config->subjectSha256, time() ) ] &&
+			!str_contains( $body, $token ) && !str_contains( $body, $path ), 'Python one exact exchange and bounded reply ' . $operation );
+		$fixture['result']['secret'] = 'never-emit';
+		$body = (string)$send( $enabled, $token, $call( $args ) )->getBody();
+		check( json_decode( $body, true )['result']['structuredContent'] === pythonUnknown( $operation ) &&
+			!str_contains( $body, 'never-emit' ) && count( $calls ) === 2, 'Python rejects malformed response without retry' );
+	}
+	$fixture = $cases['python.submit'][1];
+	$calls = [];
+	$bad = $submit;
+	$bad['manifest']['principal_sha256'] = $config->subjectSha256;
+	$token = $sign( [ 'scope' => SCOPE . ' ' . PYTHON_SCOPES['python.submit'] ] );
+	$send( $enabled, $token, $message( 'tools/call', [ 'name' => PYTHON_TOOLS['python.submit'], 'arguments' => $bad ] ) );
+	check( $calls === [], 'Python rejects caller-selected principal' );
+	$bad = $submit;
+	$bad['manifest']['input']['sha256'] = $sha;
+	check( pythonParameters( 'python.submit', $bad, $config->subjectSha256, $now ) === null, 'Python rejects input digest mismatch' );
+	$badReceipt = $cases['python.result.read'][1]['result'];
+	$badReceipt['data'] = 'YXp6';
+	check( !pythonResultValid( $badReceipt, $result, $config->subjectSha256 ), 'Python rejects changed complete output' );
+	check( pythonParameters( 'python.dispatch', $dispatch + [ 'input' => '' ], $config->subjectSha256, $now ) === null,
+		'Python dispatch cannot change submitted bytes' );
+	check( pythonParameters( 'python.result.read', array_replace( $result, [ 'limit' => 8193 ] ), $config->subjectSha256, $now ) === null,
+		'Python read limit independently enforced' );
+	foreach ( [ '/tmp/socket.sock', '/run/../socket.sock', 'tcp://127.0.0.1:8080', $path ] as $bad ) {
+		$refused = false;
+		try {
+			new Config( $config->issuer, $config->subjectSha256, $config->client, administrationReadSocket: $path, pythonClientSocket: $bad );
+		} catch ( \RuntimeException ) { $refused = true; }
+		check( $refused, 'Python unsafe or overlapping socket refused' );
+	}
+	check( pythonExchange( '/run/example-python/no-such.sock', [] ) === null, 'Python missing local socket fails closed' );
+}
+
+checkPythonClientIntegration( $config, $validator, $sign, $status, $message );
+
 echo "MCP_SERVICE_TEST=PASS\n";
