@@ -28,8 +28,13 @@ def hex_value(value, length):
 	return type(value) is str and re.fullmatch('[a-f0-9]{'+str(length)+'}', value) is not None
 
 
-def valid_parameters(task, wiki, title):
+def valid_parameters(task, wiki, title, after=None, limit=None):
 	if type(task) is not str or task not in CATALOG or wiki not in ('fr', 'en') or type(title) is not str:
+		return False
+	if CATALOG[task].get('cursor') is True:
+		return (title == '' and type(after) is int and 0 <= after <= 4294967295
+			and type(limit) is int and 1 <= limit <= 1000)
+	if after is not None or limit is not None:
 		return False
 	if not CATALOG[task]['title']:
 		return title == ''
@@ -40,7 +45,7 @@ def valid_parameters(task, wiki, title):
 def valid_record(row):
 	return (type(row) is dict and hex_value(row.get('id'), 32) and hex_value(row.get('owner'), 64)
 		and hex_value(row.get('farm_head'), 40) and hex_value(row.get('core_head'), 40)
-		and valid_parameters(row.get('task'), row.get('wiki'), row.get('title'))
+		and valid_parameters(row.get('task'), row.get('wiki'), row.get('title'), row.get('after'), row.get('limit'))
 		and type(row.get('created')) is int and type(row.get('updated')) is int
 		and 0 < row['created'] <= row['updated'] and row.get('state') in STATES)
 
@@ -187,7 +192,7 @@ def runtime_report(wiki):
 
 
 def command_for(farm, job):
-	if not valid_parameters(job['task'], job['wiki'], job['title']):
+	if not valid_parameters(job['task'], job['wiki'], job['title'], job.get('after'), job.get('limit')):
 		raise ValueError('invalid job arguments')
 	entry = CATALOG[job['task']]
 	# Python diagnostics are release-local code, not a path or interpreter
@@ -213,6 +218,25 @@ def command_for(farm, job):
 		raise PermissionError('reviewed script differs')
 	if job['task'] == 'python_runtime':
 		return ['/usr/bin/python3', '-I', '-B', str(script), '--python-runtime', job['wiki']]
+	# The census calls autoloaded rewrite and target-verification code.
+	# Refuse a changed implementation even if its CLI entry point is unchanged.
+	for relative, expected in entry.get('dependencies', {}).items():
+		dependency = farm / relative
+		if (dependency.resolve(strict=True) != dependency or not dependency.is_file()
+				or dependency.stat().st_size > 65536):
+			raise PermissionError('reviewed dependency path differs')
+		payload = dependency.read_bytes()
+		digest = hashlib.sha1(b'blob '+str(len(payload)).encode('ascii')+b'\0'+payload,
+			usedforsecurity=False).hexdigest()
+		approved_dependency = {expected}
+		if job['task'] == 'redundant_title_census':
+			# Exact #483 successor: audit mode and CLI stay read-only.
+			# Only this separately reviewed existing dependency may differ.
+			successor = entry.get('dependency_successors', {}).get(relative)
+			if successor is not None:
+				approved_dependency.add(successor)
+		if digest not in approved_dependency:
+			raise PermissionError('reviewed dependency differs')
 	argv = ['/usr/bin/php', str(script), '--wiki', job['wiki']]
 	match job['task']:
 		case 'cache_queue_summary':
@@ -223,6 +247,9 @@ def command_for(farm, job):
 			argv += ['--page', job['title']]
 		case 'retired_smw_inventory':
 			argv += ['--language', job['wiki']]
+		case 'redundant_title_census':
+			argv += ['--expected-wiki', job['wiki']+'wikidebates', '--summary-only',
+				'--after', str(job['after']), '--limit', str(job['limit'])]
 		case _:
 			raise ValueError('unimplemented task')
 	return argv
@@ -359,7 +386,55 @@ def coverage_fields(raw, wiki):
 	return out
 
 
-def result_fields(task, raw, wiki):
+def census_fields(raw, wiki, job):
+	"""Verify the bounded cursor receipt, then expose only scalar counts."""
+	if (job is None or not valid_parameters('redundant_title_census', wiki, job.get('title'),
+			job.get('after'), job.get('limit')) or raw.get('type') != 'summary'
+			or raw.get('wiki') != wiki+'wikidebates' or raw.get('read_only') is not True
+			or raw.get('authorization') is not False):
+		raise ValueError('wrong census report')
+	def count(values, key, upper=2**63-1):
+		v = values.get(key)
+		if type(v) is not int or not 0 <= v <= upper:
+			raise ValueError('invalid census count')
+		return v
+	start = count(raw, 'start_after', 4294967295)
+	after = count(raw, 'after', 4294967295)
+	limit = count(raw, 'limit', 1000)
+	scanned = count(raw, 'scanned', limit)
+	eligible = count(raw, 'eligible', scanned)
+	removals = count(raw, 'candidate_removals')
+	saved = count(raw, 'saved')
+	skipped = count(raw, 'skipped')
+	if (start != job['after'] or limit != job['limit'] or after < start
+			or after-start < scanned or (scanned == 0 and after != start)
+			or raw.get('end_reached') is not (scanned < limit)
+			or saved or skipped or removals < eligible or (eligible == 0 and removals)):
+		raise ValueError('inconsistent census boundary')
+	audit = raw.get('audit')
+	if type(audit) is not dict:
+		raise ValueError('missing census audit')
+	roots = audit.get('roots')
+	if roots == []:
+		roots = {}
+	names = ('inspected', 'outside', 'unparsed', 'ambiguous')
+	if type(roots) is not dict or set(roots)-set(names):
+		raise ValueError('invalid census root classification')
+	root_counts = {name: count(roots, name, scanned) if name in roots else 0 for name in names}
+	unavailable = count(audit, 'unavailable', scanned)
+	if sum(root_counts.values()) + unavailable != scanned or eligible > root_counts['inspected']:
+		raise ValueError('incomplete census classification')
+	values = {key: raw[key] for key in ('start_after','after','limit','scanned','eligible',
+		'candidate_removals','saved','skipped','end_reached','read_only','authorization')}
+	values.update({'roots_'+name: value for name,value in root_counts.items()})
+	values['unavailable'] = unavailable
+	for source, dest in [('ambiguousFields','ambiguous_fields'),('ambiguousRelations','ambiguous_relations'),
+			('unverifiedEqual','unverified_equal'),('distinctOrAbsent','distinct_or_absent')]:
+		values[dest] = count(audit, source)
+	return values
+
+
+def result_fields(task, raw, wiki, job=None):
 	if type(raw) is not dict:
 		raise ValueError('invalid result')
 	values = dict(raw)
@@ -374,6 +449,8 @@ def result_fields(task, raw, wiki):
 	elif task == 'cache_queue_summary':
 		if raw.get('wiki') != wiki+'wikidebates' or raw.get('mode') != 'summary':
 			raise ValueError('wrong cache report')
+	elif task == 'redundant_title_census':
+		values = census_fields(raw, wiki, job)
 	elif task == 'cache_coverage':
 		values = coverage_fields(raw, wiki)
 	elif task == 'parent_navigation':
@@ -442,7 +519,7 @@ def run_one(directory, farm, heads, bounded, current_heads, fd, still_current):
 		else:
 			argv = command_for(farm, job)
 			raw = json.loads(bounded(argv, 25, fd))
-			result = result_fields(job['task'], raw, job['wiki'])
+			result = result_fields(job['task'], raw, job['wiki'], job)
 			state = 'succeeded' if current_heads(fd) == heads and still_current() else 'deployment_changed'
 	except (OSError, ValueError, RuntimeError, OverflowError, subprocess.SubprocessError):
 		# Never return stderr, exception text or arbitrary command output.

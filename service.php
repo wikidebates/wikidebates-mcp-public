@@ -828,8 +828,8 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
 		)
 		->addTool(
-			handler: static fn ( string $task, string $wiki, string $title = '' ): array =>
-				submitJob( $config, $task, $wiki, $title, $diagnostics ),
+			handler: static fn ( string $task, string $wiki, string $title = '', mixed $after = null, mixed $limit = null ): array =>
+				submitJob( $config, $task, $wiki, $title, $diagnostics, after: $after, limit: $limit ),
 			name: 'wikidebates_submit',
 			description: 'Queue an approved read-only CLI diagnostic. Call discover for maintenance_tasks. Writes only the private request queue, never wiki data. Returns a job ID; poll process later.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false ),
@@ -837,6 +837,8 @@ function serve(
 				'task' => [ 'type' => 'string', 'minLength' => 1, 'maxLength' => 80 ],
 				'wiki' => [ 'type' => 'string', 'enum' => [ 'fr', 'en' ] ],
 				'title' => [ 'type' => 'string', 'maxLength' => 255, 'default' => '' ],
+				'after' => [ 'type' => 'integer', 'minimum' => 0, 'maximum' => 4294967295, 'description' => 'Only for redundant_title_census: required page-ID cursor.' ],
+				'limit' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'description' => 'Only for redundant_title_census: required maximum page count.' ],
 			], 'required' => [ 'task', 'wiki' ], 'additionalProperties' => false ],
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
 		)

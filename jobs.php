@@ -31,13 +31,26 @@ function discoverJobs(): array {
 		$tasks[] = [ 'task' => $id, 'description' => $entry['description'], 'wikis' => [ 'fr', 'en' ],
 			'title_required' => $entry['title'], 'wiki_mutation' => false,
 			'execution' => $id === 'python_runtime' ? 'queued_python' : 'queued_cli' ];
+		if ( ( $entry['cursor'] ?? false ) === true ) {
+			$tasks[array_key_last( $tasks )]['parameters'] = [
+				'after' => [ 'type' => 'integer', 'minimum' => 0, 'maximum' => 4294967295, 'required' => true ],
+				'limit' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'required' => true ],
+			];
+		}
 	}
 	return $tasks;
 }
 
-function jobParametersValid( string $task, string $wiki, string $title ): bool {
+function jobParametersValid( string $task, string $wiki, string $title, mixed $after = null, mixed $limit = null ): bool {
 	$entry = jobCatalog()[$task] ?? null;
-	return $entry !== null && in_array( $wiki, [ 'fr', 'en' ], true ) &&
+	if ( $entry === null || !in_array( $wiki, [ 'fr', 'en' ], true ) ) {
+		return false;
+	}
+	if ( ( $entry['cursor'] ?? false ) === true ) {
+		return $title === '' && is_int( $after ) && $after >= 0 && $after <= 4294967295 &&
+			is_int( $limit ) && $limit >= 1 && $limit <= 1000;
+	}
+	return $after === null && $limit === null &&
 		( $entry['title'] ?
 			$title !== '' && strlen( $title ) <= 255 && trim( $title ) === $title &&
 			!str_starts_with( $title, '-' ) && preg_match( '//u', $title ) === 1 &&
@@ -73,7 +86,7 @@ function jobRecordValid( mixed $row ): bool {
 	return is_array( $row ) && jobHex( $row['id'] ?? null, 32 ) && jobHex( $row['owner'] ?? null, 64 ) &&
 		jobHex( $row['farm_head'] ?? null, 40 ) && jobHex( $row['core_head'] ?? null, 40 ) &&
 		is_string( $row['task'] ?? null ) && is_string( $row['wiki'] ?? null ) && is_string( $row['title'] ?? null ) &&
-		jobParametersValid( $row['task'], $row['wiki'], $row['title'] ) &&
+		jobParametersValid( $row['task'], $row['wiki'], $row['title'], $row['after'] ?? null, $row['limit'] ?? null ) &&
 		is_int( $row['created'] ?? null ) && is_int( $row['updated'] ?? null ) &&
 		$row['created'] > 0 && $row['updated'] >= $row['created'] &&
 		in_array( $row['state'] ?? null, [ 'queued', 'running', 'succeeded', 'failed', 'cancelled', 'expired', 'interrupted', 'deployment_changed' ], true );
@@ -158,21 +171,21 @@ function publicJob( array $row ): array {
 		'farm_head' => $row['farm_head'], 'core_head' => $row['core_head'], 'wiki_mutation' => false,
 		'result' => $row['state'] === 'succeeded' ? jobResult( $row['task'], $row['result'] ?? null ) : null,
 		'note' => 'A completed diagnostic is an observation at execution time, not a current authorization or coverage proof.',
-	];
+	] + ( $row['task'] === 'redundant_title_census' ? [ 'after' => $row['after'], 'limit' => $row['limit'] ] : [] );
 }
 
 function submitJob( Config $config, string $task, string $wiki, string $title, Closure $diagnostics,
-	string $directory = JOB_DIRECTORY, ?int $clock = null
+	string $directory = JOB_DIRECTORY, ?int $clock = null, mixed $after = null, mixed $limit = null
 ): array {
 	try {
-		if ( !jobParametersValid( $task, $wiki, $title ) ) { return [ 'status' => 'invalid_request' ]; }
+		if ( !jobParametersValid( $task, $wiki, $title, $after, $limit ) ) { return [ 'status' => 'invalid_request' ]; }
 		$heads = $diagnostics();
 		if ( !jobHex( $heads['farm_head'] ?? null, 40 ) || !jobHex( $heads['core_head'] ?? null, 40 ) ) {
 			return [ 'status' => 'unavailable' ];
 		}
 		$now = $clock ?? time();
 		$owner = jobOwner( $config );
-		return withJobStore( $directory, static function ( array $rows ) use ( $task, $wiki, $title, $now, $owner, $heads ): array {
+		return withJobStore( $directory, static function ( array $rows ) use ( $task, $wiki, $title, $after, $limit, $now, $owner, $heads ): array {
 			$rows = array_values( array_filter( $rows, static fn ( array $row ): bool =>
 				in_array( $row['state'], [ 'queued', 'running' ], true ) || $row['updated'] >= $now - JOB_RETENTION ) );
 			$pending = 0;
@@ -180,7 +193,8 @@ function submitJob( Config $config, string $task, string $wiki, string $title, C
 				if ( in_array( $row['state'], [ 'queued', 'running' ], true ) ) {
 					$pending++;
 					if ( $row['owner'] === $owner && $row['task'] === $task && $row['wiki'] === $wiki &&
-						$row['title'] === $title && $row['farm_head'] === $heads['farm_head'] &&
+						$row['title'] === $title && ( $row['after'] ?? null ) === $after &&
+						( $row['limit'] ?? null ) === $limit && $row['farm_head'] === $heads['farm_head'] &&
 						$row['core_head'] === $heads['core_head'] ) {
 						return [ $rows, [ 'status' => 'accepted', 'deduplicated' => true, 'job' => publicJob( $row ) ] ];
 					}
@@ -192,7 +206,8 @@ function submitJob( Config $config, string $task, string $wiki, string $title, C
 			$row = [ 'id' => bin2hex( random_bytes( 16 ) ), 'owner' => $owner, 'task' => $task,
 				'wiki' => $wiki, 'title' => $title, 'created' => $now, 'updated' => $now,
 				'farm_head' => $heads['farm_head'], 'core_head' => $heads['core_head'],
-				'state' => 'queued', 'result' => null ];
+				'state' => 'queued', 'result' => null ] +
+				( $task === 'redundant_title_census' ? [ 'after' => $after, 'limit' => $limit ] : [] );
 			$rows[] = $row;
 			return [ $rows, [ 'status' => 'accepted', 'deduplicated' => false, 'job' => publicJob( $row ) ] ];
 		} );

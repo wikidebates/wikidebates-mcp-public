@@ -255,6 +255,151 @@ class JobsTests(unittest.TestCase):
 			with self.assertRaises(PermissionError):
 				worker.command_for(farm,job)
 
+	def census_submit(self, after=0, limit=100, task='redundant_title_census', title='', wiki='fr'):
+		return self.php('echo json_encode(\\Wikidebates\\Mcp\\submitJob($c,$argv[3],$argv[4],$argv[5],$h,$d,after:json_decode($argv[6]),limit:json_decode($argv[7])));',
+			task, wiki, title, json.dumps(after), json.dumps(limit))
+
+	def test_census_parameters_and_legacy_queue(self):
+		for after, limit in [(-1,100),(4294967296,100),(True,100),('0',100),(0,0),(0,1001),(0,True),(0,'1'),(None,1),(0,None)]:
+			self.assertEqual(self.census_submit(after,limit)['status'],'invalid_request')
+			self.assertFalse(worker.valid_parameters('redundant_title_census','fr','',after,limit))
+		self.assertEqual(self.census_submit(task='cache_queue_summary')['status'],'invalid_request')
+		self.assertEqual(self.census_submit(title='--write')['status'],'invalid_request')
+		self.assertEqual(self.census_submit(wiki='de')['status'],'invalid_request')
+		old = self.submit()['job']
+		first = self.census_submit()['job']
+		self.assertEqual(self.census_submit()['job']['id'],first['id'])
+		next_job = self.census_submit(100,50)['job']
+		self.assertNotEqual(first['id'],next_job['id'])
+		self.assertEqual((next_job['after'],next_job['limit']),(100,50))
+		self.assertNotIn('after',old)
+		with worker.locked_store(self.directory) as rows:
+			self.assertNotIn('after',rows[0])
+			self.assertTrue(all(worker.valid_record(row) for row in rows))
+			self.assertFalse(worker.valid_record(dict(rows[0],after=0,limit=1)))
+		# Claims are ordered by (created, id), not insertion order. Several
+		# submissions in one second have random IDs and no FIFO guarantee.
+		now = int(time.time())
+		for expected in sorted((old, first, next_job), key=lambda job: (job['created_at'], job['id'])):
+			claim = worker.claim(self.directory,self.heads,now)
+			self.assertIsNotNone(claim)
+			self.assertEqual(claim['id'],expected['id'])
+			if expected['task'] == 'redundant_title_census':
+				self.assertEqual((claim['after'],claim['limit']),(expected['after'],expected['limit']))
+			else:
+				self.assertNotIn('after',claim)
+				self.assertNotIn('limit',claim)
+			# This ordering fixture does not execute a diagnostic.
+			worker.finish(self.directory,claim,'failed',None,now)
+			public = self.status(claim['id'])['job']
+			self.assertEqual(public['state'],'failed')
+			self.assertEqual(public.get('after'),expected.get('after'))
+			self.assertEqual(public.get('limit'),expected.get('limit'))
+			self.assertFalse(public['wiki_mutation'])
+		self.assertIsNone(worker.claim(self.directory,self.heads,now))
+
+	def test_census_command_and_dependency_pins(self):
+		import hashlib
+		from unittest.mock import patch
+		farm = Path(self.tmp.name)/'farm'
+		entry = worker.CATALOG['redundant_title_census']
+		def fixture(relative):
+			path = farm/relative
+			path.parent.mkdir(parents=True,exist_ok=True)
+			body = b'<?php /* synthetic reviewed fixture */'
+			path.write_bytes(body)
+			return path, hashlib.sha1(b'blob '+str(len(body)).encode()+b'\0'+body,usedforsecurity=False).hexdigest()
+		script, digest = fixture(entry['script'])
+		paths = [fixture(relative) for relative in entry['dependencies']]
+		dependencies = {str(path.relative_to(farm)): value for path,value in paths}
+		job = {'task':'redundant_title_census','wiki':'en','title':'','after':23,'limit':17}
+		with self.assertRaises(PermissionError):
+			worker.command_for(farm,job)
+		with patch.dict(entry,{'blob':digest,'dependencies':dependencies,'dependency_successors':{}}):
+			self.assertEqual(worker.command_for(farm,job),
+				['/usr/bin/php',str(script),'--wiki','en','--expected-wiki','enwikidebates',
+					'--summary-only','--after','23','--limit','17'])
+			with self.assertRaises(ValueError):
+				worker.command_for(farm,dict(job,after='--write'))
+			paths[0][0].write_text('changed implementation')
+			with self.assertRaises(PermissionError):
+				worker.command_for(farm,job)
+
+
+	def test_census_reviewed_writer_successor(self):
+		import hashlib
+		from unittest.mock import patch
+		farm = Path(self.tmp.name)/'farm'
+		entry = worker.CATALOG['redundant_title_census']
+		relative = 'extensions/Wikidebates/src/ArgumentTargetMaintenance.php'
+		self.assertEqual(entry['dependency_successors'], {
+			relative:'98ce0c5b6fd6d8c35072032bb602a5718a04dd0b'})
+		def put(name, body):
+			path = farm/name
+			path.parent.mkdir(parents=True,exist_ok=True)
+			path.write_bytes(body)
+			return hashlib.sha1(b'blob '+str(len(body)).encode()+b'\0'+body,usedforsecurity=False).hexdigest()
+		script = put(entry['script'],b'<?php /* audit fixture */')
+		old = b'<?php /* old dependency */'
+		new = b'<?php /* reviewed successor */'
+		dependencies = {name:put(name,old) for name in entry['dependencies']}
+		new_digest = put(relative,new)
+		put(relative,old)
+		with patch.dict(entry,{'blob':script,'dependencies':dependencies,
+				'dependency_successors':{relative:new_digest}}):
+			for wiki in ('fr','en'):
+				job = {'task':'redundant_title_census','wiki':wiki,'title':'','after':0,'limit':1}
+				expected = ['/usr/bin/php',str(farm/entry['script']),'--wiki',wiki,
+					'--expected-wiki',wiki+'wikidebates','--summary-only','--after','0','--limit','1']
+				put(relative,old)
+				self.assertEqual(worker.command_for(farm,job),expected)
+				put(relative,new)
+				self.assertEqual(worker.command_for(farm,job),expected)
+				put(relative,b'<?php /* unreviewed */')
+				with self.assertRaises(PermissionError):
+					worker.command_for(farm,job)
+				put(relative,new)
+				other = next(name for name in dependencies if name != relative)
+				put(other,new)
+				with self.assertRaises(PermissionError):
+					worker.command_for(farm,job)
+				put(other,old)
+
+	def test_census_receipt_projection(self):
+		from copy import deepcopy
+		job = {'task':'redundant_title_census','wiki':'fr','title':'','after':100,'limit':5}
+		raw = {'type':'summary','wiki':'frwikidebates','read_only':True,'authorization':False,
+			'start_after':100,'after':109,'limit':5,'scanned':5,'eligible':1,
+			'candidate_removals':2,'saved':0,'skipped':0,'end_reached':False,
+			'audit':{'unavailable':1,'roots':{'inspected':2,'outside':1,'unparsed':1},
+				'ambiguousFields':0,'ambiguousRelations':1,'unverifiedEqual':2,'distinctOrAbsent':3},
+			'private':'never-return'}
+		project = lambda value: worker.result_fields('redundant_title_census',value,'fr',job)
+		result = project(raw)
+		self.assertEqual((result['candidate_removals'],result['after'],result['roots_ambiguous']),(2,109,0))
+		self.assertNotIn('never-return',json.dumps(result))
+		for key, bad in [('wiki','enwikidebates'),('authorization',True),('read_only',False),
+				('start_after',99),('after',103),('limit',6),('scanned',6),('scanned',True),
+				('saved',1),('skipped',1),('eligible',3),('candidate_removals',0),('end_reached',True)]:
+			with self.subTest(key=key):
+				with self.assertRaises(ValueError):
+					project(dict(raw,**{key:bad}))
+		for change in [{'roots':{'inspected':3,'outside':1,'unknown':1}}, {'unavailable':0}, {'ambiguousFields':-1}]:
+			bad = deepcopy(raw)
+			bad['audit'].update(change)
+			with self.assertRaises(ValueError):
+				project(bad)
+		empty = dict(raw,after=100,scanned=0,eligible=0,candidate_removals=0,end_reached=True,
+			audit={'unavailable':0,'roots':[],'ambiguousFields':0,'ambiguousRelations':0,
+				'unverifiedEqual':0,'distinctOrAbsent':0})
+		self.assertTrue(project(empty)['end_reached'])
+		j = self.census_submit(100,5)['job']
+		claim = worker.claim(self.directory,self.heads,int(time.time()))
+		worker.finish(self.directory,claim,'succeeded',result,int(time.time()))
+		public = self.status(j['id'])['job']
+		self.assertEqual(public['result'],result)
+		self.assertFalse(public['wiki_mutation'])
+
 	def test_unsafe_store(self):
 		path = self.directory/'queue.json'
 		path.chmod(0o644)

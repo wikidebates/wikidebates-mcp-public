@@ -825,8 +825,28 @@ check( $invalidJob->getStatusCode() === 200 && str_contains( (string)$invalidJob
 $badProcess = $message( 'tools/call', [ 'name' => 'wikidebates_process', 'arguments' => [ 'action' => 'status', 'id' => '../config.php' ] ] );
 check( $send( $sign( [ 'sub' => 'auth0|other' ] ), $badProcess, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'wrong principal cannot query jobs' );
 check( str_contains( (string)$send( $sign(), $badProcess, '/mcp', 'POST', $headers )->getBody(), 'invalid_request' ), 'invalid process ID rejected through SDK' );
-check( count( discoverJobs() ) === 6 && !str_contains( json_encode( discoverJobs() ), 'maintenance/' ) &&
+check( count( discoverJobs() ) === 7 && !str_contains( json_encode( discoverJobs() ), 'maintenance/' ) &&
 	!str_contains( json_encode( discoverJobs() ), 'maintenance_jobs.py' ), 'maintenance catalog lists capabilities not executable paths' );
+$censusEntry = array_column( discoverJobs(), null, 'task' )['redundant_title_census'];
+check( $censusEntry['wiki_mutation'] === false && $censusEntry['title_required'] === false &&
+	$censusEntry['parameters']['after']['maximum'] === 4294967295 &&
+	$censusEntry['parameters']['limit']['maximum'] === 1000, 'Census advertises only bounded numeric parameters' );
+check( \Wikidebates\Mcp\jobParametersValid( 'redundant_title_census', 'fr', '', 0, 1000 ) &&
+	!\Wikidebates\Mcp\jobParametersValid( 'redundant_title_census', 'fr', '', '0', 1000 ) &&
+	!\Wikidebates\Mcp\jobParametersValid( 'redundant_title_census', 'fr', '', 0, 1001 ) &&
+	!\Wikidebates\Mcp\jobParametersValid( 'python_runtime', 'fr', '', 0, 1 ) &&
+	!\Wikidebates\Mcp\jobParametersValid( 'cache_queue_summary', 'fr', '', 0, 1 ), 'Census bounds and non-census isolation' );
+foreach ( [
+	[ 'task' => 'redundant_title_census', 'wiki' => 'fr' ],
+	[ 'task' => 'redundant_title_census', 'wiki' => 'fr', 'after' => 0 ],
+	[ 'task' => 'python_runtime', 'wiki' => 'en', 'after' => 0, 'limit' => 1 ],
+	[ 'task' => 'redundant_title_census', 'wiki' => 'fr', 'title' => '--write', 'after' => 0, 'limit' => 1 ],
+] as $badCensusArgs ) {
+	$badCensus = $message( 'tools/call', [ 'name' => 'wikidebates_submit', 'arguments' => $badCensusArgs ] );
+	$badCensusResponse = $send( $sign(), $badCensus, '/mcp', 'POST', $headers );
+	check( $badCensusResponse->getStatusCode() === 200 &&
+		str_contains( (string)$badCensusResponse->getBody(), 'invalid_request' ), 'SDK refuses invalid census or mixed task parameters' );
+}
 $pythonTask = array_column( discoverJobs(), null, 'task' )['python_runtime'];
 check( $pythonTask['execution'] === 'queued_python' && $pythonTask['wiki_mutation'] === false &&
 	$pythonTask['title_required'] === false, 'fixed Python runtime capability' );
