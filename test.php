@@ -1795,6 +1795,13 @@ function checkPythonClientIntegration( Config $config, $validator, Closure $sign
 	}
 	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
 	check( $meta['scopes_supported'] === array_merge( [ SCOPE ], array_values( PYTHON_SCOPES ) ), 'Python metadata scopes' );
+	$installation = $message( 'tools/call', [ 'name' => 'wikidebates_installation_status', 'arguments' => new \stdClass() ] );
+	$plain = json_decode( (string)$send( $config, $read, $installation )->getBody(), true )['result']['structuredContent']['authorization'];
+	$scoped = $sign( [ 'scope' => SCOPE . ' ' . PYTHON_SCOPES['python.submit'] ] );
+	$actual = json_decode( (string)$send( $enabled, $scoped, $installation )->getBody(), true )['result']['structuredContent']['authorization'];
+	check( $actual === $plain + [ 'python_client_enabled' => true, 'python_submit_granted' => true,
+		'python_dispatch_granted' => false, 'python_result_read_granted' => false ],
+		'Python opt-in capability fields preserve legacy disabled response' );
 	check( requestBodyLimit( $config ) === MAX_BODY && requestBodyLimit( $enabled ) === PYTHON_HTTP_LIMIT &&
 		requestBodyLimit( new Config( $config->issuer, $config->subjectSha256, $config->client, wikidebiaEnabled: true,
 			pythonClientSocket: $path ) ) === 1048576, 'existing body limits preserved unless opted in' );

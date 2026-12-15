@@ -681,13 +681,14 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 		'administration_read_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( ADMIN_READ_SCOPE ) === true,
 		'github_workflow_dispatch_enabled' => $config->githubRepositoryCreationEnabled && $config->githubWorkflowDispatchTargets !== [],
 		'github_workflow_dispatch_granted' => $token?->hasScope( WorkflowDispatchPolicy::SCOPE ) === true,
-		'python_client_enabled' => $config->pythonClientSocket !== '',
+		'wikidebia_enabled' => $config->wikidebiaEnabled,
+		'wikidebia_granted' => $token?->hasScope( WDIA_SCOPE ) === true,
+	] + ( $config->pythonClientSocket !== '' ? [
+		'python_client_enabled' => true,
 		'python_submit_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.submit'] ) === true,
 		'python_dispatch_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.dispatch'] ) === true,
 		'python_result_read_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.result.read'] ) === true,
-		'wikidebia_enabled' => $config->wikidebiaEnabled,
-		'wikidebia_granted' => $token?->hasScope( WDIA_SCOPE ) === true,
-	];
+	] : [] );
 }
 
 /** Optional, non-mutating OAuth step-up from the already authenticated discovery tool.
