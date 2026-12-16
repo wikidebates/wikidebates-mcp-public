@@ -2,6 +2,10 @@
 
 Portable PHP 8.4 service components and synthetic test suite for the Wikidebates MediaWiki 1.43 integration. This is a source candidate, not an installed service or a public administration endpoint.
 
+## Dependency evolution
+
+Composer constraints describe compatible version ranges, not a permanent allowlist of individual releases. The committed lock records the exact versions and source references for one tested release. Daily Dependabot Composer proposals update that lock; compatible patches/minors are grouped, SDK patches are separate because it is pre-1.0, and larger changes can be proposed separately. Every proposal still needs the regular protected CI including locked install, dependency audit and full tests. No production `composer update` and no automatically granted host permission. Changed dependencies must take the audited locked-install route, rather than reuse an old vendor directory; a source-only rehearsal with unchanged dependencies may still reuse vendor. The public source owns Composer update proposals to avoid duplicate independent update campaigns in the private assembly.
+
 ## Separation of code and deployment
 
 This repository is an independent, sanitized source distribution. It does not contain the production installation profile, identity configuration, credentials, operational records, site-specific provisioning scripts or deployment credentials. The operator owns those separately. No production deployment is triggered by this repository's CI.

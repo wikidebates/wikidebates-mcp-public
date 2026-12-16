@@ -9,3 +9,27 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  # The public source owns Composer changes. Do not update vendor on production.
+  - package-ecosystem: composer
+    directory: /
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 3
+    versioning-strategy: increase-if-necessary
+    allow:
+      - dependency-type: production
+    groups:
+      compatible-production:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "mcp/sdk"
+        update-types:
+          - minor
+          - patch
+      sdk-patches:
+        patterns:
+          - "mcp/sdk"
+        update-types:
+          - patch
