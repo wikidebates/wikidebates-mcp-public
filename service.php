@@ -1164,6 +1164,8 @@ function deploymentReceipt( string $directory = InstallationProfile::DEPLOY_REQU
 }
 
 function installationStatus(): array {
+	$receipt = deploymentReceipt();
+	$pending = pendingDeploymentState();
 	$source = @file_get_contents( FARM . '/includes/Defines.php', false, null, 0, 262144 );
 	$version = is_string( $source ) &&
 		preg_match( '/define\s*\(\s*[\x27\x22]MW_VERSION[\x27\x22]\s*,\s*[\x27\x22](1\.43\.[0-9]+)[\x27\x22]/', $source, $match )
@@ -1174,6 +1176,8 @@ function installationStatus(): array {
 		'farm_head' => revision( FARM ),
 		'core_head' => revision( FARM . '/extensions/Wikidebates' ),
 		'read_only' => true,
-		'deployment' => deploymentReceipt(),
+		'deployment' => $receipt,
+		'deployment_context' => [ 'pending' => $pending,
+			'receipt_relation' => deploymentReceiptRelation( $receipt, $pending ) ],
 	];
 }

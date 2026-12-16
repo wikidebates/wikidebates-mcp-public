@@ -335,16 +335,41 @@ function deploymentReconciliation( string $directory, array $receipt, string $lo
 		'observed' => $pins, 'deployment_authorized' => false ];
 }
 
+/**
+ * Relate the last mailbox receipt to the observed updater pointer by target only.
+ * The pointer has no mailbox request identity: even equal targets cannot prove
+ * that the recorded receipt describes the current attempt.
+ */
+function deploymentReceiptRelation( ?array $receipt, array $pending ): string {
+	if ( $receipt === null ) {
+		return 'receipt_unavailable';
+	}
+	if ( ( $pending['status'] ?? null ) === 'not_observed' ) {
+		return 'pending_not_observed';
+	}
+	if ( ( $pending['status'] ?? null ) !== 'observed' ||
+		!jobHex( $pending['target_farm'] ?? null, 40 ) ) {
+		return 'pending_unavailable';
+	}
+	if ( !jobHex( $receipt['target_farm'] ?? null, 40 ) ) {
+		return 'receipt_target_unavailable';
+	}
+	return $pending['target_farm'] === $receipt['target_farm']
+		? 'same_target_attempt_unverified' : 'different_target';
+}
+
 /** Fixed private worker directory, terminal receipt only, bounded read, no caller-controlled filename. */
 function deploymentDiagnostics( string $directory = InstallationProfile::DEPLOY_REQUEST_DIRECTORY,
 	string $updateDirectory = InstallationProfile::UPDATE_DIRECTORY
 ): array {
 	$pending = pendingDeploymentState( $updateDirectory );
 	$receipt = deploymentReceipt( $directory );
+	$relation = deploymentReceiptRelation( $receipt, $pending );
 	if ( $receipt === null ) {
-		return [ 'status' => 'unavailable', 'pending' => $pending ];
+		return [ 'status' => 'unavailable', 'pending' => $pending, 'receipt_relation' => $relation ];
 	}
-	$result = [ 'receipt' => $receipt, 'log_status' => 'unavailable', 'pending' => $pending ];
+	$result = [ 'receipt' => $receipt, 'log_status' => 'unavailable', 'pending' => $pending,
+		'receipt_relation' => $relation, 'log_scope' => 'mailbox_receipt_only' ];
 	if ( !in_array( $receipt['state'], [ 'blocked', 'succeeded' ], true ) ) {
 		return [ 'status' => 'observed' ] + $result;
 	}

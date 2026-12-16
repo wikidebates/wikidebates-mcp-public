@@ -1441,6 +1441,33 @@ try {
 		$diagnostic['log']['markers']['preparation_complete'] &&
 		!$diagnostic['log']['markers']['deployment_complete'] &&
 		!str_contains( json_encode( $diagnostic ), 'never-emit' ), 'project terminal log without private text' );
+	check( $diagnostic['receipt_relation'] === 'pending_not_observed' &&
+		$diagnostic['log_scope'] === 'mailbox_receipt_only', 'terminal log is scoped to the mailbox receipt' );
+	$writePending( $reviewed );
+	$diagSame = deploymentDiagnostics( $receiptDir, $receiptDir );
+	check( $diagSame['receipt_relation'] === 'same_target_attempt_unverified' &&
+		$diagSame['receipt']['state'] === 'blocked', 'same target does not identify a pending attempt' );
+	$other = str_repeat( 'f', 40 );
+	$writePending( array_replace( $reviewed, [ 'folder' => $a . '-' . $other ] ) );
+	$diagOther = deploymentDiagnostics( $receiptDir, $receiptDir );
+	check( $diagOther['receipt_relation'] === 'different_target' &&
+		$diagOther['pending']['target_farm'] === $other &&
+		$diagOther['receipt']['target_farm'] === $b &&
+		$diagOther['log_scope'] === 'mailbox_receipt_only' &&
+		$diagOther['log']['stop_reason'] === 'http_acceptance',
+		'previous blocked mailbox receipt and log cannot describe a different pending target' );
+	$writePending( $reviewed + [ 'secret' => 'never-emit' ] );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['receipt_relation'] === 'pending_unavailable',
+		'invalid pointer never implies no pending attempt' );
+	$writePending( $reviewed );
+	$writeReceipt( array_replace( $row, [ 'target_farm' => null ] ) );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['receipt_relation'] === 'receipt_target_unavailable',
+		'missing receipt target cannot establish relation' );
+	unlink( $receiptFile );
+	check( deploymentDiagnostics( $receiptDir, $receiptDir )['receipt_relation'] === 'receipt_unavailable',
+		'pending without mailbox receipt remains distinct' );
+	$writeReceipt( array_replace( $row, [ 'state' => 'blocked', 'reason' => 'updater_not_complete' ] ) );
+	unlink( $pendingFile );
 	file_put_contents( $logFile, "NOT_UPDATE=AVAILABLE\nDEPLOYMENT=COMPLETE\nSTOP: unexpected private text\n" );
 	check( projectDeploymentLog( file_get_contents( $logFile ) )['stop_reason'] === 'other' &&
 		!projectDeploymentLog( file_get_contents( $logFile ) )['markers']['check_available'] &&
