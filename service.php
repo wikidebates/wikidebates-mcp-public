@@ -448,6 +448,20 @@ final class OAuthToolDescriptor extends Tool {
 	}
 }
 
+function publishedSchemaDiagnostics( Registry $registry ): array {
+	$schemas = [];
+	foreach ( $registry->getTools()->references as $tool ) {
+		$schemas[$tool->name] = $tool->jsonSerialize()['inputSchema'];
+	}
+	ksort( $schemas, SORT_STRING );
+	return [
+		'server_version' => SERVER_VERSION,
+		'service_source_sha256' => hash_file( 'sha256', __FILE__ ),
+		'registry_input_schemas_sha256' => hash( 'sha256', json_encode( $schemas, JSON_THROW_ON_ERROR ) ),
+		'submit_input_schema' => $schemas['wikidebates_submit'],
+	];
+}
+
 function mirrorOAuthToolDescriptors( Registry $registry ): void {
 	foreach ( $registry->getTools()->references as $tool ) {
 		$schemes = $tool->meta['securitySchemes'] ?? null;
@@ -803,7 +817,7 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
 		)
 		->addTool(
-			handler: static fn (): array => discoverTasks(),
+			handler: static fn (): array => discoverTasks() + [ 'published_schema' => publishedSchemaDiagnostics( $registry ) ],
 			name: 'wikidebates_discover',
 			description: 'Discover the current reviewed read-only task catalog and valid scopes. No arbitrary commands.',
 			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
