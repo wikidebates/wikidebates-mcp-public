@@ -394,6 +394,17 @@ check( $tools->getStatusCode() === 200 && str_contains( (string)$tools->getBody(
 	str_contains( (string)$tools->getBody(), 'wikidebates_submit' ) &&
 	str_contains( (string)$tools->getBody(), 'wikidebates_process' ) &&
 	str_contains( (string)$tools->getBody(), 'wikidebates_filesystem' ), 'all six MCP tools discoverable' );
+$listedTools = array_column( json_decode( (string)$tools->getBody(), true, flags: JSON_THROW_ON_ERROR )['result']['tools'], null, 'name' );
+$submitSchema = $listedTools['wikidebates_submit']['inputSchema'];
+foreach ( [ 'after' => [ 0, 4294967295 ], 'limit' => [ 1, 1000 ] ] as $parameter => [ $minimum, $maximum ] ) {
+	$property = $submitSchema['properties'][$parameter] ?? [];
+	check( ( $property['type'] ?? null ) === 'integer' &&
+		( $property['minimum'] ?? null ) === $minimum &&
+		( $property['maximum'] ?? null ) === $maximum &&
+		!in_array( $parameter, $submitSchema['required'] ?? [], true ),
+		'Published submit schema preserves optional bounded ' . $parameter );
+}
+check( ( $submitSchema['additionalProperties'] ?? null ) === false, 'Published submit schema rejects unknown properties' );
 check( $send( null, $catalog, '/mcp', 'POST', $headers )->getStatusCode() === 401, 'anonymous catalog refused' );
 check( $send( $sign( [ 'scope' => 'other' ] ), $catalog, '/mcp', 'POST', $headers )->getStatusCode() === 403, 'catalog scope enforced' );
 $discovery = $send( $sign(), $catalog, '/mcp', 'POST', $headers );
