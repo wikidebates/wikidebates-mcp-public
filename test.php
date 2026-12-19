@@ -409,6 +409,11 @@ check( $send( null, $catalog, '/mcp', 'POST', $headers )->getStatusCode() === 40
 check( $send( $sign( [ 'scope' => 'other' ] ), $catalog, '/mcp', 'POST', $headers )->getStatusCode() === 403, 'catalog scope enforced' );
 $discovery = $send( $sign(), $catalog, '/mcp', 'POST', $headers );
 check( $discovery->getStatusCode() === 200 && str_contains( (string)$discovery->getBody(), 'graph_status' ), 'catalog returned through SDK' );
+$publishedSchema = json_decode( (string)$discovery->getBody(), true, flags: JSON_THROW_ON_ERROR )['result']['structuredContent']['published_schema'];
+check( $publishedSchema['submit_input_schema'] === $submitSchema, 'Discovery reports the actual SDK submit schema' );
+check( preg_match( '/^[a-f0-9]{64}$/D', $publishedSchema['registry_input_schemas_sha256'] ) === 1 &&
+	$publishedSchema['service_source_sha256'] === hash_file( 'sha256', __DIR__ . '/service.php' ),
+	'Discovery reports bounded schema and source fingerprints' );
 $generic = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => 'wikidebates_execute', 'arguments' => $args ] );
 $genericResult = $send( $sign(), $generic( [ 'task' => 'installation' ] ), '/mcp', 'POST', $headers );
 check( $genericResult->getStatusCode() === 200 && str_contains( (string)$genericResult->getBody(), 'safe-read-only' ) && $calls === 2, 'generic read-only dispatch through SDK' );
