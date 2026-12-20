@@ -1446,7 +1446,7 @@ function incidentWindows( string $directory, int $page, int $now, bool $includeR
 		'snapshots' => $count( $record['snapshots'] ?? null ), 'scan_invalid' => $count( $record['scan_invalid'] ?? null ),
 		'scan_limited' => ( $record['scan_limited'] ?? null ) === true, 'windows' => $windows,
 		'note' => 'Archived alert/update observations only; missing or omitted wiki data is not zero traffic. No identities, full URLs, raw logs or incident IDs. Windows can overlap; coincidence is not causation. Scan diagnostics cover all ten days.' .
-			( $includeRequests ? ' Request details use at most 15 top dynamic URLs and sampled recent lines per wiki, with separate Apache top groups. Top counts exclude 418 but can include other unsuccessful responses; sample IP counts are not full-window counts. Unknown or absent details are not zero. No per-family FPM cost or verified client origin.' : '' ) ];
+			( $includeRequests ? ' Request details use at most 15 top dynamic URLs and sampled recent lines per wiki, with separate Apache top groups. Top counts exclude 418 but can include other unsuccessful responses; sample IP counts are not full-window counts. Unknown or absent details are not zero. No per-family FPM cost or verified client origin. legacy_excluded_requests (legacy name recognized_internal_excluded) is raw minus historically analysed requests, not confirmed automation. API POST sample claims are solely unverified UA labels; other_or_unknown includes missing or conflicting labels. No exemption or causal inference.' : '' ) ];
 }
 
 /** A second strict projection: no raw request, query values, IPs or hostnames. */
@@ -1502,6 +1502,33 @@ function projectIncidentRequestDetails( mixed $detail, Closure $counts ): array 
 		}
 		$safe = $counts( $row, [ 'dynamic_requests', 'top_url_requests', 'top_urls_observed',
 			'recognized_internal_excluded', 'sample_lines' ] ) + [ 'top_groups' => [], 'sample_groups' => [] ];
+		// Compatibility alias: rawTotalRequests minus totalRequests in the
+		// archived mail. This historical difference is not authenticated origin.
+		$safe['legacy_excluded_requests'] = $safe['recognized_internal_excluded'] ?? null;
+		if ( array_key_exists( 'legacy_excluded_requests', $row ) &&
+			$row['legacy_excluded_requests'] !== $safe['legacy_excluded_requests'] ) {
+			$safe['legacy_excluded_requests'] = null;
+			$result['status'] = 'partial';
+		}
+
+		// Explicitly observational, never an exemption. Older reports and
+		// reports without sampled lines do not have this breakdown.
+		$safe['api_post_sample_claims'] = null;
+		if ( isset( $row['api_post_sample_claims'] ) ) {
+			$claims = $counts( $row['api_post_sample_claims'],
+				[ 'wikidebia_claimed', 'pywikibot_claimed', 'other_or_unknown', 'http_500' ] );
+			$sampleLines = $safe['sample_lines'] ?? null;
+			if ( count( $claims ) !== 4 || in_array( null, $claims, true ) ||
+				$sampleLines === null || $sampleLines > 100 ||
+				$claims['wikidebia_claimed'] > $sampleLines ||
+				$claims['pywikibot_claimed'] > $sampleLines || $claims['other_or_unknown'] > $sampleLines ||
+				$claims['wikidebia_claimed'] + $claims['pywikibot_claimed'] + $claims['other_or_unknown'] > $sampleLines ||
+				$claims['http_500'] > $claims['wikidebia_claimed'] + $claims['pywikibot_claimed'] + $claims['other_or_unknown'] ) {
+				$result['status'] = 'partial';
+			} else {
+				$safe['api_post_sample_claims'] = $claims;
+			}
+		}
 		foreach ( [ 'top_groups' => 15, 'sample_groups' => 30 ] as $section => $limit ) {
 			$groups = $row[$section] ?? [];
 			if ( !is_array( $groups ) || count( $groups ) > $limit ) {
@@ -1526,6 +1553,35 @@ function projectIncidentRequestDetails( mixed $detail, Closure $counts ): array 
 						$counts( $group, [ 'sample_lines', 'sample_distinct_ips' ] );
 				}
 				$safe[$section][] = $projected;
+			}
+		}
+		// Cross-check against the ordinary sample groups. Groups can be
+		// truncated, so an uncovered sample contributes uncertainty, not zero.
+		if ( $safe['api_post_sample_claims'] !== null ) {
+			$knownLines = 0;
+			$knownPosts = 0;
+			$known500 = 0;
+			foreach ( $safe['sample_groups'] as $group ) {
+				$n = $group['sample_lines'] ?? null;
+				if ( $n === null || $n > 100 ) {
+					$knownLines = 101;
+					break;
+				}
+				$knownLines += $n;
+				if ( $group['endpoint'] === 'api' && $group['method'] === 'POST' ) {
+					$knownPosts += $n;
+					if ( $group['http_status'] === 500 ) {
+						$known500 += $n;
+					}
+				}
+			}
+			$claims = $safe['api_post_sample_claims'];
+			$posts = $claims['wikidebia_claimed'] + $claims['pywikibot_claimed'] + $claims['other_or_unknown'];
+			$unknownLines = $safe['sample_lines'] - $knownLines;
+			if ( $unknownLines < 0 || $posts < $knownPosts || $posts > $knownPosts + $unknownLines ||
+				$claims['http_500'] < $known500 || $claims['http_500'] > $known500 + $unknownLines ) {
+				$safe['api_post_sample_claims'] = null;
+				$result['status'] = 'partial';
 			}
 		}
 		$result['wikis'][$wiki] = $safe;

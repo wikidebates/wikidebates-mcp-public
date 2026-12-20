@@ -411,7 +411,7 @@ DETAIL_SPECIALS = (
 )
 DETAIL_WIKI_HEADING = re.compile(r'### (FR|EN|DE|ES|IT|PT|DEV|FARM|MILITOTHÈQUE) ###')
 DETAIL_TOP = re.compile(r'([1-9][0-9]{0,8}) requête\(s\) \| ([0-9]{1,9}) IP \| (\S+)')
-DETAIL_SAMPLE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (?:CET|CEST) \| IP=(\S+) \| ([A-Z]+) (\S+) \| HTTP=([1-5][0-9]{2}) \| bytes=(?:[0-9]+|-)(?: \|.*)?')
+DETAIL_SAMPLE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (?:CET|CEST) \| IP=(\S+) \| ([A-Z]+) (\S+) \| HTTP=([1-5][0-9]{2}) \| bytes=(?:[0-9]+|-)( \|.*)?')
 DETAIL_APACHE = re.compile(r'([1-9][0-9]{0,7}) worker\(s\) \| wiki=(FR|EN|DE|ES|IT|PT|DEV|FARM|MILITOTHÈQUE|\?) \| [^|\r\n]+ \| ([A-Z]+) (\S+) \| modes=([^|]+) \| clients=([0-9]{1,8})')
 
 
@@ -476,6 +476,19 @@ def detail_modes(value):
 		if match and match[1] not in result:
 			result[match[1]] = int(match[2])
 	return result
+
+
+def incident_api_post_claim(tail):
+	"""A diagnostic UA claim, never authenticated identity or an exemption."""
+	match = re.fullmatch(r'(?: \| ref=\S+)? \| UA=([^|\r\n]+)', tail or '')
+	if not match:
+		return 'other_or_unknown'
+	ua = match[1]
+	wikidebia = ua == 'Wikidebia lot publication and revision verification' or bool(re.match(r'^ChatGPT/wikidebia_update(?:[ /]|$)', ua))
+	pywikibot = bool(re.search(r'(?:^|\s)Pywikibot/[^\s]+', ua, re.IGNORECASE))
+	if wikidebia != pywikibot:
+		return 'wikidebia_claimed' if wikidebia else 'pywikibot_claimed'
+	return 'other_or_unknown'
 
 
 def project_incident_details(body, window):
@@ -552,7 +565,7 @@ def project_incident_details(body, window):
 			if key is None or len(rows) >= 100:
 				partial = True
 				continue
-			rows.append((key, detail_method(match[2]), int(match[4]), ip))
+			rows.append((key, detail_method(match[2]), int(match[4]), ip, incident_api_post_claim(match[5])))
 	if '[Diagnostic tronqué;' in body.decode('utf-8', errors='replace'):
 		partial = True
 	result = {}
@@ -566,7 +579,11 @@ def project_incident_details(body, window):
 			group['listed_urls'] += 1
 			group['max_ips_one_url'] = max(group['max_ips_one_url'], ips)
 		observed = {}
-		for key, method, status, ip in samples.get(wiki, []):
+		post_sample = dict(wikidebia_claimed=0, pywikibot_claimed=0, other_or_unknown=0, http_500=0)
+		for key, method, status, ip, claim in samples.get(wiki, []):
+			if key[0] == 'api' and method == 'POST':
+				post_sample[claim] += 1
+				post_sample['http_500'] += int(status == 500)
 			group = observed.setdefault((key, method, status), dict(detail_family(key), method=method, http_status=status, sample_lines=0, ips=set()))
 			group['sample_lines'] += 1
 			group['ips'].add(ip)
@@ -584,9 +601,15 @@ def project_incident_details(body, window):
 			partial = True
 			totals, total = {}, None
 		raw_total, analysed = traffic.get('rawTotalRequests'), traffic.get('totalRequests')
+		# The legacy difference is not evidence of authentication. Keep the
+		# old field for clients, but give its actual meaning a precise name.
+		if raw_total is not None and analysed is not None and raw_total < analysed:
+			partial = True
 		internal = raw_total - analysed if raw_total is not None and analysed is not None and raw_total >= analysed else None
 		result[wiki] = {'dynamic_requests': dynamic, 'top_url_requests': total,
 			'top_urls_observed': len(top.get(wiki, [])), 'recognized_internal_excluded': internal,
+			'legacy_excluded_requests': internal,
+			'api_post_sample_claims': post_sample if (wiki, 'sample') in seen else None,
 			'top_groups': sorted(totals.values(), key=lambda row: -row['requests']),
 			'sample_lines': len(samples.get(wiki, [])), 'sample_groups': sample_groups[:30]}
 	if not seen and not apache and not scoreboard:

@@ -573,6 +573,31 @@ function checkTaskFixtures(): void {
 			count( $details['wikis']['FR']['top_groups'] ) === 1 && $details['wikis']['FR']['sample_groups'][0]['sample_distinct_ips'] === 1 &&
 			$details['apache_groups'][0]['modes']['K'] === 3 && !str_contains( json_encode( $details ), 'private-marker' ),
 			'incident request projection retains only safe families, counts and scoreboard modes' );
+		check( $details['wikis']['FR']['legacy_excluded_requests'] === 6 &&
+			$details['wikis']['FR']['recognized_internal_excluded'] === 6 &&
+			$details['wikis']['FR']['api_post_sample_claims'] === null,
+			'legacy difference retained without treating missing sample claims as zero' );
+		$claimRow = &$incident['windows'][0]['request_details']['wikis']['FR'];
+		$apiFamily = array_replace( $family, [ 'endpoint' => 'api', 'namespace' => 'unspecified', 'special' => 'none' ] );
+		$claimRow['sample_groups'] = [
+			$apiFamily + [ 'method' => 'POST', 'http_status' => 200, 'sample_lines' => 1, 'sample_distinct_ips' => 1 ],
+			$apiFamily + [ 'method' => 'POST', 'http_status' => 500, 'sample_lines' => 1, 'sample_distinct_ips' => 1 ],
+		];
+		$claimRow['api_post_sample_claims'] = [ 'wikidebia_claimed' => 1,
+			'pywikibot_claimed' => 1, 'other_or_unknown' => 0, 'http_500' => 1 ];
+		file_put_contents( $incidentPath, json_encode( $incident ) );
+		$details = executeTask( 'incident_requests', 'all', 2, static fn () => [], $farm, $reports, $now )['data']['windows'][0]['request_details'];
+		check( $details['wikis']['FR']['api_post_sample_claims'] === $claimRow['api_post_sample_claims'],
+			'bounded UA claims only, including HTTP 500' );
+		$claimRow['api_post_sample_claims']['other_or_unknown'] = 1;
+		$claimRow['legacy_excluded_requests'] = 9;
+		file_put_contents( $incidentPath, json_encode( $incident ) );
+		$details = executeTask( 'incident_requests', 'all', 2, static fn () => [], $farm, $reports, $now )['data']['windows'][0]['request_details'];
+		check( $details['status'] === 'partial' && $details['wikis']['FR']['api_post_sample_claims'] === null &&
+			$details['wikis']['FR']['legacy_excluded_requests'] === null &&
+			$details['wikis']['FR']['recognized_internal_excluded'] === 6,
+			'inconsistent claims rejected; historical count preserved' );
+		unset( $claimRow );
 		check( !array_key_exists( 'request_details', incidentWindows( $reports, 2, $now )['windows'][0] ),
 			'legacy incident window response unchanged' );
 
