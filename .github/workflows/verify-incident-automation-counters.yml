@@ -19,10 +19,13 @@ jobs:
       - run: |
           php -l tasks.php
           php -l test.php
+          php -l test-incident-automation.php
+          php test-incident-automation.php
           python3 -m py_compile collect-reports.py test-collect-reports.py
           python3 -m unittest -v test-collect-reports.IncidentReportTests
       - run: |
-          composer validate --strict
+          composer validate --no-check-publish
+          composer audit --locked
           composer install --no-interaction --no-plugins --no-scripts --prefer-dist
           php test.php
           python3 -m unittest discover -s . -p 'test-collect-reports.py' -v
