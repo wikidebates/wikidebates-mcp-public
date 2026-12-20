@@ -44,3 +44,19 @@ method, wiki and timestamps), plus an explicit approved-account/tool
 mapping. Preserve raw volumes and server pressure independently. If
 that evidence is absent or contradictory, keep the request in external
 traffic scrutiny.
+
+## Corrected monitor archive fields (optional)
+
+Both `incident_windows` and `incident_requests` now pass the twelve fixed
+new aggregate counters from the corrected schema-1 monitor archive.
+Historical traffic keys retain exactly their prior meaning. A legacy archive
+without the new fields omits them; a partial, malformed or contradictory
+new ventilation projects nulls for the new fields, never synthetic zeros.
+The Python collector and PHP response independently reject inconsistent
+totals and non-integer/negative/out-of-range values. Confirmed POSTs remain
+in the real total, HTTP 500 and estimated CPU counters; external includes
+undetermined, not necessarily abusive. Claimed UA counts may overlap
+confirmed and never imply exemption. The existing per-request CPU report
+is independent; do not sum overlapping incident windows or add the
+confirmed subset to total CPU. No identities or individual markers are
+returned, no new report schedule or permission, and no alert policy change.
