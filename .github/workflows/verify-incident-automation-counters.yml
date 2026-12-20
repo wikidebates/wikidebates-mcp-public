@@ -28,4 +28,4 @@ jobs:
           composer audit --locked
           composer install --no-interaction --no-plugins --no-scripts --prefer-dist
           php test.php
-          python3 -m unittest discover -s . -p 'test-collect-reports.py' -v
+          python3 -B test-collect-reports.py
