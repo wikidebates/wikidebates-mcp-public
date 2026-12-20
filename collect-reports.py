@@ -296,6 +296,13 @@ INCIDENT_TRAFFIC = ('totalRequests', 'rawTotalRequests', 'uniqueIps', 'dynamicRe
 	'dynamicUniqueIps', 'ordinaryPageRequests', 'ordinaryPageFileCacheConfirmedRequests',
 	'fastRejectedRequests', 'http429Requests', 'apiGetRequests', 'apiPostRequests',
 	'traffic_special', 'traffic_index', 'traffic_api', 'traffic_load')
+# Optional atomic ventilation from the corrected monitor; old archives have
+# none of these fields. Never reinterpret the historical counters.
+INCIDENT_AUTOMATION = ('dynamicTotalRequests', 'apiPostTotalRequests', 'apiGetTotalRequests',
+	'externalDynamicRequests', 'externalApiPostRequests', 'externalSuspiciousRequests',
+	'confirmedInternalApiPostRequests', 'confirmedInternalApiPostHttp500',
+	'confirmedInternalApiPostCpuUsec', 'claimedInternalApiPostRequests',
+	'legacyExcludedRequests', 'http500TotalRequests')
 INCIDENT_SIGNALS = ('apache-busy', 'https', 'php-fpm-active', 'php-fpm-queue',
 	'php-fpm-max-children-increase')
 INCIDENT_SITES = ('Ferme Wikidebates (wikis non distinguables)', 'Militotheque', 'Hyperdebat', 'Autre')
@@ -317,6 +324,28 @@ def incident_count(value):
 
 def incident_counts(row, fields):
 	return {key: incident_count(row.get(key)) for key in fields} if isinstance(row, dict) else {}
+
+
+def incident_traffic(row):
+	legacy = incident_counts(row, INCIDENT_TRAFFIC)
+	if not any(key in row for key in INCIDENT_AUTOMATION):
+		return legacy
+	automation = incident_counts(row, INCIDENT_AUTOMATION)
+	d = automation
+	raw, historical = legacy['rawTotalRequests'], legacy['totalRequests']
+	if (any(value is None for value in d.values()) or raw is None or historical is None
+			or not d['externalDynamicRequests'] <= d['dynamicTotalRequests'] <= raw
+			or d['dynamicTotalRequests'] - d['externalDynamicRequests'] > d['confirmedInternalApiPostRequests']
+			or d['apiPostTotalRequests'] + d['apiGetTotalRequests'] > raw
+			or d['externalApiPostRequests'] + d['confirmedInternalApiPostRequests'] != d['apiPostTotalRequests']
+			or d['externalSuspiciousRequests'] > raw - d['confirmedInternalApiPostRequests']
+			or d['claimedInternalApiPostRequests'] > d['apiPostTotalRequests']
+			or not d['confirmedInternalApiPostHttp500'] <= min(d['confirmedInternalApiPostRequests'], d['http500TotalRequests'])
+			or d['http500TotalRequests'] > raw
+			or d['legacyExcludedRequests'] + historical != raw
+			or (d['confirmedInternalApiPostRequests'] == 0 and d['confirmedInternalApiPostCpuUsec'] != 0)):
+		automation = dict.fromkeys(INCIDENT_AUTOMATION)
+	return legacy | automation
 
 
 def incident_ms(value):
@@ -373,7 +402,7 @@ def project_incident(raw, match, now):
 					'count': incident_count(row.get('count')), 'max_ms': incident_ms(row.get('max_ms'))})
 	return at, {'at': at, 'minutes': minutes, 'pressure_active': raw['pressure_active'],
 		'recent_saturation': recent, 'signals': signals, 'server': incident_counts(raw.get('server'), INCIDENT_SERVER),
-		'wikis': {wiki: incident_counts(wikis[wiki], INCIDENT_TRAFFIC) for wiki in INCIDENT_WIKIS
+		'wikis': {wiki: incident_traffic(wikis[wiki]) for wiki in INCIDENT_WIKIS
 			if isinstance(wikis.get(wiki), dict) and any((incident_count(wikis[wiki].get(key)) or 0) > 0 for key in INCIDENT_TRAFFIC)},
 		'apache_active_wikis': {wiki: incident_count(active[wiki]) for wiki in INCIDENT_WIKIS if wiki in active},
 		'fpm': fpm}
@@ -411,7 +440,7 @@ DETAIL_SPECIALS = (
 )
 DETAIL_WIKI_HEADING = re.compile(r'### (FR|EN|DE|ES|IT|PT|DEV|FARM|MILITOTHÈQUE) ###')
 DETAIL_TOP = re.compile(r'([1-9][0-9]{0,8}) requête\(s\) \| ([0-9]{1,9}) IP \| (\S+)')
-DETAIL_SAMPLE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (?:CET|CEST) \| IP=(\S+) \| ([A-Z]+) (\S+) \| HTTP=([1-5][0-9]{2}) \| bytes=(?:[0-9]+|-)(?: \|.*)?')
+DETAIL_SAMPLE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (?:CET|CEST) \| IP=(\S+) \| ([A-Z]+) (\S+) \| HTTP=([1-5][0-9]{2}) \| bytes=(?:[0-9]+|-)( \|.*)?')
 DETAIL_APACHE = re.compile(r'([1-9][0-9]{0,7}) worker\(s\) \| wiki=(FR|EN|DE|ES|IT|PT|DEV|FARM|MILITOTHÈQUE|\?) \| [^|\r\n]+ \| ([A-Z]+) (\S+) \| modes=([^|]+) \| clients=([0-9]{1,8})')
 
 
@@ -476,6 +505,19 @@ def detail_modes(value):
 		if match and match[1] not in result:
 			result[match[1]] = int(match[2])
 	return result
+
+
+def incident_api_post_claim(tail):
+	"""A diagnostic UA claim, never authenticated identity or an exemption."""
+	match = re.fullmatch(r'(?: \| ref=\S+)? \| UA=([^|\r\n]+)', tail or '')
+	if not match:
+		return 'other_or_unknown'
+	ua = match[1]
+	wikidebia = ua == 'Wikidebia lot publication and revision verification' or bool(re.match(r'^ChatGPT/wikidebia_update(?:[ /]|$)', ua))
+	pywikibot = bool(re.search(r'(?:^|\s)Pywikibot/[^\s]+', ua, re.IGNORECASE))
+	if wikidebia != pywikibot:
+		return 'wikidebia_claimed' if wikidebia else 'pywikibot_claimed'
+	return 'other_or_unknown'
 
 
 def project_incident_details(body, window):
@@ -552,7 +594,7 @@ def project_incident_details(body, window):
 			if key is None or len(rows) >= 100:
 				partial = True
 				continue
-			rows.append((key, detail_method(match[2]), int(match[4]), ip))
+			rows.append((key, detail_method(match[2]), int(match[4]), ip, incident_api_post_claim(match[5])))
 	if '[Diagnostic tronqué;' in body.decode('utf-8', errors='replace'):
 		partial = True
 	result = {}
@@ -566,7 +608,11 @@ def project_incident_details(body, window):
 			group['listed_urls'] += 1
 			group['max_ips_one_url'] = max(group['max_ips_one_url'], ips)
 		observed = {}
-		for key, method, status, ip in samples.get(wiki, []):
+		post_sample = dict(wikidebia_claimed=0, pywikibot_claimed=0, other_or_unknown=0, http_500=0)
+		for key, method, status, ip, claim in samples.get(wiki, []):
+			if key[0] == 'api' and method == 'POST':
+				post_sample[claim] += 1
+				post_sample['http_500'] += int(status == 500)
 			group = observed.setdefault((key, method, status), dict(detail_family(key), method=method, http_status=status, sample_lines=0, ips=set()))
 			group['sample_lines'] += 1
 			group['ips'].add(ip)
@@ -584,9 +630,15 @@ def project_incident_details(body, window):
 			partial = True
 			totals, total = {}, None
 		raw_total, analysed = traffic.get('rawTotalRequests'), traffic.get('totalRequests')
+		# The legacy difference is not evidence of authentication. Keep the
+		# old field for clients, but give its actual meaning a precise name.
+		if raw_total is not None and analysed is not None and raw_total < analysed:
+			partial = True
 		internal = raw_total - analysed if raw_total is not None and analysed is not None and raw_total >= analysed else None
 		result[wiki] = {'dynamic_requests': dynamic, 'top_url_requests': total,
 			'top_urls_observed': len(top.get(wiki, [])), 'recognized_internal_excluded': internal,
+			'legacy_excluded_requests': internal,
+			'api_post_sample_claims': post_sample if (wiki, 'sample') in seen else None,
 			'top_groups': sorted(totals.values(), key=lambda row: -row['requests']),
 			'sample_lines': len(samples.get(wiki, [])), 'sample_groups': sample_groups[:30]}
 	if not seen and not apache and not scoreboard:

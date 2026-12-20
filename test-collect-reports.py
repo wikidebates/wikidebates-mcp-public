@@ -843,6 +843,21 @@ class RequestCpuTests(unittest.TestCase):
 
 
 class IncidentReportTests(unittest.TestCase):
+	def test_authenticated_traffic_ventilation(self):
+		legacy = {'totalRequests': 115, 'rawTotalRequests': 120, 'dynamicRequests': 105}
+		extra = dict(zip(collector.INCIDENT_AUTOMATION, (110, 40, 30, 90, 20, 2, 20, 2, 12345, 25, 5, 5)))
+		self.assertNotIn('dynamicTotalRequests', collector.incident_traffic(legacy))
+		projected = collector.incident_traffic(legacy | extra | {'uid': 'private-marker'})
+		self.assertEqual({key: projected[key] for key in extra}, extra)
+		self.assertEqual(projected['dynamicRequests'], 105)
+		self.assertNotIn('uid', projected)
+		for bad in (extra | {'externalApiPostRequests': 21}, extra | {'confirmedInternalApiPostHttp500': 6},
+				extra | {'confirmedInternalApiPostCpuUsec': True}, extra | {'legacyExcludedRequests': -1},
+				{'dynamicTotalRequests': 110}):
+			row = collector.incident_traffic(legacy | bad)
+			self.assertTrue(all(row[key] is None for key in extra))
+			self.assertEqual(row['rawTotalRequests'], 120)
+
 	def test_archive_projection_and_publication(self):
 		with tempfile.TemporaryDirectory() as name:
 			root = Path(name).resolve()
@@ -894,6 +909,40 @@ class IncidentReportTests(unittest.TestCase):
 			self.assertEqual(json.loads(published.read_text()), result[1])
 			self.assertEqual(published.stat().st_mode & 0o777, 0o600)
 			self.assertEqual(collector.collect_incident_reports(root / 'missing', now)[0]['status'], 'unavailable')
+
+
+
+	def test_api_post_claims_are_sample_only_and_preserve_errors(self):
+		body = """Diagnostic détaillé
+### FR ###
+Requêtes pertinentes récentes
+2026-12-13 08:59:51 CET | IP=192.0.2.1 | POST /w/api.php | HTTP=500 | bytes=123 | UA=Wikidebia lot publication and revision verification
+2026-12-13 08:59:52 CET | IP=192.0.2.2 | POST /w/api.php | HTTP=200 | bytes=123 | UA=ChatGPT/-c (wikidebates:fr; User:ChatGPT) Pywikibot/10.0
+2026-12-13 08:59:53 CET | IP=192.0.2.3 | POST /w/api.php | HTTP=500 | bytes=123 | UA=curl/8.14.1
+2026-12-13 08:59:54 CET | IP=192.0.2.4 | POST /w/api.php | HTTP=200 | bytes=123
+2026-12-13 08:59:55 CET | IP=192.0.2.5 | POST /w/api.php | HTTP=200 | bytes=123 | UA=ChatGPT/wikidebia_update Pywikibot/10.0
+2026-12-13 08:59:56 CET | IP=192.0.2.6 | GET /w/api.php | HTTP=200 | bytes=123 | UA=Wikidebia lot publication and revision verification
+2026-12-13 08:59:57 CET | IP=192.0.2.7 | POST /wiki/Other | HTTP=200 | bytes=123 | UA=Pywikibot/10.0
+### EN ###
+URL dynamiques les plus demandées
+1 requête(s) | 1 IP | /w/api.php
+""".encode()
+		window = {'wikis': {'FR': {'rawTotalRequests': 10, 'totalRequests': 7, 'dynamicRequests': 7},
+			'EN': {'rawTotalRequests': 1, 'totalRequests': 2}}}
+		result = collector.project_incident_details(body, window)
+		fr = result['wikis']['FR']
+		self.assertEqual(fr['api_post_sample_claims'], dict(wikidebia_claimed=1, pywikibot_claimed=1,
+			other_or_unknown=3, http_500=2))
+		self.assertEqual(fr['sample_lines'], 7)
+		self.assertEqual(fr['legacy_excluded_requests'], 3)
+		self.assertEqual(fr['recognized_internal_excluded'], 3)
+		self.assertEqual(fr['dynamic_requests'], 7)
+		self.assertEqual(sum(r['sample_lines'] for r in fr['sample_groups'] if r['http_status'] == 500), 2)
+		self.assertIsNone(result['wikis']['EN']['legacy_excluded_requests'])
+		self.assertIsNone(result['wikis']['EN']['api_post_sample_claims'])
+		self.assertNotIn('192.0.2.', json.dumps(result))
+		self.assertNotIn('ChatGPT', json.dumps(result))
+		self.assertNotIn('publication and revision', json.dumps(result))
 
 
 	def test_request_detail_projection_and_bounds(self):
