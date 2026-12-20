@@ -843,6 +843,21 @@ class RequestCpuTests(unittest.TestCase):
 
 
 class IncidentReportTests(unittest.TestCase):
+	def test_authenticated_traffic_ventilation(self):
+		legacy = {'totalRequests': 115, 'rawTotalRequests': 120, 'dynamicRequests': 105}
+		extra = dict(zip(collector.INCIDENT_AUTOMATION, (110, 40, 30, 90, 20, 2, 20, 2, 12345, 25, 5, 5)))
+		self.assertNotIn('dynamicTotalRequests', collector.incident_traffic(legacy))
+		projected = collector.incident_traffic(legacy | extra | {'uid': 'private-marker'})
+		self.assertEqual({key: projected[key] for key in extra}, extra)
+		self.assertEqual(projected['dynamicRequests'], 105)
+		self.assertNotIn('uid', projected)
+		for bad in (extra | {'externalApiPostRequests': 21}, extra | {'confirmedInternalApiPostHttp500': 6},
+				extra | {'confirmedInternalApiPostCpuUsec': True}, extra | {'legacyExcludedRequests': -1},
+				{'dynamicTotalRequests': 110}):
+			row = collector.incident_traffic(legacy | bad)
+			self.assertTrue(all(row[key] is None for key in extra))
+			self.assertEqual(row['rawTotalRequests'], 120)
+
 	def test_archive_projection_and_publication(self):
 		with tempfile.TemporaryDirectory() as name:
 			root = Path(name).resolve()
