@@ -296,6 +296,13 @@ INCIDENT_TRAFFIC = ('totalRequests', 'rawTotalRequests', 'uniqueIps', 'dynamicRe
 	'dynamicUniqueIps', 'ordinaryPageRequests', 'ordinaryPageFileCacheConfirmedRequests',
 	'fastRejectedRequests', 'http429Requests', 'apiGetRequests', 'apiPostRequests',
 	'traffic_special', 'traffic_index', 'traffic_api', 'traffic_load')
+# Optional atomic ventilation from the corrected monitor; old archives have
+# none of these fields. Never reinterpret the historical counters.
+INCIDENT_AUTOMATION = ('dynamicTotalRequests', 'apiPostTotalRequests', 'apiGetTotalRequests',
+	'externalDynamicRequests', 'externalApiPostRequests', 'externalSuspiciousRequests',
+	'confirmedInternalApiPostRequests', 'confirmedInternalApiPostHttp500',
+	'confirmedInternalApiPostCpuUsec', 'claimedInternalApiPostRequests',
+	'legacyExcludedRequests', 'http500TotalRequests')
 INCIDENT_SIGNALS = ('apache-busy', 'https', 'php-fpm-active', 'php-fpm-queue',
 	'php-fpm-max-children-increase')
 INCIDENT_SITES = ('Ferme Wikidebates (wikis non distinguables)', 'Militotheque', 'Hyperdebat', 'Autre')
@@ -317,6 +324,28 @@ def incident_count(value):
 
 def incident_counts(row, fields):
 	return {key: incident_count(row.get(key)) for key in fields} if isinstance(row, dict) else {}
+
+
+def incident_traffic(row):
+	legacy = incident_counts(row, INCIDENT_TRAFFIC)
+	if not any(key in row for key in INCIDENT_AUTOMATION):
+		return legacy
+	automation = incident_counts(row, INCIDENT_AUTOMATION)
+	d = automation
+	raw, historical = legacy['rawTotalRequests'], legacy['totalRequests']
+	if (any(value is None for value in d.values()) or raw is None or historical is None
+			or not d['externalDynamicRequests'] <= d['dynamicTotalRequests'] <= raw
+			or d['dynamicTotalRequests'] - d['externalDynamicRequests'] > d['confirmedInternalApiPostRequests']
+			or d['apiPostTotalRequests'] + d['apiGetTotalRequests'] > raw
+			or d['externalApiPostRequests'] + d['confirmedInternalApiPostRequests'] != d['apiPostTotalRequests']
+			or d['externalSuspiciousRequests'] > raw - d['confirmedInternalApiPostRequests']
+			or d['claimedInternalApiPostRequests'] > d['apiPostTotalRequests']
+			or not d['confirmedInternalApiPostHttp500'] <= min(d['confirmedInternalApiPostRequests'], d['http500TotalRequests'])
+			or d['http500TotalRequests'] > raw
+			or d['legacyExcludedRequests'] + historical != raw
+			or (d['confirmedInternalApiPostRequests'] == 0 and d['confirmedInternalApiPostCpuUsec'] != 0)):
+		automation = dict.fromkeys(INCIDENT_AUTOMATION)
+	return legacy | automation
 
 
 def incident_ms(value):
@@ -373,7 +402,7 @@ def project_incident(raw, match, now):
 					'count': incident_count(row.get('count')), 'max_ms': incident_ms(row.get('max_ms'))})
 	return at, {'at': at, 'minutes': minutes, 'pressure_active': raw['pressure_active'],
 		'recent_saturation': recent, 'signals': signals, 'server': incident_counts(raw.get('server'), INCIDENT_SERVER),
-		'wikis': {wiki: incident_counts(wikis[wiki], INCIDENT_TRAFFIC) for wiki in INCIDENT_WIKIS
+		'wikis': {wiki: incident_traffic(wikis[wiki]) for wiki in INCIDENT_WIKIS
 			if isinstance(wikis.get(wiki), dict) and any((incident_count(wikis[wiki].get(key)) or 0) > 0 for key in INCIDENT_TRAFFIC)},
 		'apache_active_wikis': {wiki: incident_count(active[wiki]) for wiki in INCIDENT_WIKIS if wiki in active},
 		'fpm': fpm}
