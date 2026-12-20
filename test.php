@@ -547,6 +547,31 @@ function checkTaskFixtures(): void {
 			$day['windows'][0]['fpm']['access_source'] === 'truncated' &&
 			count( $day['windows'][0]['fpm']['slow_groups'] ) === 1 &&
 			!str_contains( json_encode( $call ), 'private-marker' ), 'incident windows only expose allowlisted aggregates' );
+		check( !array_key_exists( 'dynamicTotalRequests', $day['windows'][0]['wikis']['FR'] ),
+			'legacy archives do not manufacture automation counters' );
+		$legacyTraffic = $incident['windows'][0]['wikis']['FR'];
+		$extraTraffic = [
+			'dynamicTotalRequests' => 110, 'apiPostTotalRequests' => 40, 'apiGetTotalRequests' => 30,
+			'externalDynamicRequests' => 90, 'externalApiPostRequests' => 20, 'externalSuspiciousRequests' => 2,
+			'confirmedInternalApiPostRequests' => 20, 'confirmedInternalApiPostHttp500' => 2,
+			'confirmedInternalApiPostCpuUsec' => 12345, 'claimedInternalApiPostRequests' => 25,
+			'legacyExcludedRequests' => 5, 'http500TotalRequests' => 5
+		];
+		$incident['windows'][0]['wikis']['FR'] = $legacyTraffic + [ 'totalRequests' => 115, 'rawTotalRequests' => 120 ] + $extraTraffic;
+		file_put_contents( $incidentPath, json_encode( $incident ) );
+		foreach ( [ 'incident_windows', 'incident_requests' ] as $task ) {
+			$projected = executeTask( $task, 'all', 2, static fn () => [], $farm, $reports, $now )['data']['windows'][0]['wikis']['FR'];
+			check( array_intersect_key( $projected, $extraTraffic ) === $extraTraffic
+				&& $projected['dynamicRequests'] === 99 && !isset( $projected['url'] ),
+				'new aggregate counters available without changing historical fields: ' . $task );
+		}
+		$incident['windows'][0]['wikis']['FR']['externalApiPostRequests'] = 21;
+		file_put_contents( $incidentPath, json_encode( $incident ) );
+		$badTraffic = incidentWindows( $reports, 2, $now )['windows'][0]['wikis']['FR'];
+		check( array_intersect_key( $badTraffic, $extraTraffic ) === array_fill_keys( array_keys( $extraTraffic ), null )
+			&& $badTraffic['rawTotalRequests'] === 120, 'contradictory ventilation is unavailable, real raw count stays' );
+		$incident['windows'][0]['wikis']['FR'] = $legacyTraffic;
+		file_put_contents( $incidentPath, json_encode( $incident ) );
 		check( incidentWindows( $reports, 2, $now + 901 )['status'] === 'stale', 'incident report freshness' );
 		check( incidentWindows( $reports, 2, $now - 1 )['status'] === 'unavailable', 'future collection refused' );
 		check( executeTask( 'incident_windows', 'fr', 2, static fn () => [], $farm, $reports, $now )['status'] === 'invalid_request',
