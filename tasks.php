@@ -180,7 +180,7 @@ function pendingDeploymentState( string $directory = InstallationProfile::UPDATE
 	clearstatcache( true );
 	$dir = @lstat( $directory );
 	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
-		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory
+		$dir['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory
 	) {
 		return $unavailable;
 	}
@@ -231,7 +231,7 @@ function reconciliationFile( string $directory, string $name, int $limit ): ?str
 	$path = $directory . '/' . $name;
 	$st = @lstat( $path );
 	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
-		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		$dir['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory ||
 		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
 		$st['nlink'] !== 1 || $st['size'] < 2 || $st['size'] > $limit
 	) {
@@ -285,7 +285,7 @@ function deploymentReconciliation( string $directory, array $receipt, string $lo
 	$root = @lstat( $directory );
 	$dir = @lstat( $archive );
 	if ( !$root || ( $root['mode'] & 0170777 ) !== 0040700 ||
-		$root['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory
+		$root['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory
 	) {
 		return $unavailable;
 	}
@@ -380,7 +380,7 @@ function deploymentDiagnostics( string $directory = InstallationProfile::DEPLOY_
 	$dir = @lstat( $directory );
 	$limit = 4 * 1024 * 1024;
 	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
-		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		$dir['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory ||
 		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
 		$st['nlink'] !== 1 || $st['size'] < 1 || $st['size'] > $limit
 	) {

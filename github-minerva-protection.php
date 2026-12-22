@@ -31,7 +31,7 @@ final class MinervaInitialProtection {
 		clearstatcache( true );
 		$dir = @lstat( $directory );
 		if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
-			$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory
+			$dir['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory
 		) {
 			return $unavailable;
 		}

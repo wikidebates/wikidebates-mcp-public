@@ -11,6 +11,8 @@ final class InstallationProfile {
 	public const FARM_ROOT = '/srv/example/wiki';
 	public const DEPLOY_REQUEST_DIRECTORY = '/srv/example/deployment-requests';
 	public const UPDATE_DIRECTORY = '/srv/example/updates';
+	// Optional STATE_UID: specify the independently reviewed owner of runtime state
+	// only when it differs from the release source owner. Do not copy a live UID blindly.
 	public const GITHUB_APP_ID = 1001;
 	public const GITHUB_INSTALLATION_ID = 1002;
 	public const MINERVA_REPOSITORY_ID = 1003;

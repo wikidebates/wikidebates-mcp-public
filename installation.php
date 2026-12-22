@@ -46,4 +46,18 @@ foreach ( [ InstallationProfile::GITHUB_APP_ID, InstallationProfile::GITHUB_INST
 		throw new RuntimeException( 'Invalid installation identity' );
 	}
 }
+// Only the independently installed profile can select a different state owner.
+// Legacy installations retain the exact per-source ownership check.
+if ( defined( InstallationProfile::class . '::STATE_UID' ) &&
+	( !is_int( InstallationProfile::STATE_UID ) || InstallationProfile::STATE_UID <= 0 ||
+		InstallationProfile::STATE_UID >= 4294967295 )
+) {
+	throw new RuntimeException( 'Invalid installation state identity' );
+}
+
+function installationStateUid( string $sourceFile ): int|false {
+	return defined( InstallationProfile::class . '::STATE_UID' ) ?
+		InstallationProfile::STATE_UID : fileowner( $sourceFile );
+}
+
 unset( $profile, $st, $directory, $id );
