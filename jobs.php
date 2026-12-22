@@ -96,7 +96,7 @@ function jobRecordValid( mixed $row ): bool {
 function withJobStore( string $directory, Closure $operation ): array {
 	$dir = @lstat( $directory );
 	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 || @realpath( $directory ) !== $directory ||
-		$dir['uid'] !== fileowner( __FILE__ ) ) {
+		$dir['uid'] !== installationStateUid( __FILE__ ) ) {
 		throw new RuntimeException( 'Queue not provisioned' );
 	}
 	$lock = jobFile( $directory . '/queue.lock', $dir['uid'] );

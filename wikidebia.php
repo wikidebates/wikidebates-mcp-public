@@ -28,7 +28,7 @@ function wdiaPrivateDir( string $path ): void {
 	clearstatcache( true, $path );
 	$s = @lstat( $path );
 	if ( !$s || ( $s['mode'] & 0170777 ) !== 0040700 ||
-		$s['uid'] !== fileowner( __FILE__ ) || @realpath( $path ) !== $path ) {
+		$s['uid'] !== installationStateUid( __FILE__ ) || @realpath( $path ) !== $path ) {
 		throw new RuntimeException( 'Unsafe worker directory' );
 	}
 }
@@ -37,7 +37,7 @@ function wdiaOpen( string $path, int $limit ) {
 	clearstatcache( true, $path );
 	$s = @lstat( $path );
 	if ( !$s || ( $s['mode'] & 0170777 ) !== 0100600 ||
-		$s['uid'] !== fileowner( __FILE__ ) || $s['nlink'] !== 1 || $s['size'] > $limit ) {
+		$s['uid'] !== installationStateUid( __FILE__ ) || $s['nlink'] !== 1 || $s['size'] > $limit ) {
 		throw new RuntimeException( 'Unsafe worker record' );
 	}
 	$f = @fopen( $path, 'rb' );

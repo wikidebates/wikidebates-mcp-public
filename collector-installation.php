@@ -8,21 +8,36 @@ use RuntimeException;
 /** Operator-owned CLI collector profile; never sourced from a request. */
 function loadCollectorProfile( string $release ): array {
 	$owner = fileowner( __FILE__ );
+	$path = $release . '/collector.local.json';
+	clearstatcache( true, $path );
+	$st = @lstat( $path );
+	$isolated = $st && ( $st['mode'] & 0170777 ) === 0100640;
+	$group = null;
+	if ( $isolated ) {
+		clearstatcache( true, __FILE__ );
+		$source = @lstat( __FILE__ );
+		if ( !$source || ( $source['mode'] & 0170000 ) !== 0100000 ||
+			( $source['mode'] & 0022 ) !== 0 || $source['nlink'] !== 1 ||
+			$owner <= 0 || $source['uid'] !== $owner || $source['gid'] <= 0 ||
+			!function_exists( 'posix_geteuid' ) || posix_geteuid() === $owner || posix_geteuid() === 0
+		) {
+			throw new RuntimeException( 'Unsafe release identity' );
+		}
+		$group = $source['gid'];
+	}
 	foreach ( [ $release, dirname( $release ) ] as $directory ) {
 		clearstatcache( true, $directory );
-		$st = @lstat( $directory );
-		if ( !$st || ( $st['mode'] & 0170777 ) !== 0040700 ||
-			$st['uid'] !== $owner || @realpath( $directory ) !== $directory
+		$info = @lstat( $directory );
+		if ( !$info || ( $info['mode'] & 0170777 ) !== ( $isolated ? 0040750 : 0040700 ) ||
+			$info['uid'] !== $owner || ( $isolated && $info['gid'] !== $group ) ||
+			@realpath( $directory ) !== $directory
 		) {
 			throw new RuntimeException( 'Unsafe collector directory' );
 		}
 	}
-	$path = $release . '/collector.local.json';
-	clearstatcache( true, $path );
-	$st = @lstat( $path );
-	if ( !$st || ( $st['mode'] & 0170777 ) !== 0100600 ||
-		$st['uid'] !== $owner || $st['nlink'] !== 1 ||
-		$st['size'] > 8192 || @realpath( $path ) !== $path
+	if ( !$st || ( $st['mode'] & 0170777 ) !== ( $isolated ? 0100640 : 0100600 ) ||
+		$st['uid'] !== $owner || ( $isolated && $st['gid'] !== $group ) ||
+		$st['nlink'] !== 1 || $st['size'] > 8192 || @realpath( $path ) !== $path
 	) {
 		throw new RuntimeException( 'Unsafe collector profile' );
 	}
@@ -35,7 +50,8 @@ function loadCollectorProfile( string $release ): array {
 		return is_array( $value ) && count( $value ) === count( $expected ) &&
 			!array_diff( $expected, array_keys( $value ) );
 	};
-	if ( !$keys( $row, [ 'account', 'farm', 'lock', 'wikis' ] ) ||
+	if ( !$keys( $row, $isolated ? [ 'account', 'farm', 'lock', 'wikis', 'state_root' ] :
+		[ 'account', 'farm', 'lock', 'wikis' ] ) ||
 		!is_string( $row['account'] ) ||
 		!preg_match( '/\A[A-Za-z_][A-Za-z0-9_.-]{0,63}\z/D', $row['account'] )
 	) {
@@ -48,6 +64,21 @@ function loadCollectorProfile( string $release ): array {
 			@realpath( $value ) !== $value
 		) {
 			throw new RuntimeException( 'Invalid collector path' );
+		}
+	}
+	if ( $isolated ) {
+		$root = $row['state_root'];
+		if ( !is_string( $root ) || $root === '/' || !preg_match( '~\A/[A-Za-z0-9._/-]+\z~D', $root ) ||
+			@realpath( $root ) !== $root || $root === dirname( $release ) ||
+			str_starts_with( $release, $root . '/' ) || str_starts_with( $root, dirname( $release ) . '/' )
+		) {
+			throw new RuntimeException( 'Invalid state root' );
+		}
+		clearstatcache( true, $root );
+		$state = @lstat( $root );
+		$owner = posix_geteuid();
+		if ( !$state || ( $state['mode'] & 0170777 ) !== 0040700 || $state['uid'] !== $owner ) {
+			throw new RuntimeException( 'Unsafe state root' );
 		}
 	}
 	clearstatcache( true, $row['lock'] );
