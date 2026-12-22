@@ -8,7 +8,7 @@
 		"firebase/php-jwt": "^7.1.1",
 		"nyholm/psr7": "^1.8",
 		"symfony/cache": "^7.4",
-		"symfony/http-client": "^7.4"
+		"symfony/http-client": "^8.2"
 	},
 	"config": {
 		"platform": {
