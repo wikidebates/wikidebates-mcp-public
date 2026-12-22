@@ -509,12 +509,7 @@ class Worker:
 	def health(self, status, sha=None):
 		row = {'version': 1, 'status': status, 'kit_commit': sha, 'updated': int(time.time())}
 		try:
-			commit = Path(__file__).resolve().with_name('SOURCE_COMMIT')
-			fd = safe_open(commit, os.O_RDONLY, 128)
-			with os.fdopen(fd, 'rb') as stream:
-				value = stream.read(129).decode('ascii').strip()
-			if hex_id(value, 40):
-				row['mcp_commit'] = value
+			row['mcp_commit'] = release_commit(Path(__file__).resolve().parent)
 		except (OSError, ValueError, UnicodeError):
 			pass
 		if self.maintenance_status:
@@ -581,8 +576,8 @@ class Worker:
 			return 'busy'
 
 
-def release_profile(release, name):
-	"""Read a private legacy profile or a separate owner's non-secret read-only profile."""
+def release_bytes(release, name, limit):
+	"""Read only a fixed installation artifact, using the release owner's identity."""
 	path = release / name
 	named = path.lstat()
 	isolated = stat.S_IMODE(named.st_mode) == 0o640
@@ -603,15 +598,28 @@ def release_profile(release, name):
 	fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 	with os.fdopen(fd, 'rb') as stream:
 		info = os.fstat(stream.fileno())
-		if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8192
+		if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
 				or info.st_uid != uid or stat.S_IMODE(info.st_mode) != (0o640 if isolated else 0o600)
 				or (isolated and info.st_gid != gid)
 				or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
 			raise PermissionError('unsafe installation profile')
-		raw = stream.read(8193)
-	if len(raw) > 8192:
-		raise ValueError('oversized installation profile')
+		raw = stream.read(limit + 1)
+	if len(raw) > limit:
+		raise ValueError('oversized installation artifact')
+	return raw, isolated
+
+
+def release_profile(release, name):
+	raw, isolated = release_bytes(release, name, 8192)
 	return json.loads(raw), isolated
+
+
+def release_commit(release):
+	raw, _ = release_bytes(release, 'SOURCE_COMMIT', 41)
+	value = raw.decode('ascii')
+	if not value.endswith('\n') or not hex_id(value[:-1], 40):
+		raise ValueError('invalid installed release marker')
+	return value[:-1]
 
 
 def runtime_root(release, row, isolated):

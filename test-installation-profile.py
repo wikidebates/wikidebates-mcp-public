@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the local profile guard without an actual installation or network."""
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 SOURCE = Path(__file__).resolve().parent
@@ -77,6 +79,30 @@ class ProfileTests(unittest.TestCase):
 			'''
 		result = self.run_php(code, str(self.directory / 'jobs.php'), str(self.directory / 'wikidebia.php'),
 			str(queue))
+		self.assertEqual(result.returncode, 0, result.stderr)
+
+
+	def test_deployment_receipt_uses_explicit_state_owner(self):
+		# The receipt is owned by this process, as is the copied source,
+		# but the independently configured state identity is different.
+		uid = 5001 if os.getuid() != 5001 else 5002
+		self.write(self.state_profile(str(uid)))
+		for path in SOURCE.glob('*.php'):
+			if path.name != 'installation.php' and not path.name.endswith('.local.php'):
+				shutil.copyfile(path, self.directory / path.name)
+		(self.directory / 'vendor').symlink_to(SOURCE / 'vendor', target_is_directory=True)
+		receipt = self.directory / 'deployment-requests'
+		receipt.mkdir(mode=0o700)
+		status = receipt / 'status.json'
+		status.write_text(json.dumps({'schema': 1, 'request_sha': 'a' * 40,
+			'state': 'succeeded', 'updated_at': int(time.time()), 'reason': 'complete'}))
+		status.chmod(0o600)
+		code = '''require $argv[1];
+			if (\\Wikidebates\\Mcp\\deploymentReceipt($argv[2]) !== null) exit(1);'''
+		result = subprocess.run(['php', '-d', 'open_basedir=' + str(self.directory) + ':' + str(SOURCE),
+			'-d', 'disable_functions=proc_open,exec,shell_exec,system,passthru',
+			'-r', code, str(self.directory / 'service.php'), str(receipt)],
+			capture_output=True, text=True)
 		self.assertEqual(result.returncode, 0, result.stderr)
 
 	def group_profile(self, uid, gid):

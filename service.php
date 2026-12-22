@@ -1134,7 +1134,7 @@ function deploymentReceipt( string $directory = InstallationProfile::DEPLOY_REQU
 	$dir = @lstat( $directory );
 	$st = @lstat( $path );
 	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
-		$dir['uid'] !== fileowner( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		$dir['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory ||
 		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
 		$st['nlink'] !== 1 || $st['size'] < 2 || $st['size'] > 8192 ) {
 		return null;

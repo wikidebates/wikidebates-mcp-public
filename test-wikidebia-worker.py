@@ -85,6 +85,36 @@ class InstallationTests(unittest.TestCase):
 		with self.assertRaises(OSError):
 			module.load_installation(self.release)
 
+
+	def test_release_marker_legacy_and_split(self):
+		marker = self.release / 'SOURCE_COMMIT'
+		marker.write_text('a' * 40 + '\n')
+		marker.chmod(0o600)
+		self.assertEqual(module.release_commit(self.release), 'a' * 40)
+		if os.getuid() == 0 or os.getgid() == 0:
+			self.skipTest('non-root release owner and group fixture required')
+		# Use real file modes and ownership, simulating the distinct runtime UID.
+		code = self.release / 'wikidebia-worker.py'
+		code.write_text('# synthetic code identity\n')
+		code.chmod(0o640)
+		self.private.chmod(0o750)
+		self.release.chmod(0o750)
+		marker.chmod(0o640)
+		runtime_uid = 5001 if os.getuid() != 5001 else 5002
+		with patch.object(module, '__file__', str(code)), patch.object(module.os, 'geteuid', return_value=runtime_uid):
+			self.assertEqual(module.release_commit(self.release), 'a' * 40)
+			marker.chmod(0o644)
+			with self.assertRaises(PermissionError):
+				module.release_commit(self.release)
+			marker.chmod(0o640)
+			marker.write_text('b' * 40 + '\nextra')
+			with self.assertRaises(PermissionError):
+				module.release_commit(self.release)
+			marker.unlink()
+			marker.symlink_to(code)
+			with self.assertRaises(OSError):
+				module.release_commit(self.release)
+
 	def test_unsafe_profile(self):
 		self.write()
 		self.profile.chmod(0o644)
