@@ -79,6 +79,39 @@ class ProfileTests(unittest.TestCase):
 			str(queue))
 		self.assertEqual(result.returncode, 0, result.stderr)
 
+	def group_profile(self, uid, gid):
+		return self.state_profile(str(uid)).replace('public const GITHUB_APP_ID',
+			'public const RELEASE_READ_GID = ' + str(gid) + ';\n\tpublic const GITHUB_APP_ID')
+
+	def test_group_read_profile_requires_distinct_explicit_identity(self):
+		if os.getuid() == 0 or os.getgid() == 0:
+			self.skipTest('non-root release owner and group fixture required')
+		uid = 5001 if os.getuid() != 5001 else 5002
+		gid = os.getgid()
+		loader = self.directory / 'installation.php'
+		loader.chmod(0o640)
+		self.write(self.group_profile(uid, gid), mode=0o640)
+		result = self.run_php('require $argv[1]; echo \\Wikidebates\\Mcp\\installationStateUid($argv[1]);',
+			str(loader))
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual(result.stdout, str(uid))
+		for profile in (self.example, self.state_profile(str(uid)),
+				self.group_profile(os.getuid(), gid), self.group_profile(uid, gid + 1),
+				self.group_profile(uid, 0)):
+			with self.subTest(profile=profile):
+				self.write(profile, mode=0o640)
+				self.assertNotEqual(self.run_loader().returncode, 0)
+		self.write(self.group_profile(uid, gid), mode=0o660)
+		self.assertNotEqual(self.run_loader().returncode, 0)
+		self.write(self.group_profile(uid, gid), mode=0o640)
+		loader.chmod(0o660)
+		self.assertNotEqual(self.run_loader().returncode, 0)
+
+	def test_explicit_release_read_group_requires_state_uid(self):
+		self.write(self.example.replace('public const GITHUB_APP_ID',
+			'public const RELEASE_READ_GID = 1001;\n\tpublic const GITHUB_APP_ID'))
+		self.assertNotEqual(self.run_loader().returncode, 0)
+
 	def test_missing(self):
 		self.assertNotEqual(self.run_loader().returncode, 0)
 
