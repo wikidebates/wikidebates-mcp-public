@@ -107,6 +107,9 @@ class CollectorProfileTests(unittest.TestCase):
 			(self.release / name).chmod(0o640)
 		state = self.root / 'state'
 		state.mkdir(mode=0o700)
+		# The fixture remains empty; remove it from its runner-owned parent before
+		# TemporaryDirectory tries to traverse a directory owned by nobody.
+		self.addCleanup(state.rmdir)
 		subprocess.run(['sudo', '-n', 'chown', str(uid) + ':' + str(gid), str(state), str(self.lock)], check=True)
 		self.row.update(account='nobody', state_root=str(state))
 		self.write()
