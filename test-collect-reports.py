@@ -91,10 +91,10 @@ class CollectorProfileTests(unittest.TestCase):
 	def test_separate_release_owner_cross_uid(self):
 		# CI runs on an ephemeral hosted Linux runner. Only synthetic files and
 		# a non-root identity are passed to setpriv; never run candidate code as root.
+		if os.environ.get('GITHUB_ACTIONS') != 'true':
+			self.skipTest('cross-UID fixture is confined to the ephemeral CI runner')
 		if os.getuid() == 0 or os.getgid() == 0 or not shutil.which('sudo') or not shutil.which('setpriv'):
-			if os.environ.get('GITHUB_ACTIONS') == 'true':
-				self.fail('cross-UID fixture unavailable on CI')
-			self.skipTest('cross-UID fixture requires an unprivileged user and sudo')
+			self.fail('cross-UID fixture unavailable on CI')
 		uid = pwd.getpwnam('nobody').pw_uid
 		self.assertNotEqual(uid, os.getuid())
 		gid = os.getgid()
