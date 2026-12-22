@@ -5,6 +5,8 @@ import hashlib
 import json
 import subprocess
 import os
+import pwd
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -85,6 +87,81 @@ class CollectorProfileTests(unittest.TestCase):
 		self.write()
 		self.lock.chmod(0o644)
 		self.reject()
+
+	def test_separate_release_owner_cross_uid(self):
+		# CI runs on an ephemeral hosted Linux runner. Only synthetic files and
+		# a non-root identity are passed to setpriv; never run candidate code as root.
+		if os.getuid() == 0 or os.getgid() == 0 or not shutil.which('sudo') or not shutil.which('setpriv'):
+			if os.environ.get('GITHUB_ACTIONS') == 'true':
+				self.fail('cross-UID fixture unavailable on CI')
+			self.skipTest('cross-UID fixture requires an unprivileged user and sudo')
+		uid = pwd.getpwnam('nobody').pw_uid
+		self.assertNotEqual(uid, os.getuid())
+		gid = os.getgid()
+		self.root.chmod(0o755)
+		self.private.chmod(0o750)
+		self.release.chmod(0o750)
+		source = Path(__file__).resolve().parent
+		for name in ('collect-reports.py', 'collector-installation.php', 'wikidebia-worker.py', 'maintenance_jobs.py', 'maintenance-catalog.json', 'installation.php'):
+			shutil.copyfile(source / name, self.release / name)
+			(self.release / name).chmod(0o640)
+		state = self.root / 'state'
+		state.mkdir(mode=0o700)
+		subprocess.run(['sudo', '-n', 'chown', str(uid) + ':' + str(gid), str(state), str(self.lock)], check=True)
+		self.row.update(account='nobody', state_root=str(state))
+		self.write()
+		self.path.chmod(0o640)
+		worker = self.release / 'worker.local.json'
+		worker.write_text(json.dumps({'account': 'nobody', 'state_root': str(state),
+			'spool': str(state / 'wikidebia-v1'), 'project': str(self.farm)}))
+		worker.chmod(0o640)
+		profile = (source / 'installation.example.php').read_text().replace('public const GITHUB_APP_ID',
+			'public const STATE_UID = ' + str(uid) + ';\n\tpublic const RELEASE_READ_GID = ' + str(gid) + ';\n\tpublic const GITHUB_APP_ID')
+		(self.release / 'installation.local.php').write_text(profile)
+		(self.release / 'installation.local.php').chmod(0o640)
+		(self.private / 'current').symlink_to(self.release.name)
+		run = ['sudo', '-n', 'setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups', '--']
+		code = '''import importlib.util, sys
+from pathlib import Path
+release = Path(sys.argv[1])
+sys.path.insert(0, str(release))
+for name in ('collect-reports', 'wikidebia-worker'):
+	spec = importlib.util.spec_from_file_location(name, release / (name + '.py'))
+	module = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(module)
+	row = module.load_installation(release)
+	assert row
+assert (release.parent / 'current').resolve() == release
+'''
+		python = [*run, sys.executable, '-B', '-c', code, str(self.release)]
+		php = [*run, shutil.which('php'), '-d', 'open_basedir=' + str(self.root), '-r',
+			r'require $argv[1]; echo json_encode(\Wikidebates\Mcp\loadCollectorProfile($argv[2]));',
+			str(self.release / 'collector-installation.php'), str(self.release)]
+		installation = [*run, shutil.which('php'), '-d', 'open_basedir=' + str(self.root), '-r',
+			r'require $argv[1]; echo \Wikidebates\Mcp\installationStateUid($argv[1]);',
+			str(self.release / 'installation.php')]
+		result = subprocess.run(installation, capture_output=True, text=True)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual(result.stdout, str(uid))
+		for cmd in (python, php):
+			result = subprocess.run(cmd, capture_output=True, text=True)
+			self.assertEqual(result.returncode, 0, result.stderr)
+		# A state writer may never write the release profile or replace current.
+		probe = [*run, sys.executable, '-B', '-c',
+			'import os,sys; assert not os.access(sys.argv[1], os.W_OK); assert not os.access(sys.argv[2], os.W_OK); assert os.access(sys.argv[3], os.W_OK)',
+			str(self.path), str(self.private), str(state)]
+		subprocess.run(probe, check=True)
+		worker.chmod(0o660)
+		self.assertNotEqual(subprocess.run(python, capture_output=True).returncode, 0)
+		worker.chmod(0o640)
+		self.path.chmod(0o660)
+		for cmd in (python, php):
+			self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+		self.path.chmod(0o640)
+		self.write(dict(self.row, state_root=str(self.private)))
+		self.path.chmod(0o640)
+		for cmd in (python, php):
+			self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
 
 
 class CollectorTests(unittest.TestCase):

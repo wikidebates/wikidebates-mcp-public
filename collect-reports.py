@@ -125,22 +125,61 @@ def private_file(info):
 	return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
 
 
-def load_installation(release):
-	"""Only the private release-local profile may select installation values."""
-	private_dir(release)
-	private_dir(release.parent)
-	path = release / 'collector.local.json'
+def release_profile(release, name):
+	"""Read a private legacy profile or a separate owner's non-secret read-only profile."""
+	path = release / name
+	named = path.lstat()
+	isolated = stat.S_IMODE(named.st_mode) == 0o640
+	if isolated:
+		code = Path(__file__).resolve().lstat()
+		uid, gid = code.st_uid, code.st_gid
+		if (not stat.S_ISREG(code.st_mode) or code.st_nlink != 1 or code.st_mode & 0o022
+				or uid in (0, os.geteuid()) or gid == 0):
+			raise PermissionError('unsafe release identity')
+		for directory in (release, release.parent):
+			info = directory.lstat()
+			if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o750
+					or (info.st_uid, info.st_gid) != (uid, gid) or directory.resolve() != directory):
+				raise PermissionError('unsafe release directory')
+	else:
+		private_dir(release)
+		private_dir(release.parent)
+		uid, gid = os.geteuid(), None
 	fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 	with os.fdopen(fd, 'rb') as stream:
 		info = os.fstat(stream.fileno())
-		if not private_file(info) or info.st_size > 8192:
-			raise PermissionError('unsafe collector profile')
+		if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8192
+				or info.st_uid != uid or stat.S_IMODE(info.st_mode) != (0o640 if isolated else 0o600)
+				or (isolated and info.st_gid != gid)
+				or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+			raise PermissionError('unsafe installation profile')
 		raw = stream.read(8193)
 	if len(raw) > 8192:
-		raise ValueError('oversized collector profile')
-	row = json.loads(raw)
-	if type(row) is not dict or set(row) != {'account', 'farm', 'lock', 'wikis'}:
+		raise ValueError('oversized installation profile')
+	return json.loads(raw), isolated
+
+
+def runtime_root(release, row, isolated):
+	if not isolated:
+		return release.parent
+	raw = row['state_root']
+	if type(raw) is not str or not re.fullmatch(r'/[A-Za-z0-9._/-]+', raw):
+		raise ValueError('invalid state root')
+	root = Path(raw)
+	if (not root.is_absolute() or root == Path('/') or str(root) != raw or root.resolve() != root
+			or root == release.parent or root in release.parents or release.parent in root.parents):
+		raise ValueError('invalid state root')
+	private_dir(root)
+	return root
+
+
+def load_installation(release):
+	"""Only the operator-provisioned release-local profile selects installation values."""
+	row, isolated = release_profile(release, 'collector.local.json')
+	expected = {'account', 'farm', 'lock', 'wikis'} | ({'state_root'} if isolated else set())
+	if type(row) is not dict or set(row) != expected:
 		raise ValueError('invalid collector profile')
+	runtime_root(release, row, isolated)
 	if type(row['account']) is not str or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,63}', row['account']):
 		raise ValueError('invalid collector account')
 	for key in ('farm', 'lock'):
@@ -1920,7 +1959,8 @@ def main():
 	run = partial(bounded, farm=farm)
 	current_heads = partial(revisions, farm=farm)
 	fd = inherited_lock(Path(profile['lock']))
-	directory = private / 'reports'
+	state_root = Path(profile['state_root']) if 'state_root' in profile else private
+	directory = state_root / 'reports'
 	directory.mkdir(mode=0o700, exist_ok=True)
 	private_dir(directory)
 	guard = os.open(directory / '.collect.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -1973,7 +2013,7 @@ def main():
 		except (OSError, ValueError, RuntimeError, TypeError, KeyError, OverflowError, RecursionError):
 			print('MCP_REQUEST_CPU_UNAVAILABLE', flush=True)
 		try:
-			state = maintenance_jobs.run_one( private / 'jobs-v1', farm, heads, run, current_heads, fd,
+			state = maintenance_jobs.run_one( state_root / 'jobs-v1', farm, heads, run, current_heads, fd,
 				lambda: (private / 'current').resolve() == release )
 			print('MCP_MAINTENANCE_JOB='+state, flush=True)
 		except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
