@@ -19,11 +19,7 @@ if ( PHP_SAPI !== 'cli' ) {
 require_once __DIR__ . '/tasks.php';
 require_once __DIR__ . '/collector-installation.php';
 $wdCollectorProfile = \Wikidebates\Mcp\loadCollectorProfile( __DIR__ );
-if ( $wdCollectorProfile['farm'] !== InstallationProfile::FARM_ROOT ||
-	dirname( __DIR__ ) !== InstallationProfile::PRIVATE_ROOT
-) {
-	throw new RuntimeException( 'Collector profile mismatch' );
-}
+\Wikidebates\Mcp\verifyCollectorBinding( __DIR__, $wdCollectorProfile );
 unset( $wdCollectorProfile );
 require_once InstallationProfile::FARM_ROOT . '/maintenance/Maintenance.php';
 
