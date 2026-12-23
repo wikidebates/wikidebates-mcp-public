@@ -17,6 +17,10 @@ updates:
       interval: daily
     open-pull-requests-limit: 3
     versioning-strategy: increase-if-necessary
+    ignore:
+      - dependency-name: "symfony/*"
+        update-types:
+          - "version-update:semver-major"
     allow:
       - dependency-type: production
     groups:
