@@ -58,6 +58,31 @@ class ProfileTests(unittest.TestCase):
 		self.assertEqual(result.returncode, 0)
 		self.assertEqual(result.stdout, str(os.getuid()))
 
+	def test_collector_binding_accepts_split_and_legacy_but_not_mismatches(self):
+		self.write()
+		shutil.copyfile(SOURCE / 'collector-installation.php',
+			self.directory / 'collector-installation.php')
+		code = r"""
+			require $argv[1];
+			require $argv[2];
+			$profile = json_decode($argv[4], true, 16, JSON_THROW_ON_ERROR);
+			\Wikidebates\Mcp\verifyCollectorBinding($argv[3], $profile);
+			"""
+		state = '/srv/example/mcp-private'
+		farm = '/srv/example/wiki'
+		for release, profile, valid in (
+			(state + '/release-test', {'farm': farm}, True),
+			('/srv/example/releases/release-test', {'farm': farm, 'state_root': state}, True),
+			('/srv/example/releases/release-test', {'farm': farm}, False),
+			('/srv/example/releases/release-test', {'farm': farm, 'state_root': '/srv/other'}, False),
+			('/srv/example/releases/release-test', {'farm': '/srv/other', 'state_root': state}, False),
+			(state + '/release-test', {'farm': '/srv/other'}, False),
+		):
+			with self.subTest(release=release, profile=profile):
+				result = self.run_php(code, str(self.directory / 'installation.php'),
+					str(self.directory / 'collector-installation.php'), release, json.dumps(profile))
+				self.assertEqual(result.returncode == 0, valid, result.stderr)
+
 	def test_invalid_state_owner(self):
 		for value in ('0', '-1', '4294967295', "'5001'", 'true', 'null'):
 			with self.subTest(value=value):

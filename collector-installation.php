@@ -110,3 +110,15 @@ function loadCollectorProfile( string $release ): array {
 	}
 	return $row;
 }
+
+/** Bind a validated CLI collector profile to the independent HTTP state root. */
+function verifyCollectorBinding( string $release, array $profile ): void {
+	// Legacy releases and their mutable state shared one parent. In the split
+	// installation the protected release parent is deliberately different.
+	$stateRoot = $profile['state_root'] ?? dirname( $release );
+	if ( $profile['farm'] !== InstallationProfile::FARM_ROOT ||
+		$stateRoot !== InstallationProfile::PRIVATE_ROOT
+	) {
+		throw new RuntimeException( 'Collector profile mismatch' );
+	}
+}
