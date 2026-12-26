@@ -185,10 +185,40 @@ function wdiaMaintenanceStatus( $value ): array {
 	return $out;
 }
 
+/** Read the fixed release marker, not a mutable runtime-state record. */
+function wdiaReleaseMarker() {
+	$path = __DIR__ . '/SOURCE_COMMIT';
+	if ( !defined( InstallationProfile::class . '::RELEASE_READ_GID' ) ) {
+		return wdiaOpen( $path, 128 );
+	}
+	clearstatcache( true, __FILE__ );
+	clearstatcache( true, $path );
+	$source = @lstat( __FILE__ );
+	$s = @lstat( $path );
+	if ( !$source || !$s || ( $source['mode'] & 0170000 ) !== 0100000 ||
+		( $source['mode'] & 0022 ) !== 0 || $source['nlink'] !== 1 ||
+		$source['uid'] <= 0 || $source['uid'] === installationStateUid( __FILE__ ) ||
+		$source['gid'] !== InstallationProfile::RELEASE_READ_GID ||
+		( $s['mode'] & 0170777 ) !== 0100640 || $s['uid'] !== $source['uid'] ||
+		$s['gid'] !== $source['gid'] || $s['nlink'] !== 1 || $s['size'] !== 41 ||
+		@realpath( $path ) !== $path ) {
+		throw new RuntimeException( 'Unsafe release marker' );
+	}
+	$f = @fopen( $path, 'rb' );
+	$o = $f ? fstat( $f ) : false;
+	if ( !$o || $o['dev'] !== $s['dev'] || $o['ino'] !== $s['ino'] ||
+		$o['uid'] !== $s['uid'] || $o['gid'] !== $s['gid'] ||
+		$o['mode'] !== $s['mode'] || $o['nlink'] !== 1 || $o['size'] !== 41 ) {
+		if ( $f ) { fclose( $f ); }
+		throw new RuntimeException( 'Release marker changed' );
+	}
+	return $f;
+}
+
 function wdiaRuntimeStatus( string $directory ): array {
 	$out = [];
 	try {
-		$f = wdiaOpen( __DIR__ . '/SOURCE_COMMIT', 128 );
+		$f = wdiaReleaseMarker();
 		try { $commit = trim( stream_get_contents( $f, 129 ) ); }
 		finally { fclose( $f ); }
 		if ( jobHex( $commit, 40 ) ) { $out['mcp_commit'] = $commit; }
