@@ -549,6 +549,18 @@ function checkTaskFixtures(): void {
 			!str_contains( json_encode( $call ), 'private-marker' ), 'incident windows only expose allowlisted aggregates' );
 		check( !array_key_exists( 'dynamicTotalRequests', $day['windows'][0]['wikis']['FR'] ),
 			'legacy archives do not manufacture automation counters' );
+		check( !array_key_exists( 'max_children_events_at', $day['windows'][0]['fpm'] ), 'legacy warning evidence absent' );
+		$incident['windows'][0]['fpm']['end_at'] = $at;
+		foreach ( [ [ [], [] ], [ [ $at - 10, $at ], [ $at - 10, $at ] ],
+			[ [ $at + 1 ], null ], [ [ $at - 901 ], null ], [ [ $at, $at ], null ],
+			[ [ true ], null ], [ [ 'private-marker' ], null ], [ null, null ] ] as [ $events, $expected ] ) {
+			$incident['windows'][0]['fpm']['max_children_events_at'] = $events;
+			file_put_contents( $incidentPath, json_encode( $incident ) );
+			$projected = incidentWindows( $reports, 2, $now )['windows'][0]['fpm'];
+			check( array_key_exists( 'max_children_events_at', $projected )
+				&& $projected['max_children_events_at'] === $expected, 'bounded warning evidence' );
+		}
+		unset( $incident['windows'][0]['fpm']['max_children_events_at'], $incident['windows'][0]['fpm']['end_at'] );
 		$legacyTraffic = $incident['windows'][0]['wikis']['FR'];
 		$extraTraffic = [
 			'dynamicTotalRequests' => 110, 'apiPostTotalRequests' => 40, 'apiGetTotalRequests' => 30,
