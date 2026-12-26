@@ -212,6 +212,11 @@ function wdiaReleaseMarker() {
 		if ( $f ) { fclose( $f ); }
 		throw new RuntimeException( 'Release marker changed' );
 	}
+	$raw = stream_get_contents( $f, 42 );
+	if ( !is_string( $raw ) || preg_match( '/\\A[a-f0-9]{40}\\n\\z/D', $raw ) !== 1 || !rewind( $f ) ) {
+		fclose( $f );
+		throw new RuntimeException( 'Invalid release marker' );
+	}
 	return $f;
 }
 
