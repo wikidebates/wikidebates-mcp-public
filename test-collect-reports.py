@@ -629,7 +629,7 @@ class RequestCpuTests(unittest.TestCase):
 		self.tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(self.tmp.cleanup)
 		self.directory = Path(self.tmp.name).resolve()
-		self.now = collector.workload_day(int(collector.time.time())) + 3630
+		self.now = collector.workload_day(collector.REQUEST_CF_VALID_FROM - 86400) + 3630
 		self.end = (self.now - 30) // 300 * 300
 		self.start = self.end - 300
 
@@ -712,6 +712,32 @@ class RequestCpuTests(unittest.TestCase):
 			[[[0, 11, 1, 100000, 1, 100000]], [[0, 0, 1, 100000]]],
 			[[[0, 3, 1, 100000, 1, 100000]], [[0, 0, 1, 100000], [0, 0, 1, 100000]]]):
 			self.assertFalse(collector.request_cpu_row_valid(row[:9] + [bad], collector.workload_day(self.start), self.now))
+
+	def test_cloudflare_peer_snapshot(self):
+		at = collector.REQUEST_CF_VALID_FROM
+		for client, peer, expected in (
+			(b'192.0.2.1', b'173.245.48.0', 4),
+			(b'192.0.2.1', b'173.245.63.255', 4),
+			(b'192.0.2.1', b'173.245.64.0', 5),
+			(b'192.0.2.1', b'2606:4700::1', 4),
+			(b'192.0.2.1', b'::ffff:104.16.0.1', 4),
+			(b'104.16.0.1', b'192.0.2.1', 5),
+			(b'104.16.0.1', b'::1', 1),
+			(b'-', b'104.16.0.1', 3),
+		):
+			self.assertEqual(collector.request_cpu_transport(client, peer, at), expected)
+		for when in (at - 1, collector.REQUEST_CF_VALID_UNTIL, None):
+			self.assertEqual(collector.request_cpu_transport(b'192.0.2.1', b'104.16.0.1', when), 2)
+		start = at
+		end = start + 300
+		t = start + 10
+		ap = [self.apache(t, 1).replace(b'192.0.2.2', b'104.16.0.1'), self.apache(t, 2)]
+		fpm = [self.fpm(t, 1), self.fpm(t, 2)]
+		row = collector.project_request_cpu(self.source(ap), self.source(fpm), start, end, end + 30)
+		self.assertEqual(row[9][1], [[0, 4, 1, 100000], [0, 5, 1, 100000]])
+		self.assertTrue(collector.request_cpu_row_valid(row, collector.workload_day(start), end + 30))
+		self.assertNotIn('104.16.0.1', json.dumps(row))
+		self.assertNotIn('192.0.2', json.dumps(row))
 
 	def test_original_route_labels_and_escaped_agent(self):
 		t = self.start + 10

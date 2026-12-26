@@ -1327,7 +1327,21 @@ REQUEST_APACHE_ROUTES = {
 	b'index_property_title': 12, b'index_category_title': 13,
 }
 REQUEST_APACHE_PAGED = {4: 14, 5: 15, 12: 16, 13: 17}
-REQUEST_CPU_TRANSPORTS = ('both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown')
+REQUEST_CPU_TRANSPORTS = ('both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown',
+	'cloudflare_peer_snapshot', 'other_remote_peer_snapshot')
+# Official https://www.cloudflare.com/ips-v4 and /ips-v6, reviewed 2026-12-26.
+# A dated snapshot, not an authentication or firewall allowlist. No network
+# fetch on the collector tick. Renew by reviewing the official lists.
+REQUEST_CF_VALID_FROM = 1798300800  # 2026-12-26 16:00 UTC
+REQUEST_CF_VALID_UNTIL = REQUEST_CF_VALID_FROM + 30 * 86400
+REQUEST_CF_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+	'173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+	'141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+	'197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+	'104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+	'2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
+	'2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+))
 REQUEST_CPU_COUNTS = ('old_format', 'invalid_token', 'no_id', 'ambiguous',
 	'unmatched', 'inconsistent', 'matched', 'other_script')
 REQUEST_ID = rb'[A-Za-z0-9_@-]{16,128}'
@@ -1447,20 +1461,24 @@ def request_cpu_original_route(family, is_index, route, pagination):
 	return family, 1
 
 
-def request_cpu_transport(client, peer):
-	"""Connection evidence only. Even loopback is not a trusted user."""
-	def loopback(raw):
+def request_cpu_transport(client, peer, observed_at=None):
+	"""Connection evidence only; never authenticate from IP membership."""
+	def parse_address(raw):
 		if not 1 <= len(raw) <= 64 or b'%' in raw:
 			raise ValueError('invalid address')
 		address = ipaddress.ip_address(raw.decode('ascii'))
 		if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
 			address = address.ipv4_mapped
-		return address.is_loopback
+		return address
 	try:
-		peer_local, client_local = loopback(peer), loopback(client)
+		peer_address, client_address = parse_address(peer), parse_address(client)
 	except (ValueError, UnicodeError):
 		return 3
-	return (0 if client_local else 1) if peer_local else 2
+	if peer_address.is_loopback:
+		return 0 if client_address.is_loopback else 1
+	if observed_at is None or not REQUEST_CF_VALID_FROM <= observed_at < REQUEST_CF_VALID_UNTIL:
+		return 2
+	return 4 if any(peer_address in network for network in REQUEST_CF_NETWORKS) else 5
 
 
 # Positive-only records from the reviewed MediaWiki pre-execution hook.
@@ -1576,7 +1594,7 @@ def project_request_cpu(apache_log, fpm_log, start, end, now, marker_observation
 		if rid in apache:
 			duplicates.add(rid)
 		else:
-			apache[rid] = (began, finished, host.lower(), method, status, request_cpu_transport(client, peer), route, pagination, auth, return_key)
+			apache[rid] = (began, finished, host.lower(), method, status, request_cpu_transport(client, peer, finished // 1000000), route, pagination, auth, return_key)
 
 	fpm_times, rows, fpm_ids = [], [], set()
 	fpm_invalid = 0
