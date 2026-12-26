@@ -1006,6 +1006,18 @@ class IncidentReportTests(unittest.TestCase):
 			self.assertEqual(row['wikis']['FR']['dynamicRequests'], 99)
 			self.assertEqual(row['fpm']['access_source'], 'truncated')
 			self.assertEqual(row['fpm']['completed'], 0)
+			self.assertNotIn('max_children_events_at', row['fpm'])
+			path = record('20261213080000')
+			data = json.loads(path.read_text())
+			stamp = row['at']
+			data['fpm_probe']['end_utc'] = data['observed_utc']
+			match = collector.INCIDENT_NAME.fullmatch(path.name)
+			for events, expected in (([], []), ([stamp-10, stamp], [stamp-10, stamp]),
+					([stamp+1], None), ([stamp-901], None), ([stamp, stamp], None),
+					([True], None), (['private-marker'], None), (None, None)):
+				data['fpm_probe']['max_children_events_at'] = events
+				_, projected = collector.project_incident(data, match, now)
+				self.assertEqual(projected['fpm']['max_children_events_at'], expected)
 			self.assertEqual(len(row['fpm']['slow_groups']), 1)
 			self.assertNotIn('private-marker', json.dumps(result))
 			self.assertNotIn('incident_id', json.dumps(result))

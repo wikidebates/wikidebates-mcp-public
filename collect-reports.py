@@ -433,6 +433,14 @@ def project_incident(raw, match, now):
 			fpm['end_at'] = incident_time(probe.get('end_utc'))
 		except (ValueError, OverflowError):
 			fpm['end_at'] = None
+		if 'max_children_events_at' in probe:
+			events = probe['max_children_events_at']
+			end = fpm['end_at']
+			fpm['max_children_events_at'] = (
+				events if type(end) is int and at - 900 <= end <= at + 60
+				and isinstance(events, list) and len(events) <= 5
+				and all(type(t) is int and end - 900 <= t <= end for t in events)
+				and events == sorted(set(events)) else None)
 		groups = probe.get('slow_groups')
 		fpm['slow_groups'] = []
 		for row in (groups[:3] if isinstance(groups, list) else []):

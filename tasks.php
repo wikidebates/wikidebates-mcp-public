@@ -1450,6 +1450,24 @@ function incidentWindows( string $directory, int $page, int $now, bool $includeR
 				'access_state' => [ 'recent', 'no_recent_entries', 'empty', 'partial_format', 'unavailable' ] ] as $key => $valid ) {
 				$fpm[$key] = in_array( $probe[$key] ?? null, $valid, true ) ? $probe[$key] : null;
 			}
+			if ( array_key_exists( 'max_children_events_at', $probe ) ) {
+				$events = $probe['max_children_events_at'];
+				$end = $fpm['end_at'] ?? null;
+				$valid = is_int( $end ) && $end >= $row['at'] - 900 && $end <= $row['at'] + 60
+					&& is_array( $events ) && array_is_list( $events ) && count( $events ) <= 5;
+				$previous = null;
+				if ( $valid ) {
+					foreach ( $events as $event ) {
+						if ( !is_int( $event ) || $event < $end - 900 || $event > $end
+							|| ( $previous !== null && $event <= $previous ) ) {
+							$valid = false;
+							break;
+						}
+						$previous = $event;
+					}
+				}
+				$fpm['max_children_events_at'] = $valid ? $events : null;
+			}
 			$fpm['slow_groups'] = [];
 			foreach ( array_slice( is_array( $probe['slow_groups'] ?? null ) ? $probe['slow_groups'] : [], 0, 3 ) as $group ) {
 				if ( is_array( $group ) && in_array( $group['site'] ?? null, $sites, true ) &&
