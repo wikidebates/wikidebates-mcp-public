@@ -2011,4 +2011,89 @@ function checkPythonClientIntegration( Config $config, $validator, Closure $sign
 
 checkPythonClientIntegration( $config, $validator, $sign, $status, $message );
 
+function checkTerminalIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$path = '/run/example-terminal/client.sock';
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, terminalClientSocket: $path );
+	$calls = [];
+	$fixture = null;
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): ?array {
+		$calls[] = [ $socket, $request ];
+		return $fixture;
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, terminalClientExchange: $exchange );
+	};
+	$read = $sign();
+	$token = $sign( [ 'scope' => SCOPE . ' ' . TERMINAL_SCOPE ] );
+	$list = $message( 'tools/list' );
+	$disabled = array_column( json_decode( (string)$send( $config, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $disabled ) === 6 && count( $tools ) === 8, 'terminal adds exactly two opt-in tools' );
+	foreach ( [ TERMINAL_SUBMIT, TERMINAL_PROCESS ] as $name ) {
+		check( !isset( $disabled[$name] ) && $tools[$name]['securitySchemes'] === [
+			[ 'type' => 'oauth2', 'scopes' => [ SCOPE, TERMINAL_SCOPE ] ]
+		], 'terminal dedicated scope ' . $name );
+	}
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, TERMINAL_SCOPE ], 'terminal scope only when enabled' );
+	check( requestBodyLimit( $config ) === MAX_BODY && requestBodyLimit( $enabled ) === PYTHON_HTTP_LIMIT,
+		'terminal bounded opt-in body limit' );
+	$id = str_repeat( 'a', 32 );
+	$argv = array_merge( [ '/usr/bin/printf', '%s', '$(literal); é' ], array_map( 'strval', range( 0, 12 ) ) );
+	$payload = [ 'request_id' => $id, 'cwd' => '/tmp', 'argv' => $argv ];
+	$call = $message( 'tools/call', [ 'name' => TERMINAL_SUBMIT, 'arguments' => $payload ] );
+	$state = [ 'id' => $id, 'state' => 'submitted', 'created' => 100, 'updated' => 100, 'exit_code' => null, 'detail' => null ];
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => $state ];
+	check( $send( $enabled, $read, $call )->getStatusCode() === 403 &&
+		$send( $enabled, $sign( [ 'scope' => TERMINAL_SCOPE ] ), $call )->getStatusCode() === 403 &&
+		$calls === [], 'terminal requires original identity and both scopes' );
+	$body = (string)$send( $enabled, $token, $call )->getBody();
+	check( json_decode( $body, true )['result']['structuredContent'] === $fixture && count( $calls ) === 1,
+		'terminal exactly one exchange and projected receipt' );
+	$request = $calls[0][1];
+	$decoded = json_decode( base64_decode( $request['payload'], true ), true, 16, JSON_THROW_ON_ERROR );
+	check( $calls[0][0] === $path && $request['token'] === $token && $request['operation'] === 'terminal.submit' &&
+		$decoded === [ 'schema' => 1, 'request_id' => $id, 'cwd' => '/tmp', 'command' => null, 'argv' => $argv ] &&
+		!str_contains( $body, $token ) && !str_contains( $body, $path ), 'terminal literal UTF-8 and argv order through existing transport' );
+	$calls = [];
+	$body = (string)$send( $enabled, $token, $message( 'tools/call', [ 'name' => TERMINAL_SUBMIT,
+		'arguments' => $payload + [ 'command' => 'true' ] ] ) )->getBody();
+	check( json_decode( $body, true )['result']['structuredContent'] === TERMINAL_UNKNOWN && $calls === [],
+		'terminal mutually exclusive argv and shell' );
+	check( terminalSubmitParameters( $id, 'relative', 'true', [] ) === null &&
+		terminalSubmitParameters( $id, '', '', [] ) === null &&
+		terminalSubmitParameters( $id, '', "a\0b", [] ) === null &&
+		terminalSubmitParameters( str_repeat( '0', 32 ), '', 'true', [] ) === null,
+		'terminal rejects invalid parameters' );
+	$poll = $message( 'tools/call', [ 'name' => TERMINAL_PROCESS, 'arguments' => [ 'action' => 'output',
+		'id' => $id, 'limit' => 3 ] ] );
+	$done = array_replace( $state, [ 'state' => 'succeeded', 'exit_code' => 0, 'detail' => 'success' ] );
+	$fixture['result'] = $done + [ 'stream' => 'stdout', 'offset' => 0, 'next_offset' => 3, 'encoding' => 'base64',
+		'data' => base64_encode( 'abc' ), 'output_is_untrusted' => true, 'at_limit' => false, 'complete' => true ];
+	check( json_decode( (string)$send( $enabled, $token, $poll )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		count( $calls ) === 1 && $calls[0][1]['operation'] === 'terminal.process',
+		'terminal paginated untrusted output' );
+	$fixture['result']['next_offset'] = 999;
+	check( json_decode( (string)$send( $enabled, $token, $poll )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'terminal rejects inconsistent output receipt' );
+	$fixture['result'] = [ 'jobs' => [ $done ] ];
+	$recent = $message( 'tools/call', [ 'name' => TERMINAL_PROCESS, 'arguments' => [ 'action' => 'list' ] ] );
+	check( json_decode( (string)$send( $enabled, $token, $recent )->getBody(), true )['result']['structuredContent'] === $fixture,
+		'terminal recent ledger listing' );
+	$refused = false;
+	try {
+		new Config( $config->issuer, $config->subjectSha256, $config->client, pythonClientSocket: $path, terminalClientSocket: $path );
+	} catch ( RuntimeException ) { $refused = true; }
+	check( $refused && terminalProcessParameters( 'output', $id, 'stdout', 0, 8193 ) === null,
+		'terminal socket and pagination restrictions' );
+}
+
+checkTerminalIntegration( $config, $validator, $sign, $status, $message );
+
 echo "MCP_SERVICE_TEST=PASS\n";

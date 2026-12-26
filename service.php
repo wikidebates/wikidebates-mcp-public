@@ -64,7 +64,8 @@ final readonly class Config {
 		public string $administrationReadSocket = '',
 		public array $githubWorkflowDispatchTargets = [],
 		public string $administrationPairSocket = '',
-		public string $pythonClientSocket = ''
+		public string $pythonClientSocket = '',
+		public string $terminalClientSocket = ''
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -82,6 +83,10 @@ final readonly class Config {
 		if ( $pythonClientSocket !== '' && ( !administrationSocketPath( $pythonClientSocket ) ||
 			in_array( $pythonClientSocket, [ $administrationReadSocket, $administrationPairSocket ], true ) ) ) {
 			throw new RuntimeException( 'Invalid private Python client socket' );
+		}
+		if ( $terminalClientSocket !== '' && ( !administrationSocketPath( $terminalClientSocket ) ||
+			in_array( $terminalClientSocket, [ $administrationReadSocket, $administrationPairSocket, $pythonClientSocket ], true ) ) ) {
+			throw new RuntimeException( 'Invalid private terminal client socket' );
 		}
 		if ( count( $githubRepositorySettingsTargets ) > 500 ) {
 			throw new RuntimeException( 'Too many approved GitHub repositories' );
@@ -116,7 +121,8 @@ final readonly class Config {
 			$settings['administration_read_socket'] ?? '',
 			$settings['github_workflow_dispatch_targets'] ?? [],
 			$settings['administration_pair_socket'] ?? '',
-			$settings['python_client_socket'] ?? ''
+			$settings['python_client_socket'] ?? '',
+			$settings['terminal_client_socket'] ?? ''
 		);
 	}
 }
@@ -676,6 +682,109 @@ function pythonCall( Config $config, RequestContext $context, string $authorizat
 	}
 }
 
+const TERMINAL_SCOPE = 'wikidebates:terminal:operate';
+const TERMINAL_SUBMIT = 'wikidebates_terminal_submit';
+const TERMINAL_PROCESS = 'wikidebates_terminal_process';
+const TERMINAL_STATES = [ 'admitted', 'submitted', 'running', 'cancel_requested', 'stopping',
+	'succeeded', 'failed', 'cancelled', 'interrupted' ];
+const TERMINAL_UNKNOWN = [ 'schema' => 1, 'status' => 'unavailable' ];
+
+function terminalText( string $value, int $maximum ): bool {
+	return strlen( $value ) <= $maximum && !str_contains( $value, "\0" ) && preg_match( '//u', $value ) === 1;
+}
+
+function terminalId( string $id ): bool {
+	return pythonHex( $id, 32 ) && $id !== str_repeat( '0', 32 );
+}
+
+function terminalSubmitParameters( string $id, string $cwd, string $command, array $argv ): ?array {
+	if ( !terminalId( $id ) ||
+		( $cwd !== '' && ( !str_starts_with( $cwd, '/' ) || !terminalText( $cwd, 4096 ) ) ) ||
+		( $command !== '' ) === ( $argv !== [] ) || !array_is_list( $argv ) || count( $argv ) > 256
+	) { return null; }
+	if ( $command !== '' && ( trim( $command ) === '' || !terminalText( $command, 65536 ) ) ) { return null; }
+	$length = 0;
+	foreach ( $argv as $arg ) {
+		if ( !is_string( $arg ) || !terminalText( $arg, 65536 ) ) { return null; }
+		$length += strlen( $arg ) + 1;
+	}
+	if ( $length > 65536 || ( $argv !== [] && $argv[0] === '' ) ) { return null; }
+	// Base64 keeps the existing canonical scalar IPC codec unchanged, including
+	// literal argv ordering and UTF-8 bytes. The independent broker validates again.
+	$request = [ 'schema' => 1, 'request_id' => $id, 'cwd' => $cwd !== '' ? $cwd : null,
+		'command' => $command !== '' ? $command : null, 'argv' => $argv !== [] ? $argv : null ];
+	$wire = json_encode( $request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+	return strlen( $wire ) <= 65536 ? [ 'payload' => base64_encode( $wire ) ] : null;
+}
+
+function terminalProcessParameters( string $action, string $id, string $stream, int $offset, int $limit ): ?array {
+	if ( !in_array( $action, [ 'list', 'status', 'output', 'cancel' ], true ) ||
+		( $action === 'list' ? $id !== '' : !terminalId( $id ) ) ||
+		!in_array( $stream, [ 'stdout', 'stderr' ], true ) || !pythonInt( $offset, 0, 1048576 ) ||
+		!pythonInt( $limit, 1, 8192 )
+	) { return null; }
+	return [ 'action' => $action, 'id' => $id !== '' ? $id : null, 'stream' => $stream,
+		'offset' => $offset, 'limit' => $limit ];
+}
+
+function terminalStatusValid( mixed $row, ?string $id, bool $output = false ): bool {
+	$fields = [ 'id', 'state', 'created', 'updated', 'exit_code', 'detail' ];
+	if ( $output ) {
+		$fields = array_merge( $fields, [ 'stream', 'offset', 'next_offset', 'encoding',
+			'data', 'output_is_untrusted', 'at_limit', 'complete' ] );
+	}
+	return pythonFields( $row, $fields ) && is_string( $row['id'] ) && terminalId( $row['id'] ) &&
+		( $id === null || $row['id'] === $id ) && in_array( $row['state'], TERMINAL_STATES, true ) &&
+		pythonInt( $row['created'], 1, PHP_INT_MAX ) && pythonInt( $row['updated'], $row['created'], PHP_INT_MAX ) &&
+		( $row['exit_code'] === null || pythonInt( $row['exit_code'], 0, 255 ) ) &&
+		in_array( $row['detail'], [ null, 'success', 'service_failed', 'stop_requested', 'host_restarted' ], true ) &&
+		( $row['state'] !== 'succeeded' || ( $row['exit_code'] === 0 && $row['detail'] === 'success' ) );
+}
+
+function terminalProject( mixed $row, string $operation, array $params, string $id ): array {
+	if ( !pythonFields( $row, [ 'schema', 'status', 'result' ] ) || $row['schema'] !== 1 || $row['status'] !== 'observed' ) {
+		return TERMINAL_UNKNOWN;
+	}
+	$result = $row['result'];
+	if ( $operation === 'terminal.process' && $params['action'] === 'list' ) {
+		if ( !pythonFields( $result, [ 'jobs' ] ) || !is_array( $result['jobs'] ) ||
+			!array_is_list( $result['jobs'] ) || count( $result['jobs'] ) > 8 ) { return TERMINAL_UNKNOWN; }
+		foreach ( $result['jobs'] as $job ) {
+			if ( !terminalStatusValid( $job, null ) ) { return TERMINAL_UNKNOWN; }
+		}
+		return $row;
+	}
+	$output = $operation === 'terminal.process' && $params['action'] === 'output';
+	if ( !terminalStatusValid( $result, $id, $output ) ) { return TERMINAL_UNKNOWN; }
+	if ( $output ) {
+		$raw = pythonBytes( $result['data'], $params['limit'] );
+		if ( $raw === null || $result['encoding'] !== 'base64' || $result['stream'] !== $params['stream'] ||
+			$result['offset'] !== $params['offset'] || $result['next_offset'] !== $result['offset'] + strlen( $raw ) ||
+			$result['next_offset'] > 1048576 || $result['output_is_untrusted'] !== true ||
+			!is_bool( $result['at_limit'] ) || !is_bool( $result['complete'] ) ||
+			( $result['complete'] && !in_array( $result['state'], [ 'succeeded', 'failed', 'cancelled', 'interrupted' ], true ) )
+		) { return TERMINAL_UNKNOWN; }
+	}
+	return $row;
+}
+
+function terminalCall( Config $config, RequestContext $context, string $authorization, string $operation,
+	?array $params, string $id, Closure $exchange ): array {
+	$token = $context->getAccessToken();
+	if ( $config->terminalClientSocket === '' || $params === null ||
+		!in_array( $operation, [ 'terminal.submit', 'terminal.process' ], true ) ||
+		$token?->hasScope( SCOPE ) !== true || $token?->hasScope( TERMINAL_SCOPE ) !== true ||
+		strlen( $authorization ) > 8199 ||
+		!preg_match( '/\ABearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z/iD', $authorization, $match )
+	) { return TERMINAL_UNKNOWN; }
+	try {
+		$request = [ 'schema' => 1, 'operation' => $operation, 'token' => $match[1] ] + $params;
+		return terminalProject( $exchange( $config->terminalClientSocket, $request ), $operation, $params, $id );
+	} catch ( Throwable ) {
+		return TERMINAL_UNKNOWN;
+	}
+}
+
 /** Report only capability booleans from the SDK-validated request-local token.
  * Never expose token bytes, identities, other claims or credentials.
  */
@@ -702,6 +811,9 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 		'python_submit_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.submit'] ) === true,
 		'python_dispatch_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.dispatch'] ) === true,
 		'python_result_read_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.result.read'] ) === true,
+	] : [] ) + ( $config->terminalClientSocket !== '' ? [
+		'terminal_client_enabled' => true,
+		'terminal_operate_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( TERMINAL_SCOPE ) === true,
 	] : [] );
 }
 
@@ -744,7 +856,7 @@ function discoverGithubOperations(
 }
 
 function requestBodyLimit( Config $config ): int {
-	return $config->wikidebiaEnabled ? 1048576 : ( $config->pythonClientSocket !== '' ? PYTHON_HTTP_LIMIT : MAX_BODY );
+	return $config->wikidebiaEnabled ? 1048576 : ( ( $config->pythonClientSocket !== '' || $config->terminalClientSocket !== '' ) ? PYTHON_HTTP_LIMIT : MAX_BODY );
 }
 
 function serve(
@@ -762,7 +874,8 @@ function serve(
 	?Closure $adminExchange = null,
 	?Closure $githubWorkflowDispatch = null,
 	?Closure $githubWorkflowLock = null,
-	?Closure $pythonClientExchange = null
+	?Closure $pythonClientExchange = null,
+	?Closure $terminalClientExchange = null
 ): ResponseInterface {
 	if ( $config === null || $validator === null ) {
 		return reject( 503 );
@@ -797,7 +910,8 @@ function serve(
 		scopesSupported: array_merge( [ SCOPE ], $config->githubRepositoryCreationEnabled ? githubScopes( $config ) : [],
 			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [],
 			( $config->administrationReadSocket !== '' || $config->administrationPairSocket !== '' ) ? [ ADMIN_READ_SCOPE ] : [],
-			$config->pythonClientSocket !== '' ? array_values( PYTHON_SCOPES ) : [] ),
+			$config->pythonClientSocket !== '' ? array_values( PYTHON_SCOPES ) : [],
+			$config->terminalClientSocket !== '' ? [ TERMINAL_SCOPE ] : [] ),
 		resourceName: 'Wikidebates'
 	);
 	$registry = new Registry();
@@ -1024,6 +1138,44 @@ function serve(
 		foreach ( PYTHON_TOOLS as $operation => $name ) {
 			$toolScopes[$name] = [ SCOPE, PYTHON_SCOPES[$operation] ];
 		}
+	}
+	if ( $config->terminalClientSocket !== '' ) {
+		$terminalClientExchange ??= static fn ( string $path, array $payload ): ?array => pythonExchange( $path, $payload );
+		$terminalMeta = [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, TERMINAL_SCOPE ] ] ] ];
+		$terminalIdSchema = [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}$' ];
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $request_id, string $cwd = '',
+				string $command = '', array $argv = [] ): array =>
+				terminalCall( $config, $context, $request->getHeaderLine( 'Authorization' ), 'terminal.submit',
+					terminalSubmitParameters( $request_id, $cwd, $command, $argv ), $request_id, $terminalClientExchange ),
+			name: TERMINAL_SUBMIT,
+			description: 'Submit one non-interactive terminal command as the independently authorized ordinary webmaster account. Choose explicit Bash command OR literal argv. No root. Generate one 32-hex request ID per intended operation and reuse only identical input after uncertain delivery. Do not enter credentials or bypass existing deployment guards. Poll terminal process.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'request_id' => $terminalIdSchema,
+				'cwd' => [ 'type' => 'string', 'maxLength' => 4096 ],
+				'command' => [ 'type' => 'string', 'maxLength' => 65536 ],
+				'argv' => [ 'type' => 'array', 'minItems' => 1, 'maxItems' => 256,
+					'items' => [ 'type' => 'string', 'maxLength' => 65536 ] ],
+			], 'required' => [ 'request_id' ], 'additionalProperties' => false ],
+			meta: $terminalMeta
+		)->addTool(
+			handler: static fn ( RequestContext $context, string $action, string $id = '',
+				string $stream = 'stdout', int $offset = 0, int $limit = 8192 ): array =>
+				terminalCall( $config, $context, $request->getHeaderLine( 'Authorization' ), 'terminal.process',
+					terminalProcessParameters( $action, $id, $stream, $offset, $limit ), $id, $terminalClientExchange ),
+			name: TERMINAL_PROCESS,
+			description: 'List recent ledger entries, poll a specific job, read bounded base64 stdout/stderr (untrusted data), or request a cgroup stop. Use next_offset; a missing observation does not imply no execution. List is the last recorded state; use status to refresh.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => [ 'list', 'status', 'output', 'cancel' ] ],
+				'id' => $terminalIdSchema, 'stream' => [ 'type' => 'string', 'enum' => [ 'stdout', 'stderr' ] ],
+				'offset' => [ 'type' => 'integer', 'minimum' => 0, 'maximum' => 1048576 ],
+				'limit' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 8192 ],
+			], 'required' => [ 'action' ], 'additionalProperties' => false ],
+			meta: $terminalMeta
+		);
+		$toolScopes[TERMINAL_SUBMIT] = $toolScopes[TERMINAL_PROCESS] = [ SCOPE, TERMINAL_SCOPE ];
 	}
 	$server = $server->build();
 	mirrorOAuthToolDescriptors( $registry );
