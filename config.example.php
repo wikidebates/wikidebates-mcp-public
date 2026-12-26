@@ -14,6 +14,8 @@ return [
 	'python_client_socket' => '',
 	// Empty disables the general non-root terminal; independent local grant required.
 	'terminal_client_socket' => '',
+	// Separate privileged service scope and independent root grant.
+	'service_management_enabled' => false,
 	// Empty disables settings writes; keyed by explicitly approved immutable repository ID.
 	'github_repository_settings_targets' => [],
 	// Requires the exact Minerva ID/name in the settings allowlist and settings OAuth scope.

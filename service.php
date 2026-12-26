@@ -65,7 +65,8 @@ final readonly class Config {
 		public array $githubWorkflowDispatchTargets = [],
 		public string $administrationPairSocket = '',
 		public string $pythonClientSocket = '',
-		public string $terminalClientSocket = ''
+		public string $terminalClientSocket = '',
+		public bool $serviceManagementEnabled = false
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -87,6 +88,9 @@ final readonly class Config {
 		if ( $terminalClientSocket !== '' && ( !administrationSocketPath( $terminalClientSocket ) ||
 			in_array( $terminalClientSocket, [ $administrationReadSocket, $administrationPairSocket, $pythonClientSocket ], true ) ) ) {
 			throw new RuntimeException( 'Invalid private terminal client socket' );
+		}
+		if ( $serviceManagementEnabled && $terminalClientSocket === '' ) {
+			throw new RuntimeException( 'Privileged service management requires the independent broker' );
 		}
 		if ( count( $githubRepositorySettingsTargets ) > 500 ) {
 			throw new RuntimeException( 'Too many approved GitHub repositories' );
@@ -122,7 +126,8 @@ final readonly class Config {
 			$settings['github_workflow_dispatch_targets'] ?? [],
 			$settings['administration_pair_socket'] ?? '',
 			$settings['python_client_socket'] ?? '',
-			$settings['terminal_client_socket'] ?? ''
+			$settings['terminal_client_socket'] ?? '',
+			( $settings['service_management_enabled'] ?? false ) === true
 		);
 	}
 }
@@ -683,11 +688,41 @@ function pythonCall( Config $config, RequestContext $context, string $authorizat
 }
 
 const TERMINAL_SCOPE = 'wikidebates:terminal:operate';
+const SERVICE_SCOPE = 'wikidebates:administration:operate';
+const SERVICE_MANAGE = 'wikidebates_admin_service';
+const SERVICE_UNITS = [ 'apache2.service', 'php8.4-fpm.service' ];
 const TERMINAL_SUBMIT = 'wikidebates_terminal_submit';
 const TERMINAL_PROCESS = 'wikidebates_terminal_process';
 const TERMINAL_STATES = [ 'admitted', 'submitted', 'running', 'cancel_requested', 'stopping',
 	'succeeded', 'failed', 'cancelled', 'interrupted' ];
 const TERMINAL_UNKNOWN = [ 'schema' => 1, 'status' => 'unavailable' ];
+
+function serviceManage( Config $config, RequestContext $context, string $authorization,
+	string $action, string $requestId, string $unit, Closure $exchange ): array {
+	$token = $context->getAccessToken();
+	if ( !$config->serviceManagementEnabled || $config->terminalClientSocket === '' ||
+		!in_array( $action, [ 'reload', 'status' ], true ) || !terminalId( $requestId ) ||
+		!in_array( $unit, SERVICE_UNITS, true ) || $token?->hasScope( SCOPE ) !== true ||
+		$token?->hasScope( SERVICE_SCOPE ) !== true || strlen( $authorization ) > 8199 ||
+		!preg_match( '/\ABearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z/iD', $authorization, $match )
+	) { return TERMINAL_UNKNOWN; }
+	try {
+		$row = $exchange( $config->terminalClientSocket, [ 'schema' => 1,
+			'operation' => 'service.manage', 'token' => $match[1], 'action' => $action,
+			'id' => $requestId, 'unit' => $unit ] );
+		if ( !pythonFields( $row, [ 'schema', 'status', 'result' ] ) ||
+			$row['schema'] !== 1 || $row['status'] !== 'observed' ) { return TERMINAL_UNKNOWN; }
+		$result = $row['result'];
+		if ( !pythonFields( $result, [ 'id', 'unit', 'state', 'created', 'updated' ] ) ||
+			$result['id'] !== $requestId || $result['unit'] !== $unit ||
+			!in_array( $result['state'], [ 'claimed', 'succeeded', 'blocked', 'uncertain' ], true ) ||
+			!is_int( $result['created'] ) || $result['created'] <= 0 ||
+			!is_int( $result['updated'] ) || $result['updated'] < $result['created'] ) { return TERMINAL_UNKNOWN; }
+		return $row;
+	} catch ( Throwable ) {
+		return TERMINAL_UNKNOWN;
+	}
+}
 
 function terminalText( string $value, int $maximum ): bool {
 	return strlen( $value ) <= $maximum && !str_contains( $value, "\0" ) && preg_match( '//u', $value ) === 1;
@@ -814,6 +849,9 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 	] : [] ) + ( $config->terminalClientSocket !== '' ? [
 		'terminal_client_enabled' => true,
 		'terminal_operate_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( TERMINAL_SCOPE ) === true,
+	] : [] ) + ( $config->serviceManagementEnabled ? [
+		'service_management_enabled' => true,
+		'service_management_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( SERVICE_SCOPE ) === true,
 	] : [] );
 }
 
@@ -911,7 +949,8 @@ function serve(
 			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [],
 			( $config->administrationReadSocket !== '' || $config->administrationPairSocket !== '' ) ? [ ADMIN_READ_SCOPE ] : [],
 			$config->pythonClientSocket !== '' ? array_values( PYTHON_SCOPES ) : [],
-			$config->terminalClientSocket !== '' ? [ TERMINAL_SCOPE ] : [] ),
+			$config->terminalClientSocket !== '' ? [ TERMINAL_SCOPE ] : [],
+			$config->serviceManagementEnabled ? [ SERVICE_SCOPE ] : [] ),
 		resourceName: 'Wikidebates'
 	);
 	$registry = new Registry();
@@ -1176,6 +1215,24 @@ function serve(
 			meta: $terminalMeta
 		);
 		$toolScopes[TERMINAL_SUBMIT] = $toolScopes[TERMINAL_PROCESS] = [ SCOPE, TERMINAL_SCOPE ];
+	}
+	if ( $config->serviceManagementEnabled ) {
+		$terminalClientExchange ??= static fn ( string $path, array $payload ): ?array => pythonExchange( $path, $payload );
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $action, string $request_id, string $unit ): array =>
+				serviceManage( $config, $context, $request->getHeaderLine( 'Authorization' ),
+					$action, $request_id, $unit, $terminalClientExchange ),
+			name: SERVICE_MANAGE,
+			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => [ 'reload', 'status' ] ],
+				'request_id' => [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}$' ],
+				'unit' => [ 'type' => 'string', 'enum' => SERVICE_UNITS ],
+			], 'required' => [ 'action', 'request_id', 'unit' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ] ]
+		);
+		$toolScopes[SERVICE_MANAGE] = [ SCOPE, SERVICE_SCOPE ];
 	}
 	$server = $server->build();
 	mirrorOAuthToolDescriptors( $registry );
