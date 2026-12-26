@@ -19,6 +19,17 @@ function wremove( string $path ): void {
 $root = __DIR__ . '/.wdia-test-' . bin2hex( random_bytes( 8 ) );
 mkdir( $root, 0700 );
 try {
+	// Use a disposable marker only in the source checkout, never replace one.
+	$marker = __DIR__ . '/SOURCE_COMMIT';
+	if ( !file_exists( $marker ) && !is_link( $marker ) ) {
+		try {
+			file_put_contents( $marker, str_repeat( 'c', 40 ) . "\n" );
+			chmod( $marker, 0600 );
+			wcheck( wdiaRuntimeStatus( $root )['mcp_commit'] === str_repeat( 'c', 40 ), 'legacy release marker' );
+			chmod( $marker, 0640 );
+			wcheck( !isset( wdiaRuntimeStatus( $root )['mcp_commit'] ), 'legacy marker rejects group-readable file' );
+		} finally { unlink( $marker ); }
+	}
 	mkdir( $root . '/jobs', 0700 );
 	touch( $root . '/queue.lock' );
 	chmod( $root . '/queue.lock', 0600 );
