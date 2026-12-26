@@ -33,7 +33,7 @@ try {
 	// A separate synthetic profile exercises the split reader without chown,
 	// root, live profiles or any relaxation of the private-state reader.
 	$source = stat( __DIR__ . '/wikidebia.php' );
-	if ( $source['uid'] > 0 && $source['gid'] > 0 ) {
+	if ( function_exists( 'proc_open' ) && $source['uid'] > 0 && $source['gid'] > 0 ) {
 		$fixture = $root . '/split-marker';
 		mkdir( $fixture, 0700 );
 		copy( __DIR__ . '/wikidebia.php', $fixture . '/wikidebia.php' );
