@@ -2112,6 +2112,39 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 	} catch ( RuntimeException ) { $refused = true; }
 	check( $refused && terminalProcessParameters( 'output', $id, 'stdout', 0, 8193 ) === null,
 		'terminal socket and pagination restrictions' );
+	$privileged = new Config( $config->issuer, $config->subjectSha256, $config->client,
+		terminalClientSocket: $path, serviceManagementEnabled: true );
+	$rootToken = $sign( [ 'scope' => SCOPE . ' ' . SERVICE_SCOPE ] );
+	$tools = array_column( json_decode( (string)$send( $privileged, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( count( $tools ) === 9 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
+		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ]
+	], 'service management is a separate opt-in scope and tool' );
+	$meta = json_decode( (string)$send( $privileged, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
+		'privileged scope published only with explicit enablement' );
+	$calls = [];
+	$serviceArgs = [ 'action' => 'reload', 'request_id' => $id, 'unit' => 'php8.4-fpm.service' ];
+	$serviceCall = $message( 'tools/call', [ 'name' => SERVICE_MANAGE, 'arguments' => $serviceArgs ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'id' => $id, 'unit' => 'php8.4-fpm.service', 'state' => 'succeeded', 'created' => 100, 'updated' => 101
+	] ];
+	check( $send( $privileged, $token, $serviceCall )->getStatusCode() === 403 && $calls === [],
+		'ordinary terminal scope cannot reload a privileged service' );
+	$body = (string)$send( $privileged, $rootToken, $serviceCall )->getBody();
+	check( json_decode( $body, true )['result']['structuredContent'] === $fixture && count( $calls ) === 1 &&
+		$calls[0][1] === [ 'schema' => 1, 'operation' => 'service.manage', 'token' => $rootToken,
+			'action' => 'reload', 'id' => $id, 'unit' => 'php8.4-fpm.service' ] &&
+		!str_contains( $body, $rootToken ), 'root service finite exchange and bounded receipt' );
+	$calls = [];
+	$fixture['result']['unit'] = 'apache2.service';
+	check( json_decode( (string)$send( $privileged, $rootToken, $serviceCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'privileged service receipt substitution rejected' );
+	$calls = [];
+	$bad = $message( 'tools/call', [ 'name' => SERVICE_MANAGE,
+		'arguments' => array_replace( $serviceArgs, [ 'unit' => 'sshd.service' ] ) ] );
+	$send( $privileged, $rootToken, $bad );
+	check( $calls === [], 'arbitrary unit refused before exchange' );
+
 }
 
 checkTerminalIntegration( $config, $validator, $sign, $status, $message );
