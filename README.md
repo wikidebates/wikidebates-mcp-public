@@ -2,6 +2,10 @@
 
 Portable PHP 8.4 service components and synthetic test suite for the Wikidebates MediaWiki 1.43 integration. This is a source candidate, not an installed service or a public administration endpoint.
 
+## Repository boundary — read before developing
+
+**This is the canonical development repository for portable MCP components**, including `collect-reports.py`, diagnostic projections, synthetic tests and Composer dependencies. Develop and validate changes to those components here first; do not maintain a second implementation in the private assembly. Site-specific profiles, credentials, permissions, provisioning and production release assembly remain in the private `wikidebates-mcp` repository. A successful public CI run is not production deployment authorization; use the existing private release procedure. Historical copies in CrawlerBurstProtection are not a development or deployment target.
+
 ## Dependency evolution
 
 Composer constraints describe compatible version ranges, not a permanent allowlist of individual releases. The committed lock records the exact versions and source references for one tested release. Daily Dependabot Composer proposals update that lock; compatible patches/minors are grouped, SDK patches are separate because it is pre-1.0, and larger changes can be proposed separately. Every proposal still needs the regular protected CI including locked install, dependency audit and full tests. No production `composer update` and no automatically granted host permission. Changed dependencies must take the audited locked-install route, rather than reuse an old vendor directory; a source-only rehearsal with unchanged dependencies may still reuse vendor. The public source owns Composer update proposals to avoid duplicate independent update campaigns in the private assembly.
