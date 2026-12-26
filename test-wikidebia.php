@@ -30,6 +30,71 @@ try {
 			wcheck( !isset( wdiaRuntimeStatus( $root )['mcp_commit'] ), 'legacy marker rejects group-readable file' );
 		} finally { unlink( $marker ); }
 	}
+	// A separate synthetic profile exercises the split reader without chown,
+	// root, live profiles or any relaxation of the private-state reader.
+	$source = stat( __DIR__ . '/wikidebia.php' );
+	if ( $source['uid'] > 0 && $source['gid'] > 0 ) {
+		$fixture = $root . '/split-marker';
+		mkdir( $fixture, 0700 );
+		copy( __DIR__ . '/wikidebia.php', $fixture . '/wikidebia.php' );
+		copy( __DIR__ . '/installation.php', $fixture . '/installation.php' );
+		chmod( $fixture . '/wikidebia.php', 0640 );
+		$identity = stat( $fixture . '/wikidebia.php' );
+		$script = <<<'PHP'
+namespace Wikidebates\Mcp;
+final class InstallationProfile {
+	const HOST = 'mcp.example.invalid';
+	const RESOURCE = 'https://mcp.example.invalid/mcp';
+	const PRIVATE_ROOT = '/fixture/private';
+	const FARM_ROOT = '/fixture/farm';
+	const DEPLOY_REQUEST_DIRECTORY = '/fixture/deploy';
+	const UPDATE_DIRECTORY = '/fixture/update';
+	const GITHUB_APP_ID = 1;
+	const GITHUB_INSTALLATION_ID = 2;
+	const MINERVA_REPOSITORY_ID = 3;
+	const STATE_UID = STATE_UID_PLACEHOLDER;
+	const RELEASE_READ_GID = GID_PLACEHOLDER;
+}
+require 'wikidebia.php';
+function rejected(): void {
+	try { $f = wdiaReleaseMarker(); } catch ( \RuntimeException ) { return; }
+	fclose( $f );
+	throw new \LogicException( 'Unsafe split marker accepted' );
+}
+$p = __DIR__ . '/SOURCE_COMMIT';
+$raw = str_repeat( 'd', 40 ) . "\n";
+file_put_contents( $p, $raw );
+chmod( $p, 0640 );
+$f = wdiaReleaseMarker();
+if ( stream_get_contents( $f ) !== $raw ) { exit( 1 ); }
+fclose( $f );
+foreach ( [ 0600, 0660 ] as $mode ) {
+	chmod( $p, $mode );
+	rejected();
+}
+chmod( $p, 0640 );
+file_put_contents( $p, str_repeat( 'g', 40 ) . "\n" );
+rejected();
+unlink( $p );
+file_put_contents( 'target', $raw );
+chmod( 'target', 0640 );
+symlink( 'target', $p );
+rejected();
+echo 'SPLIT_MARKER=PASS';
+PHP;
+		$script = str_replace( [ 'STATE_UID_PLACEHOLDER', 'GID_PLACEHOLDER' ],
+			[ (string)( $identity['uid'] === 1 ? 2 : 1 ), (string)$identity['gid'] ], $script );
+		$proc = proc_open( [ PHP_BINARY, '-r', $script ], [ 0 => [ 'pipe', 'r' ],
+			1 => [ 'pipe', 'w' ], 2 => [ 'pipe', 'w' ] ], $pipes, $fixture );
+		wcheck( is_resource( $proc ), 'split marker test process started' );
+		fclose( $pipes[0] );
+		$out = stream_get_contents( $pipes[1] );
+		$error = stream_get_contents( $pipes[2] );
+		fclose( $pipes[1] );
+		fclose( $pipes[2] );
+		wcheck( proc_close( $proc ) === 0 && $out === 'SPLIT_MARKER=PASS',
+			'split marker accepts only canonical protected marker: ' . $error );
+	}
 	mkdir( $root . '/jobs', 0700 );
 	touch( $root . '/queue.lock' );
 	chmod( $root . '/queue.lock', 0600 );
