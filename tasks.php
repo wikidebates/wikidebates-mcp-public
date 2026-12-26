@@ -1068,7 +1068,7 @@ function validRequestCpuDetails( mixed $details, array $groups ): bool {
 		$totals[$g[0]] = [ $g[1], $g[2] ];
 		$apiMinimum[$g[0]] = [ $g[3] + $g[5], $g[4] + $g[6] ];
 	}
-	$axes = [ [ $details[0], count( $details ) === 3 ? 18 : 11, 6 ], [ $details[1], 4, 4 ] ];
+	$axes = [ [ $details[0], count( $details ) === 3 ? 18 : 11, 6 ], [ $details[1], 6, 4 ] ];
 	if ( count( $details ) === 3 ) {
 		$axes[] = [ $details[2], 2, 4 ];
 	}
@@ -1340,11 +1340,11 @@ function requestCpuWindows( string $directory, int $page, int $now ): array {
 			'index_special_title', 'index_property_title', 'index_category_title',
 			'wiki_property_pagination_seen', 'wiki_category_pagination_seen', 'index_property_pagination_seen', 'index_category_pagination_seen' ],
 		'family_columns' => [ 'wiki_index', 'family_index', 'matched', 'cpu_usec', 'http_403_418_429_count', 'http_403_418_429_cpu_usec' ],
-		'connection_order' => [ 'both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown' ],
+		'connection_order' => [ 'both_loopback', 'loopback_peer_other_client', 'non_loopback_peer', 'unknown', 'cloudflare_peer_snapshot', 'other_remote_peer_snapshot' ],
 		'connection_columns' => [ 'wiki_index', 'connection_index', 'matched', 'cpu_usec' ],
 		'route_source_order' => [ 'apache_route_label', 'fpm_script_or_path' ],
 		'route_source_columns' => [ 'wiki_index', 'route_source_index', 'matched', 'cpu_usec' ],
-		'detail_note' => 'Legacy nine-column rows have no details; older two-axis details have no route-source partition. All axes partition the same matched requests; never sum across axes. Optional Apache labels record recognized original path or title parameter prefixes and positively observed pagination parameter names; no raw values. Labels are observational, not canonical MediaWiki namespace resolution. Missing pagination label does not prove absence; FPM fallback has no query or POST-body evidence. index_uri and wiki_other_title may include special pages or other namespaces/actions. HTTP codes are not proof of a particular extension or fast rejection. Connection classes are not authentication, and a non-loopback peer is not proof of a visitor.',
+		'detail_note' => 'Legacy nine-column rows have no details; older two-axis details have no route-source partition. All axes partition the same matched requests; never sum across axes. Optional Apache labels record recognized original path or title parameter prefixes and positively observed pagination parameter names; no raw values. Labels are observational, not canonical MediaWiki namespace resolution. Missing pagination label does not prove absence; FPM fallback has no query or POST-body evidence. index_uri and wiki_other_title may include special pages or other namespaces/actions. HTTP codes are not proof of a particular extension or fast rejection. Connection classes are not authentication. Legacy non_loopback_peer remains unsplit, including when the dated Cloudflare snapshot is unavailable or expired. Snapshot classes describe actual peer IP membership, not verified visitor origin or proof of a direct attack.',
 		'account_evidence_columns' => [ 'source_status', 'source_meta', 'rejected_marker_matches', 'positive_api_subset' ],
 		'account_source_columns' => [ 'bytes_read', 'lines', 'malformed', 'duplicate_records' ],
 		'account_positive_columns' => [ 'wiki_index', 'marked_api_count', 'cpu_usec' ],

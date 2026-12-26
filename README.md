@@ -123,7 +123,17 @@ matched CPU and count: fixed path/script families (with the subset of
 HTTP 403/418/429 responses) and Apache connection classes. The latter
 use the logged effective client and actual connection peer only to
 distinguish both-loopback, loopback-peer/other-client, non-loopback-peer
-and unknown. No IP, username, URL or raw identity is exported. Neither
+and unknown. New connection indices 4 and 5 distinguish membership
+in a dated official Cloudflare IP range snapshot from other remote
+peers. The source lists are https://www.cloudflare.com/ips-v4 and
+https://www.cloudflare.com/ips-v6, reviewed on 2026-12-26; the snapshot
+is limited to 30 days from 16:00 UTC that day. Renew it through the
+existing source review and CI before expiry. Outside the validity
+interval, use the existing unsplit index 2; historical rows are never
+rewritten. IPv4-mapped IPv6 is normalized; only actual peer membership
+counts, not the effective client address or headers. No runtime network
+fetch, additional cron, authentication inference or firewall change.
+No IP, username, URL or raw identity is exported. Neither
 axis is authentication or proof of a particular protection extension.
 FPM %r omits query parameters; index_uri is not proof of an ordinary
 page, and wiki_other_title may contain other namespaces/actions. The

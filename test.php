@@ -775,18 +775,26 @@ function checkTaskFixtures(): void {
 		$writeReq( array_replace( $req, [ 'windows' => [ $detailRow ] ] ) );
 		$actual = requestCpuWindows( $reports, $reqPage, $now );
 		check( $actual['windows'] === [ $detailRow ] && count( $actual['family_order'] ) === 18 &&
-			count( $actual['connection_order'] ) === 4 && $actual['attribution'] === 'not_established',
+			count( $actual['connection_order'] ) === 6 && $actual['attribution'] === 'not_established',
 			'request CPU detail partitions exposed without attribution' );
 		foreach ( [
 			[ [], [ [ 0, 2, 2, 200000 ] ] ],
 			[ [ [ 0, 0, 2, 200000, 0, 1 ] ], [ [ 0, 2, 2, 200000 ] ] ],
 			[ [ [ 0, 3, 2, 200000, 0, 0 ] ], [ [ 0, 2, 2, 200000 ] ] ],
-			[ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 4, 2, 200000 ] ] ],
+			[ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 6, 2, 200000 ] ] ],
 			[ [ [ 0, 0, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ], [ 0, 2, 2, 200000 ] ] ]
 		] as $bad ) {
 			$writeReq( array_replace( $req, [ 'windows' => [ array_replace( $detailRow, [ 9 => $bad ] ) ] ] ) );
 			check( requestCpuWindows( $reports, $reqPage, $now )['status'] === 'unavailable', 'inconsistent CPU detail partition refused' );
 		}
+		$cfRow = $detailRow;
+		$cfRow[9][1] = [ [ 0, 4, 1, 100000 ], [ 0, 5, 1, 100000 ] ];
+		$writeReq( array_replace( $req, [ 'windows' => [ $cfRow ] ] ) );
+		$actual = requestCpuWindows( $reports, $reqPage, $now );
+		check( $actual['windows'] === [ $cfRow ] &&
+			$actual['connection_order'][4] === 'cloudflare_peer_snapshot' &&
+			$actual['connection_order'][5] === 'other_remote_peer_snapshot',
+			'Cloudflare snapshot classes exposed without changing legacy indices' );
 		$originalRow = array_replace( $reqRow, [ 8 => [ [ 0, 2, 200000, 0, 0, 0, 0 ] ] ] );
 		$originalRow[] = [ [ [ 0, 14, 2, 200000, 1, 100000 ] ], [ [ 0, 2, 2, 200000 ] ], [ [ 0, 0, 2, 200000 ] ] ];
 		$writeReq( array_replace( $req, [ 'windows' => [ $originalRow ] ] ) );
