@@ -4,6 +4,8 @@ Portable PHP 8.4 service components and synthetic test suite for the Wikidebates
 
 ## Repository boundary — read before developing
 
+**Publication review is mandatory.** Portable code belongs here only when safe to disclose. Use synthetic fixtures and generic interface documentation. Never publish effective security settings, exceptions, operational diagnostics, site-specific defensive configurations, private infrastructure details or secrets in source, comments, commits, pull requests, issues, or CI artifacts. Keep operational integration and findings private; secrets stay outside Git. If uncertain, review privately before publication.
+
 **This is the canonical development repository for portable MCP components**, including `collect-reports.py`, diagnostic projections, synthetic tests and Composer dependencies. Develop and validate changes to those components here first; do not maintain a second implementation in the private assembly. Site-specific profiles, credentials, permissions, provisioning and production release assembly remain in the private `wikidebates-mcp` repository. A successful public CI run is not production deployment authorization; use the existing private release procedure. Historical copies in CrawlerBurstProtection are not a development or deployment target.
 
 ## Dependency evolution
@@ -178,34 +180,7 @@ changes. Missing or unsafe logs do not block existing collection.
 
 #### Optional Apache route labels
 
-Use mod_setenvif in the existing correlation configuration, not a new
-journal or a replacement for the existing access logs. The original
-request line and original environment are needed across internal
-redirects. Encoded variants not recognized by these intentionally
-bounded expressions remain unclassified. The title label is a prefix
-observation, not parsed application input; duplicate literal title
-keys fall back to index_uri. Do not use any of these labels for
-blocking or suppressing notifications.
-
-```apache
-SetEnvIfExpr "%{THE_REQUEST} =~ m#^[A-Z]+ /wiki/[^ ?]+#" WD_CPU_ROUTE=wiki_other_title
-SetEnvIfExpr "%{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:special|sp%C3%A9cial|spezial|especial|speciale)(?::|%3a)#" WD_CPU_ROUTE=wiki_special
-SetEnvIfExpr "%{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:attribut|property|attributo|propiedad|propriedade|eigenschaft)(?::|%3a)#" WD_CPU_ROUTE=wiki_property
-SetEnvIfExpr "%{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:category|cat%C3%A9gorie|categor%C3%ADa|categoria|kategorie)(?::|%3a)#" WD_CPU_ROUTE=wiki_category
-SetEnvIfExpr "%{THE_REQUEST} =~ m#^[A-Z]+ /(?:w/)?index[.]php(?:[? ]|$)#" WD_CPU_ROUTE=index_uri
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_uri' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:special|sp%C3%A9cial|spezial|especial|speciale)(?::|%3a)#" WD_CPU_ROUTE=index_special_title
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_uri' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:attribut|property|attributo|propiedad|propriedade|eigenschaft)(?::|%3a)#" WD_CPU_ROUTE=index_property_title
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_uri' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:category|cat%C3%A9gorie|categor%C3%ADa|categoria|kategorie)(?::|%3a)#" WD_CPU_ROUTE=index_category_title
-SetEnvIfExpr "%{THE_REQUEST} =~ m#^[A-Z]+ /(?:w/)?index[.]php(?:[? ]|$)# && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=[^&]*(?:&[^&]*)*&title=#" WD_CPU_ROUTE=index_uri
-SetEnvIfExpr "%{QUERY_STRING} =~ m#(?i)(?:^|&)(?:limit|offset|pagefrom|pageuntil)=#" WD_CPU_PAGINATION=seen
-LogFormat "%{UNIQUE_ID}e %{begin:usec}t %{end:usec}t %v %a %{c}a %m %>s \"%{User-Agent}i\" \"wd-route-v1:%<{WD_CPU_ROUTE}e:%<{WD_CPU_PAGINATION}e\"" wd_correlation
-```
-
-Keep the existing GlobalLog scope and rotation. Verify the effective
-configuration, syntax and a bounded anonymous projection after graceful
-reload. If validation fails, restore the original correlation file.
-The labels are compatible with the earlier parser, which ignores the
-extra quoted field. No authentication or suppression changes.
+The parser accepts a fixed server-generated route label as described above. Site-specific server configuration, installation steps and validation belong in private operator documentation, not this source distribution. This interface is not a security policy or proof of a deployed configuration.
 
 #### Optional authentication-navigation observations (FR/EN pilot)
 
@@ -237,50 +212,7 @@ request IDs, IPs, user agents or new journal/schedule are introduced.
 through the existing reviewed source/deployment process with the
 current Apache format unchanged. Only then review, test and enable
 the optional finite label in the existing correlation LogFormat.
-The older full-match parser will not accept the extra field. On
-rollback, remove the extra Apache field before reverting the readers;
-retain daily report history (new 12-field rows require the new reader).
-Neither reader can authorize an Apache change, blocking, cache purge,
-alert suppression or a live deployment. The exact operator-side label
-configuration, syntax and real HTTP samples are separate prerequisites.
-
-##### Candidate Apache label expressions
-
-After the existing original-route and duplicate-title rules above, append
-the following finite expressions. Keep their order, the current request
-correlation format, GlobalLog and rotation. Recognize only the canonical
-and reviewed French aliases; other encodings or languages are not
-canonicalized here. The exact-title boundary excludes subpages and
-lookalikes. Duplicate literal title parameters fall back to index_uri
-under the existing rule. Encoded parameter names and POST data remain
-unobserved; these labels are not a security or authentication decision.
-
-```apache
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'wiki_special' && %{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:special|sp%C3%A9cial)(?::|%3a)(?:userlogin|connexion|identification)(?:[? ]|$)#" WD_CPU_AUTH=login
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'wiki_special' && %{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:special|sp%C3%A9cial)(?::|%3a)(?:createaccount|cr%C3%A9er(?:_|%20)un(?:_|%20)compte|cr%C3%A9eruncompte|cr%C3%A9ercompte)(?:[? ]|$)#" WD_CPU_AUTH=signup
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'wiki_special' && %{THE_REQUEST} =~ m#(?i)^[A-Z]+ /wiki/(?:special|sp%C3%A9cial)(?::|%3a)mobileoptions(?:[? ]|$)#" WD_CPU_AUTH=mobile
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_special_title' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:special|sp%C3%A9cial)(?::|%3a)(?:userlogin|connexion|identification)(?:&|$)#" WD_CPU_AUTH=login
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_special_title' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:special|sp%C3%A9cial)(?::|%3a)(?:createaccount|cr%C3%A9er(?:_|%20|[+])un(?:_|%20|[+])compte|cr%C3%A9eruncompte|cr%C3%A9ercompte)(?:&|$)#" WD_CPU_AUTH=signup
-SetEnvIfExpr "reqenv('WD_CPU_ROUTE') == 'index_special_title' && %{QUERY_STRING} =~ m#(?i)(?:^|&)title=(?:special|sp%C3%A9cial)(?::|%3a)mobileoptions(?:&|$)#" WD_CPU_AUTH=mobile
-SetEnvIfExpr "%{QUERY_STRING} =~ m#(?:^|&)(?:returnto|returntoquery)(?:=|&|$)#" WD_CPU_RETURN_KEY=seen
-```
-
-Append only this escaped quoted field to the existing correlation LogFormat:
-
-```apache
-\"wd-auth-v1:%<{WD_CPU_AUTH}e:%<{WD_CPU_RETURN_KEY}e\"
-```
-
-Include the preceding space within the format string. Do not copy a
-second LogFormat or GlobalLog directive. The exact expressions above
-were exercised in an isolated Apache 2.4.68 test server with an internal
-rewrite and original-environment logging: 15/15 HTTP cases passed,
-including pretty URLs, index.php GET and POST, French encoded aliases,
-duplicate title, title lookalikes, subpages, escaped User-Agent, a
-return-key-like value and encoded parameter names. No tested query or
-POST value appeared in the emitted labels. This is a local synthetic
-Apache test, not a production configuration validation. The installed
-configuration must still be inspected and checked before any activation.
+Legacy parsers may not accept the additional field. Coordinate version compatibility through the operator's private integration procedure.
 
 ## Approved workflow dispatch (disabled by default)
 
