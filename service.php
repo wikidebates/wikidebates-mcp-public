@@ -66,13 +66,18 @@ final readonly class Config {
 		public string $administrationPairSocket = '',
 		public string $pythonClientSocket = '',
 		public string $terminalClientSocket = '',
-		public bool $serviceManagementEnabled = false
+		public bool $serviceManagementEnabled = false,
+		public string $releaseDiagnosticClient = ''
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
 			!preg_match( '/\A[A-Za-z0-9_-]{1,255}\z/D', $client )
 		) {
 			throw new RuntimeException( 'Invalid private identity configuration' );
+		}
+		if ( $releaseDiagnosticClient !== '' && ( $releaseDiagnosticClient === $client ||
+			!preg_match( '/\A[A-Za-z0-9_-]{1,255}\z/D', $releaseDiagnosticClient ) ) ) {
+			throw new RuntimeException( 'Invalid release diagnostic client' );
 		}
 		if ( $administrationReadSocket !== '' && !administrationSocketPath( $administrationReadSocket ) ) {
 			throw new RuntimeException( 'Invalid private administration socket' );
@@ -127,7 +132,8 @@ final readonly class Config {
 			$settings['administration_pair_socket'] ?? '',
 			$settings['python_client_socket'] ?? '',
 			$settings['terminal_client_socket'] ?? '',
-			( $settings['service_management_enabled'] ?? false ) === true
+			( $settings['service_management_enabled'] ?? false ) === true,
+			$settings['release_diagnostic_client_id'] ?? ''
 		);
 	}
 }
@@ -375,8 +381,31 @@ function administrationReadPair( Config $config, RequestContext $context, string
 final readonly class IdentityValidator implements AuthorizationTokenValidatorInterface {
 	public function __construct(
 		private AuthorizationTokenValidatorInterface $inner,
-		private Config $config
+		private Config $config,
+		private bool $releaseDiagnostic = false
 	) {
+	}
+
+	/** The second client is usable only for this exact, fixed, stateless RPC.
+	 * An exact wire match avoids JSON parser differences, batches and extra arguments.
+	 */
+	public function forRequest( ServerRequestInterface $request ): self {
+		$wire = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wikidebates_installation_status","arguments":{}}}';
+		$body = $request->getBody();
+		$allowed = false;
+		if ( $this->config->releaseDiagnosticClient !== '' &&
+			$request->getMethod() === 'POST' && $request->getUri()->getPath() === '/mcp' &&
+			$request->getHeaderLine( 'Content-Type' ) === 'application/json' &&
+			$request->getHeaderLine( 'Mcp-Session-Id' ) === '' &&
+			$body->isSeekable() && $body->getSize() === strlen( $wire ) ) {
+			try {
+				$body->rewind();
+				$allowed = $body->getContents() === $wire;
+			} finally {
+				$body->rewind();
+			}
+		}
+		return new self( $this->inner, $this->config, $allowed );
 	}
 
 	public function validate( string $accessToken ): AuthorizationResult {
@@ -392,7 +421,10 @@ final readonly class IdentityValidator implements AuthorizationTokenValidatorInt
 			if ( $token === null ||
 				!is_string( $token->getSubject() ) ||
 				!hash_equals( $this->config->subjectSha256, hash( 'sha256', $token->getSubject() ) ) ||
-				$token->getClientId() !== $this->config->client
+				( $token->getClientId() !== $this->config->client &&
+					!( $this->releaseDiagnostic && $this->config->releaseDiagnosticClient !== '' &&
+						$token->getClientId() === $this->config->releaseDiagnosticClient && $token->hasScope( SCOPE ) &&
+						array_diff( $token->getScopes(), [ SCOPE, 'openid' ] ) === [] ) )
 			) {
 				return AuthorizationResult::unauthorized( 'invalid_token', 'Principal not authorized.' );
 			}
@@ -941,6 +973,9 @@ function serve(
 		return reject( 413 );
 	}
 
+	if ( $validator instanceof IdentityValidator ) {
+		$validator = $validator->forRequest( $request );
+	}
 	$factory = new Psr17Factory();
 	$metadata = new ProtectedResourceMetadata(
 		resource: RESOURCE,
@@ -959,8 +994,12 @@ function serve(
 		->setServerInfo( 'wikidebates-diagnostics', SERVER_VERSION )
 		->addTool(
 			handler: static fn ( RequestContext $context ): array =>
-				$diagnostics() + [ 'authorization' => oauthCapabilityStatus( $context, $config ) ] +
-				( $config->wikidebiaEnabled ? [ 'release' => wdiaReleaseDiagnostic( $wikidebiaDirectory ) ] : [] ),
+				( $config->releaseDiagnosticClient !== '' &&
+					$context->getAccessToken()?->getClientId() === $config->releaseDiagnosticClient )
+					? [ 'read_only' => true, 'authorization' => [ 'diagnostics_read_granted' => true ],
+						'release' => $config->wikidebiaEnabled ? wdiaReleaseDiagnostic( $wikidebiaDirectory ) : [] ]
+					: $diagnostics() + [ 'authorization' => oauthCapabilityStatus( $context, $config ) ] +
+						( $config->wikidebiaEnabled ? [ 'release' => wdiaReleaseDiagnostic( $wikidebiaDirectory ) ] : [] ),
 			name: 'wikidebates_installation_status',
 			description: 'Read only: return installed PHP, MediaWiki and Git versions and, when enabled, MCP and worker release identity. No maintenance or arbitrary shell access.',
 			annotations: new ToolAnnotations(
