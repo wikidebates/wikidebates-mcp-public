@@ -1678,14 +1678,15 @@ try {
 /** Verify the new capability at the real transport boundary with signed fixture JWTs. */
 function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
 	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, false, [], true );
+	$directory = __DIR__ . '/not-provisioned-wdia';
 	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp', string $method = 'POST' )
-		use ( $validator, $status ) {
+		use ( $validator, $status, &$directory ) {
 		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
 			'MCP-Protocol-Version' => '2025-11-25' ];
 		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
 		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
 			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
-			$cfg, $validator, $status, wikidebiaDirectory: __DIR__ . '/not-provisioned-wdia' );
+			$cfg, $validator, $status, wikidebiaDirectory: $directory );
 	};
 	$read = $sign();
 	$operate = $sign( [ 'scope' => SCOPE . ' ' . WDIA_SCOPE ] );
@@ -1711,6 +1712,25 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 		'diagnostics-only scope can observe release without granting Wikidebia operation' );
 	$wire = json_decode( (string)$send( $config, $read, $diagnostic )->getBody(), true, flags: JSON_THROW_ON_ERROR );
 	check( !isset( $wire['result']['structuredContent']['release'] ), 'disabled release diagnostic preserves response' );
+	$directory = __DIR__ . '/release-diagnostic-test-' . bin2hex( random_bytes( 8 ) );
+	mkdir( $directory, 0700 );
+	$path = $directory . '/worker-status.json';
+	$worker = [ 'status' => 'ready', 'updated' => time(), 'mcp_commit' => str_repeat( 'a', 40 ) ];
+	try {
+		wdiaWrite( $path, $worker + [ 'version' => 1, 'kit_commit' => str_repeat( 'b', 40 ),
+			'maintenance' => [ 'retention' => [ 'updated' => time(), 'status' => 'failed' ] ] ] );
+		$wire = json_decode( (string)$send( $enabled, $read, $diagnostic )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+		check( $wire['result']['structuredContent']['release']['worker'] === $worker,
+			'read-only release diagnostic excludes kit and maintenance metadata' );
+		wdiaWrite( $path, array_replace( $worker, [ 'version' => 1, 'status' => 'invalid' ] ) );
+		$wire = json_decode( (string)$send( $enabled, $read, $diagnostic )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+		check( !isset( $wire['result']['structuredContent']['release']['worker'] ),
+			'invalid worker state never presented as ready' );
+	} finally {
+		@unlink( $path );
+		rmdir( $directory );
+		$directory = __DIR__ . '/not-provisioned-wdia';
+	}
 	$call = $message( 'tools/call', [ 'name' => WDIA_DISCOVER, 'arguments' => new \stdClass() ] );
 	$denied = $send( $enabled, $read, $call );
 	check( $denied->getStatusCode() === 403, 'diagnostic scope cannot operate Wikidebia' );
