@@ -334,6 +334,8 @@ $portalSend = static function ( string $token, array $rpc, array $extra = [], st
 $portalToken = $sign( [ 'client_id' => 'separate-portal' ] );
 $before = $portalCalls;
 $portalResponse = $portalSend( $portalToken, $call );
+check( $portalResponse->getStatusCode() === 200 && str_contains( $portalResponse->getHeaderLine( 'Content-Type' ), 'application/json' ),
+	'portal diagnostic HTTP status and JSON content: ' . $portalResponse->getStatusCode() );
 $portalWire = json_decode( (string)$portalResponse->getBody(), true, flags: JSON_THROW_ON_ERROR );
 check( $portalResponse->getStatusCode() === 200 && $portalWire['result']['structuredContent'] === [
 	'read_only' => true, 'authorization' => [ 'diagnostics_read_granted' => true ], 'release' => [],
