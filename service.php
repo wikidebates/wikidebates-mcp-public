@@ -391,11 +391,19 @@ final readonly class IdentityValidator implements AuthorizationTokenValidatorInt
 	 */
 	public function forRequest( ServerRequestInterface $request ): self {
 		$wire = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wikidebates_installation_status","arguments":{}}}';
-		$allowed = $this->config->releaseDiagnosticClient !== '' &&
+		$body = $request->getBody();
+		$allowed = false;
+		if ( $this->config->releaseDiagnosticClient !== '' &&
 			$request->getMethod() === 'POST' && $request->getUri()->getPath() === '/mcp' &&
 			$request->getHeaderLine( 'Content-Type' ) === 'application/json' &&
 			$request->getHeaderLine( 'Mcp-Session-Id' ) === '' &&
-			$request->getBody()->getSize() === strlen( $wire ) && (string)$request->getBody() === $wire;
+			$body->isSeekable() && $body->getSize() === strlen( $wire ) && $body->tell() === 0 ) {
+			try {
+				$allowed = $body->getContents() === $wire;
+			} finally {
+				$body->rewind();
+			}
+		}
 		return new self( $this->inner, $this->config, $allowed );
 	}
 
