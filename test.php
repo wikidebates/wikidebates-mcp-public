@@ -315,6 +315,42 @@ $good = $send( $sign(), $call, '/mcp', 'POST', $headers );
 check( $good->getStatusCode() === 200 && str_contains( (string)$good->getBody(), 'safe-read-only' ) && $calls === 1,
 	'allowed read-only call' );
 check( str_contains( $good->getHeaderLine( 'Cache-Control' ), 'no-store' ), 'diagnostics cannot be cached' );
+$portalConfig = new Config( $config->issuer, $config->subjectSha256, $config->client,
+	wikidebiaEnabled: true, releaseDiagnosticClient: 'separate-portal' );
+$portalValidator = buildValidator( $portalConfig, new ArrayAdapter(), new Psr18Client( $mock ) );
+$portalCalls = 0;
+$portalStatus = static function () use ( &$portalCalls ): array {
+	$portalCalls++;
+	return [ 'fixture' => 'safe-read-only' ];
+};
+$portalSend = static function ( string $token, array $rpc, array $extra = [], string $method = 'POST' )
+	use ( $portalConfig, $portalValidator, $portalStatus ) {
+	return serve( new ServerRequest( $method, RESOURCE, array_replace( [
+		'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+		'Authorization' => 'Bearer ' . $token, 'MCP-Protocol-Version' => '2025-11-25'
+	], $extra ), json_encode( $rpc, JSON_THROW_ON_ERROR ) ), $portalConfig, $portalValidator, $portalStatus,
+		wikidebiaDirectory: __DIR__ . '/not-provisioned-wdia' );
+};
+$portalToken = $sign( [ 'client_id' => 'separate-portal' ] );
+$before = $portalCalls;
+$portalResponse = $portalSend( $portalToken, $call );
+$portalWire = json_decode( (string)$portalResponse->getBody(), true, flags: JSON_THROW_ON_ERROR );
+check( $portalResponse->getStatusCode() === 200 && $portalWire['result']['structuredContent'] === [
+	'read_only' => true, 'authorization' => [ 'diagnostics_read_granted' => true ], 'release' => [],
+] && $portalCalls === $before, 'separate portal receives only release diagnostic, not general diagnostics' );
+foreach ( [ $init, $message( 'tools/list' ), $bad, $message( 'tools/call', [
+	'name' => 'wikidebates_execute', 'arguments' => [ 'task' => 'versions' ],
+] ), [ $call, $call ] ] as $deniedRpc ) {
+	check( $portalSend( $portalToken, $deniedRpc )->getStatusCode() !== 200, 'portal cannot invoke other RPC' );
+}
+check( $portalSend( $sign( [ 'client_id' => 'separate-portal', 'scope' => 'other' ] ), $call )->getStatusCode() === 401 &&
+	$portalSend( $sign( [ 'client_id' => 'separate-portal', 'sub' => 'auth0|other' ] ), $call )->getStatusCode() === 401 &&
+	$portalSend( $portalToken, $call, [ 'Mcp-Session-Id' => 'not-allowed' ] )->getStatusCode() !== 200 &&
+	$send( $portalToken, $call )->getStatusCode() === 401 &&
+	$portalCalls === $before, 'portal principal, scope, session, and disabled configuration fail closed' );
+check( $portalSend( $sign(), $call )->getStatusCode() === 200 && $portalCalls === $before + 1,
+	'primary client remains unchanged with separate portal enabled' );
+
 $oversize = new ServerRequest( 'POST', RESOURCE, [ 'Authorization' => 'Bearer ' . $sign() ], str_repeat( 'x', MAX_BODY + 1 ) );
 check( serve( $oversize, $config, $validator, $status )->getStatusCode() === 413, 'request size cap' );
 check( handleWebRequest( [], __DIR__ . '/not-configured' )->getStatusCode() === 503, 'missing private config fails closed' );
