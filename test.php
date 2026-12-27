@@ -1701,6 +1701,16 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 	}
 	$metadata = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
 	check( $metadata['scopes_supported'] === [ SCOPE, WDIA_SCOPE ], 'Wikidebia scope advertised' );
+	$diagnostic = $message( 'tools/call', [
+		'name' => 'wikidebates_installation_status', 'arguments' => new \stdClass(),
+	] );
+	$reply = $send( $enabled, $read, $diagnostic );
+	$wire = json_decode( (string)$reply->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	check( $reply->getStatusCode() === 200 && is_array( $wire['result']['structuredContent']['release'] ) &&
+		!isset( $wire['result']['structuredContent']['release']['worker'] ),
+		'diagnostics-only scope can observe release without granting Wikidebia operation' );
+	$wire = json_decode( (string)$send( $config, $read, $diagnostic )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	check( !isset( $wire['result']['structuredContent']['release'] ), 'disabled release diagnostic preserves response' );
 	$call = $message( 'tools/call', [ 'name' => WDIA_DISCOVER, 'arguments' => new \stdClass() ] );
 	$denied = $send( $enabled, $read, $call );
 	check( $denied->getStatusCode() === 403, 'diagnostic scope cannot operate Wikidebia' );

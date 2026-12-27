@@ -959,9 +959,10 @@ function serve(
 		->setServerInfo( 'wikidebates-diagnostics', SERVER_VERSION )
 		->addTool(
 			handler: static fn ( RequestContext $context ): array =>
-				$diagnostics() + [ 'authorization' => oauthCapabilityStatus( $context, $config ) ],
+				$diagnostics() + [ 'authorization' => oauthCapabilityStatus( $context, $config ) ] +
+				( $config->wikidebiaEnabled ? [ 'release' => wdiaReleaseDiagnostic( $wikidebiaDirectory ) ] : [] ),
 			name: 'wikidebates_installation_status',
-			description: 'Read only: return the installed PHP, MediaWiki and Git versions. No maintenance or arbitrary shell access.',
+			description: 'Read only: return installed PHP, MediaWiki and Git versions and, when enabled, MCP and worker release identity. No maintenance or arbitrary shell access.',
 			annotations: new ToolAnnotations(
 				readOnlyHint: true, destructiveHint: false,
 				idempotentHint: true, openWorldHint: false

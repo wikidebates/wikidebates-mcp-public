@@ -245,6 +245,18 @@ function wdiaRuntimeStatus( string $directory ): array {
 	return $out;
 }
 
+/** Minimal release observation for the diagnostics-only OAuth capability. */
+function wdiaReleaseDiagnostic( string $directory ): array {
+	$runtime = wdiaRuntimeStatus( $directory );
+	$out = array_intersect_key( $runtime, [ 'mcp_commit' => true ] );
+	if ( isset( $runtime['worker'] ) ) {
+		$out['worker'] = array_intersect_key( $runtime['worker'], [
+			'status' => true, 'updated' => true, 'mcp_commit' => true,
+		] );
+	}
+	return $out;
+}
+
 function wdiaCatalog( string $directory ): array {
 	wdiaPrivateDir( $directory );
 	$snapshot = wdiaRead( $directory . '/catalog.json' );
