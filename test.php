@@ -328,13 +328,13 @@ $portalSend = static function ( string $token, array $rpc, array $extra = [], st
 	return serve( new ServerRequest( $method, RESOURCE, array_replace( [
 		'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
 		'Authorization' => 'Bearer ' . $token, 'MCP-Protocol-Version' => '2025-11-25'
-	], $extra ), json_encode( $rpc, JSON_THROW_ON_ERROR ) ), $portalConfig, $portalValidator, $portalStatus,
+	], $extra ), json_encode( $rpc, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES ) ), $portalConfig, $portalValidator, $portalStatus,
 		wikidebiaDirectory: __DIR__ . '/not-provisioned-wdia' );
 };
 $portalToken = $sign( [ 'client_id' => 'separate-portal' ] );
 $before = $portalCalls;
 $portalRequest = new ServerRequest( 'POST', RESOURCE, [ 'Content-Type' => 'application/json' ],
-	json_encode( $call, JSON_THROW_ON_ERROR ) );
+	json_encode( $call, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES ) );
 check( $portalValidator->forRequest( $portalRequest )->validate( $portalToken )->isAllowed(),
 	'portal exact RPC authorizes only the fixed client' );
 $portalResponse = $portalSend( $portalToken, $call );
