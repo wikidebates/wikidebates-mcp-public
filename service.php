@@ -397,8 +397,9 @@ final readonly class IdentityValidator implements AuthorizationTokenValidatorInt
 			$request->getMethod() === 'POST' && $request->getUri()->getPath() === '/mcp' &&
 			$request->getHeaderLine( 'Content-Type' ) === 'application/json' &&
 			$request->getHeaderLine( 'Mcp-Session-Id' ) === '' &&
-			$body->isSeekable() && $body->getSize() === strlen( $wire ) && $body->tell() === 0 ) {
+			$body->isSeekable() && $body->getSize() === strlen( $wire ) ) {
 			try {
+				$body->rewind();
 				$allowed = $body->getContents() === $wire;
 			} finally {
 				$body->rewind();
@@ -422,7 +423,8 @@ final readonly class IdentityValidator implements AuthorizationTokenValidatorInt
 				!hash_equals( $this->config->subjectSha256, hash( 'sha256', $token->getSubject() ) ) ||
 				( $token->getClientId() !== $this->config->client &&
 					!( $this->releaseDiagnostic && $this->config->releaseDiagnosticClient !== '' &&
-						$token->getClientId() === $this->config->releaseDiagnosticClient && $token->hasScope( SCOPE ) ) )
+						$token->getClientId() === $this->config->releaseDiagnosticClient && $token->hasScope( SCOPE ) &&
+						array_diff( $token->getScopes(), [ SCOPE, 'openid' ] ) === [] ) )
 			) {
 				return AuthorizationResult::unauthorized( 'invalid_token', 'Principal not authorized.' );
 			}
