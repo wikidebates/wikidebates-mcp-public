@@ -333,6 +333,10 @@ $portalSend = static function ( string $token, array $rpc, array $extra = [], st
 };
 $portalToken = $sign( [ 'client_id' => 'separate-portal' ] );
 $before = $portalCalls;
+$portalRequest = new ServerRequest( 'POST', RESOURCE, [ 'Content-Type' => 'application/json' ],
+	json_encode( $call, JSON_THROW_ON_ERROR ) );
+check( $portalValidator->forRequest( $portalRequest )->validate( $portalToken )->isAllowed(),
+	'portal exact RPC authorizes only the fixed client' );
 $portalResponse = $portalSend( $portalToken, $call );
 check( $portalResponse->getStatusCode() === 200 && str_contains( $portalResponse->getHeaderLine( 'Content-Type' ), 'application/json' ),
 	'portal diagnostic HTTP status and JSON content: ' . $portalResponse->getStatusCode() );
@@ -346,6 +350,7 @@ foreach ( [ $init, $message( 'tools/list' ), $bad, $message( 'tools/call', [
 	check( $portalSend( $portalToken, $deniedRpc )->getStatusCode() !== 200, 'portal cannot invoke other RPC' );
 }
 check( $portalSend( $sign( [ 'client_id' => 'separate-portal', 'scope' => 'other' ] ), $call )->getStatusCode() === 401 &&
+	$portalSend( $sign( [ 'client_id' => 'separate-portal', 'scope' => SCOPE . ' wikidebates:terminal:operate' ] ), $call )->getStatusCode() === 401 &&
 	$portalSend( $sign( [ 'client_id' => 'separate-portal', 'sub' => 'auth0|other' ] ), $call )->getStatusCode() === 401 &&
 	$portalSend( $portalToken, $call, [ 'Mcp-Session-Id' => 'not-allowed' ] )->getStatusCode() !== 200 &&
 	$send( $portalToken, $call )->getStatusCode() === 401 &&
