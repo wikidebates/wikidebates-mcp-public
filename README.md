@@ -415,3 +415,8 @@ confirmed and never imply exemption. The existing per-request CPU report
 is independent; do not sum overlapping incident windows or add the
 confirmed subset to total CPU. No identities or individual markers are
 returned, no new report schedule or permission, and no alert policy change.
+
+
+### Native form interaction diagnostic (opt-in)
+
+`confirmation_probe_enabled` defaults to false. When explicitly enabled in the existing private configuration, `wikidebates_confirmation_probe` exposes one fixed, read-only MCP protocol test using the existing diagnostics scope. The stateless transport uses a standard MCP form in protocol revision 2026-07-28; legacy connections or clients without declared form support receive an unsupported result. The tool takes no arguments, calls no broker, stores nothing, and grants no authorization. Reported acceptance, refusal, cancellation or invalid input are merely client-reported protocol observations, never independent owner consent or proof of a human click. Do not connect this probe to any operation or grant. CI fixtures are not a live ChatGPT acceptance test. Any deployment follows the independent release procedure; disable the probe after live testing.
