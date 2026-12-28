@@ -1420,7 +1420,13 @@ function serve(
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => [ 'run', 'status' ] ],
-				'request_id' => [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}
+				'request_id' => [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}$' ],
+			], 'required' => [ 'action', 'request_id' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ROOT_TEST_SCOPE ] ] ] ]
+		);
+		$toolScopes[ROOT_TEST_PROBE] = [ SCOPE, ROOT_TEST_SCOPE ];
+	}
+	if ( $config->confirmationProbeEnabled ) {
 		$server->addTool(
 			handler: static fn ( RequestContext $context ): array|InputRequiredResult => confirmationProbe( $context ),
 			name: 'wikidebates_confirmation_probe',
