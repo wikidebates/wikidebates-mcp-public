@@ -8,6 +8,10 @@ use Mcp\Schema\ToolAnnotations;
 use Mcp\Schema\Tool;
 use Mcp\Schema\Content\TextContent;
 use Mcp\Schema\Result\CallToolResult;
+use Mcp\Schema\Result\InputRequiredResult;
+use Mcp\Schema\Request\ElicitRequest;
+use Mcp\Schema\Elicitation\BooleanSchemaDefinition;
+use Mcp\Schema\Elicitation\ElicitationSchema;
 use Mcp\Server\Capability\Registry;
 use Mcp\Server\Server;
 use Mcp\Server\RequestContext;
@@ -67,7 +71,8 @@ final readonly class Config {
 		public string $pythonClientSocket = '',
 		public string $terminalClientSocket = '',
 		public bool $serviceManagementEnabled = false,
-		public string $releaseDiagnosticClient = ''
+		public string $releaseDiagnosticClient = '',
+		public bool $confirmationProbeEnabled = false
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -133,7 +138,8 @@ final readonly class Config {
 			$settings['python_client_socket'] ?? '',
 			$settings['terminal_client_socket'] ?? '',
 			( $settings['service_management_enabled'] ?? false ) === true,
-			$settings['release_diagnostic_client_id'] ?? ''
+			$settings['release_diagnostic_client_id'] ?? '',
+			( $settings['confirmation_probe_enabled'] ?? false ) === true
 		);
 	}
 }
@@ -925,6 +931,56 @@ function discoverGithubOperations(
 		'authorization' => $authorization ];
 }
 
+/**
+ * A read-only transport probe, deliberately unrelated to any permission or operation.
+ * Client-reported form answers are not proof of independent owner approval.
+ */
+function confirmationProbe( RequestContext $context ): array|InputRequiredResult {
+	$capabilities = $context->getClientCapabilities();
+	$extension = $capabilities?->extensions['openai/elicitation'] ?? null;
+	$result = [
+		'read_only' => true,
+		'authorizes_access' => false,
+		'protocol_version' => $context->getProtocolVersion()->value,
+		'form_declared' => $capabilities?->elicitationForm === true,
+		'openai_form_declared' => is_array( $extension ) && array_key_exists( 'form', $extension ),
+	];
+	// No session store is configured in the existing HTTP transport.
+	if ( !$context->getProtocolVersion()->isModern() || !$result['form_declared'] ) {
+		return $result + [ 'probe' => 'unsupported' ];
+	}
+	$input = $context->getInputContext();
+	if ( $input === null ) {
+		return new InputRequiredResult( [
+			'probe' => ElicitRequest::forForm(
+				'Test inoffensif de confirmation Wikidébats. Aucune action, commande ou autorisation ne sera effectuée.',
+				new ElicitationSchema(
+					properties: [
+						'confirm' => new BooleanSchemaDefinition( title: 'Confirmer le test', default: false ),
+					],
+					required: [ 'confirm' ]
+				)
+			),
+		] );
+	}
+	$answer = $input->elicitResult( 'probe' );
+	if ( $answer === null ) {
+		return $result + [ 'probe' => 'invalid_response' ];
+	}
+	if ( $answer->isDeclined() ) {
+		return $result + [ 'probe' => 'reported_declined' ];
+	}
+	if ( $answer->isCancelled() ) {
+		return $result + [ 'probe' => 'reported_cancelled' ];
+	}
+	$content = $answer->content;
+	return $result + [ 'probe' => match ( $content ) {
+		[ 'confirm' => true ] => 'reported_accepted',
+		[ 'confirm' => false ] => 'reported_unchecked',
+		default => 'invalid_response',
+	} ];
+}
+
 function requestBodyLimit( Config $config ): int {
 	return $config->wikidebiaEnabled ? 1048576 : ( ( $config->pythonClientSocket !== '' || $config->terminalClientSocket !== '' ) ? PYTHON_HTTP_LIMIT : MAX_BODY );
 }
@@ -1273,6 +1329,16 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ] ]
 		);
 		$toolScopes[SERVICE_MANAGE] = [ SCOPE, SERVICE_SCOPE ];
+	}
+	if ( $config->confirmationProbeEnabled ) {
+		$server->addTool(
+			handler: static fn ( RequestContext $context ): array|InputRequiredResult => confirmationProbe( $context ),
+			name: 'wikidebates_confirmation_probe',
+			description: 'Read-only test of native MCP form interaction. Reports client responses only; no command, permission, authorization, state change, or privileged execution.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		);
 	}
 	$server = $server->build();
 	mirrorOAuthToolDescriptors( $registry );

@@ -438,6 +438,68 @@ check( $tools->getStatusCode() === 200 && str_contains( (string)$tools->getBody(
 	str_contains( (string)$tools->getBody(), 'wikidebates_process' ) &&
 	str_contains( (string)$tools->getBody(), 'wikidebates_filesystem' ), 'all six MCP tools discoverable' );
 $listedTools = array_column( json_decode( (string)$tools->getBody(), true, flags: JSON_THROW_ON_ERROR )['result']['tools'], null, 'name' );
+
+// This opt-in tool is only a harmless protocol diagnostic. Its answers are
+// client-reported observations, not an independent authorization receipt.
+$probeName = 'wikidebates_confirmation_probe';
+check( !isset( $listedTools[$probeName] ), 'confirmation probe absent by default' );
+$probeConfig = new Config( $config->issuer, $config->subjectSha256, $config->client,
+	confirmationProbeEnabled: true );
+$probeSend = static function ( ?string $token, array $rpc, array $extra = [] )
+	use ( $probeConfig, $validator, $status ) {
+	$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json' ];
+	if ( $token !== null ) {
+		$headers['Authorization'] = 'Bearer ' . $token;
+	}
+	return serve( new ServerRequest( 'POST', RESOURCE, array_replace( $headers, $extra ),
+		json_encode( $rpc, JSON_THROW_ON_ERROR ) ), $probeConfig, $validator, $status );
+};
+$probeLegacy = $message( 'tools/call', [ 'name' => $probeName, 'arguments' => new \stdClass() ] );
+$legacyResponse = json_decode( (string)$probeSend( $sign(), $probeLegacy, $headers )->getBody(), true,
+	flags: JSON_THROW_ON_ERROR )['result']['structuredContent'] ?? [];
+check( ( $legacyResponse['probe'] ?? null ) === 'unsupported' &&
+	( $legacyResponse['authorizes_access'] ?? null ) === false, 'stateless legacy probe fails closed' );
+$modernHeaders = [ 'MCP-Protocol-Version' => '2026-07-28', 'Mcp-Method' => 'tools/call', 'Mcp-Name' => $probeName ];
+$wireProbe = static function ( array $capabilities, array $extra = [] ) use ( $message, $probeName ): array {
+	return $message( 'tools/call', array_merge( [
+		'name' => $probeName, 'arguments' => new \stdClass(),
+		'_meta' => [
+			'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+			'io.modelcontextprotocol/clientCapabilities' => (object)$capabilities,
+		],
+	], $extra ) );
+};
+$form = [ 'elicitation' => [ 'form' => new \stdClass() ] ];
+check( $probeSend( null, $wireProbe( $form ), $modernHeaders )->getStatusCode() === 401 &&
+	$probeSend( $sign( [ 'scope' => 'other' ] ), $wireProbe( $form ), $modernHeaders )->getStatusCode() === 403,
+	'confirmation probe enforces existing identity and scope' );
+$reply = static function ( array $rpc ) use ( $probeSend, $sign, $modernHeaders ): array {
+	$response = $probeSend( $sign(), $rpc, $modernHeaders );
+	check( $response->getStatusCode() === 200, 'confirmation probe RPC succeeds' );
+	return json_decode( (string)$response->getBody(), true, flags: JSON_THROW_ON_ERROR )['result'] ?? [];
+};
+$noForm = $reply( $wireProbe( [] ) )['structuredContent'] ?? [];
+check( ( $noForm['probe'] ?? null ) === 'unsupported' &&
+	( $noForm['authorizes_access'] ?? null ) === false, 'missing form capability fails closed' );
+$ask = $reply( $wireProbe( $form ) );
+check( ( $ask['resultType'] ?? null ) === 'input_required' &&
+	( $ask['inputRequests']['probe']['method'] ?? null ) === 'elicitation/create' &&
+	( $ask['inputRequests']['probe']['params']['requestedSchema']['properties']['confirm']['type'] ?? null ) === 'boolean',
+	'modern form request uses SDK transport' );
+foreach ( [
+	[ [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ], 'reported_accepted' ],
+	[ [ 'action' => 'accept', 'content' => [ 'confirm' => false ] ], 'reported_unchecked' ],
+	[ [ 'action' => 'decline' ], 'reported_declined' ],
+	[ [ 'action' => 'cancel' ], 'reported_cancelled' ],
+	[ [ 'action' => 'accept', 'content' => [ 'confirm' => 'true' ] ], 'invalid_response' ],
+] as [ $response, $expected ] ) {
+	// Synthetic protocol fixture: it never represents actual human consent.
+	$result = $reply( $wireProbe( $form, [ 'inputResponses' => [ 'probe' => $response ] ] ) )['structuredContent'] ?? [];
+	check( ( $result['probe'] ?? null ) === $expected &&
+		( $result['read_only'] ?? null ) === true && ( $result['authorizes_access'] ?? null ) === false,
+		'non-authorizing client response: ' . $expected );
+}
+
 $submitSchema = $listedTools['wikidebates_submit']['inputSchema'];
 foreach ( [ 'after' => [ 0, 4294967295 ], 'limit' => [ 1, 1000 ] ] as $parameter => [ $minimum, $maximum ] ) {
 	$property = $submitSchema['properties'][$parameter] ?? [];

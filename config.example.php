@@ -6,6 +6,8 @@ return [
 	'enabled' => false,
 	'github_repository_creation_enabled' => false,
 	'wikidebia_enabled' => false,
+	// Read-only interaction diagnostic; never grants permission.
+	'confirmation_probe_enabled' => false,
 	// Empty disables the independent administration-read capability; no socket is provisioned by this file.
 	'administration_read_socket' => '',
 	// Separate opt-in for paired cache-policy diagnostics; no broker is installed by this file.
