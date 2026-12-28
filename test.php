@@ -500,6 +500,89 @@ foreach ( [
 		'non-authorizing client response: ' . $expected );
 }
 
+// Separate one-use root test, exercised here only with a synthetic IPC fixture.
+check( !isset( $listedTools[ROOT_TEST_PROBE] ), 'root test absent by default' );
+$rootConfig = new Config( $config->issuer, $config->subjectSha256, $config->client, rootTestSocket: ROOT_TEST_SOCKET );
+$rootId = str_repeat( 'a', 32 );
+$rootEvents = [];
+$rootReceipt = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+	'schema' => 1, 'id' => $rootId, 'script_sha256' => ROOT_TEST_PIN, 'state' => 'succeeded',
+	'created' => 100, 'updated' => 101, 'probe' => [
+		'schema' => 1, 'status' => 'succeeded', 'effective_uid' => 0, 'effective_gid' => 0,
+		'directory' => '/var/lib/wikidebates-root-test', 'directory_mode' => '0700', 'file_mode' => '0600',
+		'write_verified' => true, 'read_verified' => true, 'temporary_file_removed' => true,
+	],
+] ];
+$rootExchange = static function ( string $path, array $payload ) use ( &$rootEvents, &$rootReceipt ): array {
+	$rootEvents[] = [ $path, $payload ];
+	return $rootReceipt;
+};
+$rootToken = $sign( [ 'scope' => SCOPE . ' ' . ROOT_TEST_SCOPE ] );
+$rootHeaders = array_replace( $modernHeaders, [ 'Mcp-Name' => ROOT_TEST_PROBE ] );
+$rootSend = static function ( ?string $token, array $rpc, array $extra = [] )
+	use ( $rootConfig, $validator, $status, $rootExchange ) {
+	$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json' ];
+	if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+	return serve( new ServerRequest( 'POST', RESOURCE, array_replace( $headers, $extra ),
+		json_encode( $rpc, JSON_THROW_ON_ERROR ) ), $rootConfig, $validator, $status, rootTestExchange: $rootExchange );
+};
+$rootList = json_decode( (string)$rootSend( $sign(), $message( 'tools/list' ), $headers )->getBody(), true,
+	flags: JSON_THROW_ON_ERROR )['result']['tools'] ?? [];
+$rootTool = array_column( $rootList, null, 'name' )[ROOT_TEST_PROBE] ?? [];
+check( ( $rootTool['inputSchema']['additionalProperties'] ?? null ) === false &&
+	array_keys( $rootTool['inputSchema']['properties'] ?? [] ) === [ 'action', 'request_id' ],
+	'root test advertises only fixed action and approval id' );
+$wireRoot = static function ( string $action, array $capabilities, array $extra = [] ) use ( $message, $rootId ): array {
+	return $message( 'tools/call', array_merge( [
+		'name' => ROOT_TEST_PROBE, 'arguments' => [ 'action' => $action, 'request_id' => $rootId ],
+		'_meta' => [
+			'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+			'io.modelcontextprotocol/clientCapabilities' => (object)$capabilities,
+		],
+	], $extra ) );
+};
+check( $rootSend( null, $wireRoot( 'run', $form ), $rootHeaders )->getStatusCode() === 401 &&
+	$rootSend( $sign(), $wireRoot( 'run', $form ), $rootHeaders )->getStatusCode() === 403 &&
+	$rootSend( $sign( [ 'scope' => SCOPE . ' wikidebates:terminal:operate wikidebates:administration:operate' ] ),
+		$wireRoot( 'run', $form ), $rootHeaders )->getStatusCode() === 403 && $rootEvents === [],
+	'root test rejects missing separate OAuth scope including existing privileged scope' );
+$rootReply = static function ( array $rpc ) use ( $rootSend, $rootToken, $rootHeaders ): array {
+	$response = $rootSend( $rootToken, $rpc, $rootHeaders );
+	check( $response->getStatusCode() === 200, 'root test RPC succeeds' );
+	return json_decode( (string)$response->getBody(), true, flags: JSON_THROW_ON_ERROR )['result'] ?? [];
+};
+$rootAsk = $rootReply( $wireRoot( 'run', $form ) );
+check( ( $rootAsk['resultType'] ?? null ) === 'input_required' &&
+	( $rootAsk['inputRequests']['probe']['method'] ?? null ) === 'elicitation/create' && $rootEvents === [],
+	'root test initial form never sends IPC' );
+$rootNoForm = $rootReply( $wireRoot( 'run', [] ) )['structuredContent'] ?? [];
+check( $rootNoForm === [ 'schema' => 1, 'status' => 'not_confirmed' ] && $rootEvents === [],
+	'root test missing form capability refuses dispatch' );
+foreach ( [
+	[ 'action' => 'accept', 'content' => [ 'confirm' => false ] ],
+	[ 'action' => 'decline' ], [ 'action' => 'cancel' ],
+	[ 'action' => 'accept', 'content' => [ 'confirm' => 'true' ] ],
+] as $answer ) {
+	$result = $rootReply( $wireRoot( 'run', $form, [ 'inputResponses' => [ 'probe' => $answer ] ] ) )['structuredContent'] ?? [];
+	check( $result === [ 'schema' => 1, 'status' => 'not_confirmed' ] && $rootEvents === [],
+		'root test non-confirmation never dispatches' );
+}
+$rootAccepted = $rootReply( $wireRoot( 'run', $form, [
+	'inputResponses' => [ 'probe' => [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] ],
+] ) )['structuredContent'] ?? [];
+check( $rootAccepted === $rootReceipt && $rootEvents === [ [ ROOT_TEST_SOCKET, [
+	'schema' => 1, 'operation' => 'root-test.probe', 'token' => $rootToken, 'action' => 'run', 'id' => $rootId,
+] ] ], 'checked form dispatches only fixed request; simulated IPC receipt' );
+check( ( $rootReply( $wireRoot( 'status', [] ) )['structuredContent'] ?? [] ) === $rootReceipt &&
+	count( $rootEvents ) === 2 && $rootEvents[1][1]['action'] === 'status', 'root test status does not request new confirmation' );
+$rootReceipt['result']['probe']['write_verified'] = 1;
+check( ( $rootReply( $wireRoot( 'status', [] ) )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN,
+	'root test rejects non-boolean success evidence' );
+$rootReceipt['result']['probe']['write_verified'] = true;
+$rootReceipt['result']['id'] = str_repeat( 'b', 32 );
+check( ( $rootReply( $wireRoot( 'status', [] ) )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN,
+	'root test rejects a different approval receipt' );
+
 $submitSchema = $listedTools['wikidebates_submit']['inputSchema'];
 foreach ( [ 'after' => [ 0, 4294967295 ], 'limit' => [ 1, 1000 ] ] as $parameter => [ $minimum, $maximum ] ) {
 	$property = $submitSchema['properties'][$parameter] ?? [];
