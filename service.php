@@ -52,6 +52,10 @@ const SCOPE = 'wikidebates:diagnostics:read';
 const ADMIN_READ_SCOPE = 'wikidebates:administration:read';
 const ADMIN_PREFLIGHT = 'wikidebates_admin_cache_host_preflight';
 const ADMIN_PAIR = 'wikidebates_admin_cache_policy_observation';
+const ROOT_TEST_SCOPE = 'wikidebates:root-test:operate';
+const ROOT_TEST_PROBE = 'wikidebates_root_test_probe';
+const ROOT_TEST_SOCKET = '/run/wikidebates-root-test/probe.sock';
+const ROOT_TEST_PIN = '9bc7d23fa76b2c1a187c8c76b4985ab4fbf73b0faf4053c471e438c39198e082';
 const SERVER_VERSION = '0.8.1';
 const MAX_BODY = 16384;
 const FARM = InstallationProfile::FARM_ROOT;
@@ -72,7 +76,8 @@ final readonly class Config {
 		public string $terminalClientSocket = '',
 		public bool $serviceManagementEnabled = false,
 		public string $releaseDiagnosticClient = '',
-		public bool $confirmationProbeEnabled = false
+		public bool $confirmationProbeEnabled = false,
+		public string $rootTestSocket = ''
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -98,6 +103,10 @@ final readonly class Config {
 		if ( $terminalClientSocket !== '' && ( !administrationSocketPath( $terminalClientSocket ) ||
 			in_array( $terminalClientSocket, [ $administrationReadSocket, $administrationPairSocket, $pythonClientSocket ], true ) ) ) {
 			throw new RuntimeException( 'Invalid private terminal client socket' );
+		}
+		if ( $rootTestSocket !== '' && ( $rootTestSocket !== ROOT_TEST_SOCKET ||
+			in_array( $rootTestSocket, [ $administrationReadSocket, $administrationPairSocket, $pythonClientSocket, $terminalClientSocket ], true ) ) ) {
+			throw new RuntimeException( 'Invalid independent root test socket' );
 		}
 		if ( $serviceManagementEnabled && $terminalClientSocket === '' ) {
 			throw new RuntimeException( 'Privileged service management requires the independent broker' );
@@ -139,7 +148,8 @@ final readonly class Config {
 			$settings['terminal_client_socket'] ?? '',
 			( $settings['service_management_enabled'] ?? false ) === true,
 			$settings['release_diagnostic_client_id'] ?? '',
-			( $settings['confirmation_probe_enabled'] ?? false ) === true
+			( $settings['confirmation_probe_enabled'] ?? false ) === true,
+			$settings['root_test_socket'] ?? ''
 		);
 	}
 }
@@ -890,6 +900,9 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 	] : [] ) + ( $config->serviceManagementEnabled ? [
 		'service_management_enabled' => true,
 		'service_management_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( SERVICE_SCOPE ) === true,
+	] : [] ) + ( $config->rootTestSocket !== '' ? [
+		'root_test_enabled' => true,
+		'root_test_operate_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( ROOT_TEST_SCOPE ) === true,
 	] : [] );
 }
 
@@ -981,6 +994,71 @@ function confirmationProbe( RequestContext $context ): array|InputRequiredResult
 	} ];
 }
 
+/**
+ * The form is an interaction safeguard only. The separate root-owned broker
+ * must independently admit the exact pinned script and one-use approval ID.
+ * No arbitrary script, command, argument, path, environment or output.
+ */
+function rootTestCall( Config $config, RequestContext $context, string $authorization,
+	string $action, string $requestId, Closure $exchange ): array|InputRequiredResult {
+	$token = $context->getAccessToken();
+	if ( $config->rootTestSocket !== ROOT_TEST_SOCKET ||
+		!in_array( $action, [ 'run', 'status' ], true ) || !terminalId( $requestId ) ||
+		$token?->hasScope( SCOPE ) !== true || $token?->hasScope( ROOT_TEST_SCOPE ) !== true ||
+		strlen( $authorization ) > 8199 ||
+		!preg_match( '/\ABearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z/iD', $authorization, $match )
+	) { return TERMINAL_UNKNOWN; }
+	if ( $action === 'run' ) {
+		if ( !$context->getProtocolVersion()->isModern() || $context->getClientCapabilities()?->elicitationForm !== true ) {
+			return [ 'schema' => 1, 'status' => 'not_confirmed' ];
+		}
+		$input = $context->getInputContext();
+		if ( $input === null ) {
+			return new InputRequiredResult( [
+				'probe' => ElicitRequest::forForm(
+					'Exécuter une seule fois le script fixe revu (#58) : créer, relire et supprimer son fichier de test dans /var/lib/wikidebates-root-test en UID 0. Une autorisation locale indépendante est requise. Identifiant : ' . $requestId,
+					new ElicitationSchema(
+						properties: [ 'confirm' => new BooleanSchemaDefinition( title: 'Confirmer le test root', default: false ) ],
+						required: [ 'confirm' ]
+					)
+				),
+			] );
+		}
+		$answer = $input->elicitResult( 'probe' );
+		if ( $answer === null || $answer->isDeclined() || $answer->isCancelled() ||
+			$answer->content !== [ 'confirm' => true ] ) {
+			return [ 'schema' => 1, 'status' => 'not_confirmed' ];
+		}
+	}
+	try {
+		$row = $exchange( ROOT_TEST_SOCKET, [ 'schema' => 1, 'operation' => 'root-test.probe',
+			'token' => $match[1], 'action' => $action, 'id' => $requestId ] );
+		if ( pythonFields( $row, [ 'schema', 'status' ] ) && $row['schema'] === 1 &&
+			in_array( $row['status'], [ 'not_observed', 'unavailable' ], true ) ) { return $row; }
+		if ( !pythonFields( $row, [ 'schema', 'status', 'result' ] ) ||
+			$row['schema'] !== 1 || $row['status'] !== 'observed' ) { return TERMINAL_UNKNOWN; }
+		$result = $row['result'];
+		if ( !pythonFields( $result, [ 'schema', 'id', 'script_sha256', 'state', 'created', 'updated', 'probe' ] ) ||
+			$result['schema'] !== 1 || $result['id'] !== $requestId || $result['script_sha256'] !== ROOT_TEST_PIN ||
+			!in_array( $result['state'], [ 'claimed', 'succeeded', 'blocked', 'uncertain' ], true ) ||
+			!is_int( $result['created'] ) || $result['created'] <= 0 ||
+			!is_int( $result['updated'] ) || $result['updated'] < $result['created'] ) { return TERMINAL_UNKNOWN; }
+		$expected = [ 'schema' => 1, 'status' => 'succeeded', 'effective_uid' => 0, 'effective_gid' => 0,
+			'directory' => '/var/lib/wikidebates-root-test', 'directory_mode' => '0700', 'file_mode' => '0600',
+			'write_verified' => true, 'read_verified' => true, 'temporary_file_removed' => true ];
+		if ( $result['state'] === 'succeeded' ) {
+			$probe = $result['probe'];
+			if ( !pythonFields( $probe, array_keys( $expected ) ) ) { return TERMINAL_UNKNOWN; }
+			foreach ( $expected as $key => $value ) {
+				if ( $probe[$key] !== $value ) { return TERMINAL_UNKNOWN; }
+			}
+		} elseif ( $result['probe'] !== null ) { return TERMINAL_UNKNOWN; }
+		return $row;
+	} catch ( Throwable ) {
+		return TERMINAL_UNKNOWN;
+	}
+}
+
 function requestBodyLimit( Config $config ): int {
 	return $config->wikidebiaEnabled ? 1048576 : ( ( $config->pythonClientSocket !== '' || $config->terminalClientSocket !== '' ) ? PYTHON_HTTP_LIMIT : MAX_BODY );
 }
@@ -1001,7 +1079,8 @@ function serve(
 	?Closure $githubWorkflowDispatch = null,
 	?Closure $githubWorkflowLock = null,
 	?Closure $pythonClientExchange = null,
-	?Closure $terminalClientExchange = null
+	?Closure $terminalClientExchange = null,
+	?Closure $rootTestExchange = null
 ): ResponseInterface {
 	if ( $config === null || $validator === null ) {
 		return reject( 503 );
@@ -1041,7 +1120,8 @@ function serve(
 			( $config->administrationReadSocket !== '' || $config->administrationPairSocket !== '' ) ? [ ADMIN_READ_SCOPE ] : [],
 			$config->pythonClientSocket !== '' ? array_values( PYTHON_SCOPES ) : [],
 			$config->terminalClientSocket !== '' ? [ TERMINAL_SCOPE ] : [],
-			$config->serviceManagementEnabled ? [ SERVICE_SCOPE ] : [] ),
+			$config->serviceManagementEnabled ? [ SERVICE_SCOPE ] : [],
+			$config->rootTestSocket !== '' ? [ ROOT_TEST_SCOPE ] : [] ),
 		resourceName: 'Wikidebates'
 	);
 	$registry = new Registry();
@@ -1329,6 +1409,202 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ] ]
 		);
 		$toolScopes[SERVICE_MANAGE] = [ SCOPE, SERVICE_SCOPE ];
+	}
+	if ( $config->rootTestSocket !== '' ) {
+		$rootTestExchange ??= static fn ( string $path, array $payload ): ?array => pythonExchange( $path, $payload );
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $action, string $request_id ): array|InputRequiredResult =>
+				rootTestCall( $config, $context, $request->getHeaderLine( 'Authorization' ), $action, $request_id, $rootTestExchange ),
+			name: ROOT_TEST_PROBE,
+			description: 'One-use fixed reviewed root test (#58), or inspect its exact durable receipt. Requires an independent owner-approved ID, separate OAuth permission and native confirmation for run. Never accepts commands, scripts, paths or arguments. On uncertain delivery query status with the same ID; never retry with a new ID.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => [ 'run', 'status' ] ],
+				'request_id' => [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}
+		$server->addTool(
+			handler: static fn ( RequestContext $context ): array|InputRequiredResult => confirmationProbe( $context ),
+			name: 'wikidebates_confirmation_probe',
+			description: 'Read-only test of native MCP form interaction. Reports client responses only; no command, permission, authorization, state change, or privileged execution.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE ] ] ] ]
+		);
+	}
+	$server = $server->build();
+	mirrorOAuthToolDescriptors( $registry );
+	$transport = new StreamableHttpTransport(
+		request: $request,
+		responseFactory: $factory,
+		streamFactory: $factory,
+		middleware: [
+			new DnsRebindingProtectionMiddleware( allowedHosts: [ HOST ] ),
+			new ProtectedResourceMetadataMiddleware( $metadata ),
+			new AuthorizationMiddleware( $validator, $metadata, new ScopePolicy( default: [ SCOPE ],
+				tools: $toolScopes ),
+				maxBodyBytes: $bodyLimit ),
+		],
+		maxBodyBytes: $bodyLimit
+	);
+	return privateResponse( $server->run( $transport ) );
+}
+
+/** Resolve only existing paths inside the specified canonical directory. */
+function gitPathWithin( string $root, string $path ): ?string {
+	$resolved = @realpath( $path );
+	return $resolved !== false &&
+		( $resolved === $root || str_starts_with( $resolved, $root . '/' ) )
+		? $resolved : null;
+}
+
+function readGitMetadata( string $root, string $path, int $limit ): ?string {
+	$file = gitPathWithin( $root, $path );
+	if ( $file === null || !@is_file( $file ) ) {
+		return null;
+	}
+	$data = @file_get_contents( $file, false, null, 0, $limit + 1 );
+	return is_string( $data ) && strlen( $data ) <= $limit ? $data : null;
+}
+
+/** Read the installed SHA-1 ref without running any external process. */
+function revision( string $path, string $checkoutRoot = FARM ): ?string {
+	$root = @realpath( $checkoutRoot );
+	if ( $root === false || !@is_dir( $root ) ) {
+		return null;
+	}
+	$worktree = gitPathWithin( $root, $path );
+	if ( $worktree === null || !@is_dir( $worktree ) ) {
+		return null;
+	}
+	$git = gitPathWithin( $root, $worktree . '/.git' );
+	if ( $git === null ) {
+		return null;
+	}
+	if ( !@is_dir( $git ) ) {
+		$pointer = readGitMetadata( $root, $git, 4096 );
+		if ( $pointer === null || !preg_match( '/\Agitdir: ([^\x00\r\n]+)\r?\n?\z/D', $pointer, $match ) ) {
+			return null;
+		}
+		$dir = $match[1];
+		$git = gitPathWithin( $root, str_starts_with( $dir, '/' ) ? $dir : $worktree . '/' . $dir );
+		if ( $git === null || !@is_dir( $git ) ) {
+			return null;
+		}
+	}
+	$head = readGitMetadata( $git, $git . '/HEAD', 1024 );
+	if ( $head === null ) {
+		return null;
+	}
+	if ( preg_match( '/\A[a-f0-9]{40}\r?\n?\z/D', $head ) ) {
+		return rtrim( $head, "\r\n" );
+	}
+	if ( !preg_match( '~\Aref: (refs/heads/[A-Za-z0-9._/-]+)\r?\n?\z~D', $head, $match ) ) {
+		return null;
+	}
+	$ref = $match[1];
+	foreach ( explode( '/', $ref ) as $part ) {
+		if ( $part === '' || str_starts_with( $part, '.' ) || str_ends_with( $part, '.lock' ) ||
+			str_contains( $part, '..' )
+		) {
+			return null;
+		}
+	}
+	$common = $git;
+	if ( @file_exists( $git . '/commondir' ) || @is_link( $git . '/commondir' ) ) {
+		$pointer = readGitMetadata( $git, $git . '/commondir', 4096 );
+		if ( $pointer === null || !preg_match( '/\A([^\x00\r\n]+)\r?\n?\z/D', $pointer, $match ) ) {
+			return null;
+		}
+		$dir = $match[1];
+		$common = gitPathWithin( $root, str_starts_with( $dir, '/' ) ? $dir : $git . '/' . $dir );
+		if ( $common === null || !@is_dir( $common ) ) {
+			return null;
+		}
+	}
+	$loose = $common . '/' . $ref;
+	if ( @file_exists( $loose ) || @is_link( $loose ) ) {
+		$value = readGitMetadata( $common, $loose, 128 );
+		return $value !== null && preg_match( '/\A[a-f0-9]{40}\r?\n?\z/D', $value )
+			? rtrim( $value, "\r\n" ) : null;
+	}
+	$packed = readGitMetadata( $common, $common . '/packed-refs', 4 * 1024 * 1024 );
+	return $packed !== null &&
+		preg_match( '/^([a-f0-9]{40}) ' . preg_quote( $ref, '/' ) . '\r?$/m', $packed, $match )
+		? $match[1] : null;
+}
+
+/** Read only a bounded, typed deployment receipt; never expose raw logs or paths. */
+function deploymentReceipt( string $directory = InstallationProfile::DEPLOY_REQUEST_DIRECTORY ): ?array {
+	$path = $directory . '/status.json';
+	clearstatcache( true );
+	$dir = @lstat( $directory );
+	$st = @lstat( $path );
+	if ( !$dir || ( $dir['mode'] & 0170777 ) !== 0040700 ||
+		$dir['uid'] !== installationStateUid( __FILE__ ) || @realpath( $directory ) !== $directory ||
+		!$st || ( $st['mode'] & 0170777 ) !== 0100600 || $st['uid'] !== $dir['uid'] ||
+		$st['nlink'] !== 1 || $st['size'] < 2 || $st['size'] > 8192 ) {
+		return null;
+	}
+	$f = @fopen( $path, 'rb' );
+	if ( !$f ) { return null; }
+	try {
+		$s = fstat( $f );
+		if ( !$s || $s['dev'] !== $st['dev'] || $s['ino'] !== $st['ino'] ||
+			$s['mode'] !== $st['mode'] || $s['uid'] !== $st['uid'] ||
+			$s['nlink'] !== 1 || $s['size'] !== $st['size'] ) {
+			return null;
+		}
+		$raw = stream_get_contents( $f, 8193 );
+	} finally {
+		fclose( $f );
+	}
+	$d = is_string( $raw ) && strlen( $raw ) <= 8192 ? json_decode( $raw, true, 8 ) : null;
+	if ( !is_array( $d ) || ( $d['schema'] ?? null ) !== 1 ||
+		!jobHex( $d['request_sha'] ?? null, 40 ) ||
+		!in_array( $d['state'] ?? null, [ 'idle', 'running', 'succeeded', 'blocked' ], true ) ||
+		!is_int( $d['updated_at'] ?? null ) || $d['updated_at'] <= 0 ||
+		$d['updated_at'] > time() + 60 ) {
+		return null;
+	}
+	$out = [ 'request_sha' => $d['request_sha'], 'state' => $d['state'], 'updated_at' => $d['updated_at'] ];
+	foreach ( [ 'target_farm', 'target_core', 'farm_head', 'core_head' ] as $key ) {
+		$out[$key] = jobHex( $d[$key] ?? null, 40 ) ? $d[$key] : null;
+	}
+	$reasons = [ 'idle', 'reviewing', 'complete', 'invalid_request', 'expired_request',
+		'installed_release_changed', 'pending_existing_deployment', 'wrong_branch', 'tracked_checkout_dirty',
+		'server_load', 'main_changed_or_unprotected', 'pr_not_exact_merged', 'reviewed_tree_changed',
+		'missing_target_tree', 'missing_target_pin', 'target_pin_changed', 'coordinator_gate_missing',
+		'ci_incomplete', 'ci_provenance', 'ci_required_missing', 'ci_required_not_green', 'ci_not_green',
+		'updater_check_failed', 'updater_not_complete', 'installed_pin_changed', 'updater_log_limit',
+		'operation_failed', 'mailbox_changed', 'mailbox_not_data_only', 'request_size', 'github_redirect',
+		'github_unavailable', 'github_response_limit', 'invalid_api_path', 'unsafe_directory',
+		'unsafe_file', 'receipt_limit', 'mailbox_unavailable', 'interrupted_previous_request' ];
+	$out['reason'] = in_array( $d['reason'] ?? null, $reasons, true ) ? $d['reason'] : 'unavailable';
+	return $out;
+}
+
+function installationStatus(): array {
+	$receipt = deploymentReceipt();
+	$pending = pendingDeploymentState();
+	$source = @file_get_contents( FARM . '/includes/Defines.php', false, null, 0, 262144 );
+	$version = is_string( $source ) &&
+		preg_match( '/define\s*\(\s*[\x27\x22]MW_VERSION[\x27\x22]\s*,\s*[\x27\x22](1\.43\.[0-9]+)[\x27\x22]/', $source, $match )
+		? $match[1] : null;
+	return [
+		'php' => PHP_VERSION,
+		'mediawiki' => $version,
+		'farm_head' => revision( FARM ),
+		'core_head' => revision( FARM . '/extensions/Wikidebates' ),
+		'read_only' => true,
+		'deployment' => $receipt,
+		'deployment_context' => [ 'pending' => $pending,
+			'receipt_relation' => deploymentReceiptRelation( $receipt, $pending ) ],
+	];
+}
+ ],
+			], 'required' => [ 'action', 'request_id' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ROOT_TEST_SCOPE ] ] ] ]
+		);
+		$toolScopes[ROOT_TEST_PROBE] = [ SCOPE, ROOT_TEST_SCOPE ];
 	}
 	if ( $config->confirmationProbeEnabled ) {
 		$server->addTool(
