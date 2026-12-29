@@ -2393,6 +2393,10 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
 		'syntax output must never include raw diagnostics' );
 	$calls = [];
+	$fixture = [ 'schema' => 1, 'status' => 'rejected' ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN &&
+		count( $calls ) === 1, 'dependency drift rejection is not a successful syntax check' );
+	$calls = [];
 	$fingerprintCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
 		'arguments' => [ 'action' => 'fingerprints', 'target' => 'terminal-runtime' ] ] );
 	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
@@ -2437,6 +2441,15 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 	] ];
 	check( ( $hostModern( $hostArgs, [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] )['structuredContent'] ?? [] ) === $fixture &&
 		count( $calls ) === 1 && $calls[0][1]['operation'] === 'host.manage', 'native confirmed host fixture' );
+	$calls = [];
+	$fixture['result']['state'] = 'uncertain';
+	$answer = [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ];
+	check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === $fixture &&
+		count( $calls ) === 1, 'timeout or unverified rollback remains uncertain' );
+	$calls = [];
+	$fixture['result']['preimage'] = [ 'old_value' => 60, 'prior_backup' => 45 ];
+	check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+		count( $calls ) === 1, 'root recovery metadata never crosses public projection' );
 	$calls = [];
 	check( hostValue( 'set', 'apache-timeout', 300 ), 'existing Apache timeout accepted without a change' );
 	check( ( $hostModern( [ 'action' => 'set', 'target' => 'apache-timeout', 'request_id' => $id, 'value' => 301 ] )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&

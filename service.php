@@ -1520,7 +1520,7 @@ function serve(
 				serviceManage( $config, $context, $request->getHeaderLine( 'Authorization' ),
 					$action, $request_id, $unit, $terminalClientExchange ),
 			name: SERVICE_MANAGE,
-			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. Managed fragments require the independent syntax grant and successful syntax validation. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
+			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. Published managed fragments require the independent syntax grant, matching reviewed dependency fingerprints and successful syntax validation. Pending preparation does not change the legacy reload path. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => [ 'reload', 'status' ] ],
@@ -1535,7 +1535,7 @@ function serve(
 				hostMaintenance( $config, $context, $request->getHeaderLine( 'Authorization' ), false,
 					$action, $target, null, null, $terminalClientExchange ),
 			name: HOST_INSPECT,
-			description: 'Read fixed service state, bounded systemd lifecycle events, selected non-secret configuration, directory permission metadata, Apache/FPM syntax or installed terminal runtime fingerprints. Requires the independent local maintenance grant; syntax checks require separately reviewed unit pins.',
+			description: 'Read fixed service state, bounded systemd lifecycle events, selected non-secret configuration, directory permission metadata, Apache/FPM syntax or installed terminal runtime fingerprints. Requires the independent local maintenance grant; syntax checks require separately reviewed unit and dependency fingerprints.',
 			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => array_keys( hostTargets( false ) ) ],
@@ -1548,7 +1548,7 @@ function serve(
 				hostMaintenance( $config, $context, $request->getHeaderLine( 'Authorization' ), true,
 					$action, $target, $request_id, $value, $terminalClientExchange ),
 			name: HOST_MANAGE,
-			description: 'Independently granted Apache/FPM restart, bounded scalar configuration set/backup/restore, or managed directory mode repair. Reload stays in wikidebates_admin_service. Set/restore and restart require syntax validation; configuration changes do not reload services. No portal restart, arbitrary commands or paths. Native confirmation required. After uncertainty query status with the same ID.',
+			description: 'Independently granted Apache/FPM restart, bounded scalar configuration set/backup/restore, or managed directory mode repair. Reload stays in wikidebates_admin_service. Restart and set/backup/restore require matching reviewed dependencies and syntax validation; configuration changes do not reload services. Timeouts or unverified rollback are not proof of no effect. No portal restart, arbitrary commands or paths. Native confirmation required. After uncertainty query status with the same ID.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => array_keys( hostTargets( true ) ) ],
