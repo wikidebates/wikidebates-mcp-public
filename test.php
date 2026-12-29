@@ -2334,11 +2334,11 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 		terminalClientSocket: $path, serviceManagementEnabled: true );
 	$rootToken = $sign( [ 'scope' => SCOPE . ' ' . SERVICE_SCOPE ] );
 	$tools = array_column( json_decode( (string)$send( $privileged, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
-	check( count( $tools ) === 9 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
+	check( count( $tools ) === 11 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
 		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ]
 	], 'service management is a separate opt-in scope and tool' );
 	$meta = json_decode( (string)$send( $privileged, null, [], METADATA_PATH, 'GET' )->getBody(), true );
-	check( $meta['scopes_supported'] === [ SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
 		'privileged scope published only with explicit enablement' );
 	$calls = [];
 	$serviceArgs = [ 'action' => 'reload', 'request_id' => $id, 'unit' => 'php8.4-fpm.service' ];
@@ -2362,6 +2362,60 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 		'arguments' => array_replace( $serviceArgs, [ 'unit' => 'sshd.service' ] ) ] );
 	$send( $privileged, $rootToken, $bad );
 	check( $calls === [], 'arbitrary unit refused before exchange' );
+
+	check( !isset( $disabled[HOST_INSPECT] ) && !isset( $disabled[HOST_MANAGE] ) &&
+		$tools[HOST_INSPECT]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] &&
+		$tools[HOST_MANAGE]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ],
+		'host maintenance uses only existing administrative scopes' );
+	$hostRead = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$hostReadCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'service', 'target' => 'php8.4-fpm.service' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'active' => 'active', 'reloadable' => true, 'daemon_reload_needed' => false
+	] ];
+	check( $send( $privileged, $token, $hostReadCall )->getStatusCode() === 403 && $calls === [],
+		'terminal scope cannot inspect root catalogue' );
+	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1] === [ 'schema' => 1, 'operation' => 'host.inspect', 'token' => $hostRead,
+			'action' => 'service', 'target' => 'php8.4-fpm.service' ], 'bounded host read' );
+	$calls = [];
+	$fixture['result']['secret'] = 'fixture';
+	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'host rejects extra unprojected data' );
+	$calls = [];
+	$hostArgs = [ 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'request_id' => $id ];
+	$hostCall = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $hostArgs ] );
+	check( $send( $privileged, $hostRead, $hostCall )->getStatusCode() === 403 && $calls === [],
+		'admin read cannot operate host catalogue' );
+	check( json_decode( (string)$send( $privileged, $rootToken, $hostCall )->getBody(), true )['result']['structuredContent'] ===
+		[ 'schema' => 1, 'status' => 'not_confirmed' ] && $calls === [], 'legacy client refuses host mutation' );
+	$hostModern = static function ( array $args, array $response = [] ) use ( $privileged, $validator, $status, $exchange, $rootToken, $message ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'Mcp-Method' => 'tools/call', 'Mcp-Name' => HOST_MANAGE, 'Mcp-Protocol-Version' => '2026-07-28', 'Authorization' => 'Bearer ' . $rootToken ];
+		$wire = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $args,
+			'_meta' => [ 'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+				'io.modelcontextprotocol/clientCapabilities' => (object)[ 'elicitation' => (object)[ 'form' => (object)[] ] ] ],
+		] + ( $response === [] ? [] : [ 'inputResponses' => [ 'confirm' => $response ] ] ) );
+		return json_decode( (string)serve( new ServerRequest( 'POST', RESOURCE, $headers,
+			json_encode( $wire, JSON_THROW_ON_ERROR ) ), $privileged, $validator, $status,
+			terminalClientExchange: $exchange )->getBody(), true, flags: JSON_THROW_ON_ERROR )['result'] ?? [];
+	};
+	check( ( $hostModern( $hostArgs )['resultType'] ?? null ) === 'input_required' && $calls === [],
+		'first native form never sends host IPC' );
+	foreach ( [ [ 'action' => 'decline' ], [ 'action' => 'cancel' ],
+		[ 'action' => 'accept', 'content' => [ 'confirm' => false ] ] ] as $answer ) {
+		check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === [ 'schema' => 1, 'status' => 'not_confirmed' ] &&
+			$calls === [], 'host refusal never sends IPC' );
+	}
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'id' => $id, 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'value' => null,
+		'state' => 'succeeded', 'created' => 100, 'updated' => 101
+	] ];
+	check( ( $hostModern( $hostArgs, [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] )['structuredContent'] ?? [] ) === $fixture &&
+		count( $calls ) === 1 && $calls[0][1]['operation'] === 'host.manage', 'native confirmed host fixture' );
+	$calls = [];
+	check( ( $hostModern( [ 'action' => 'set', 'target' => 'apache-timeout', 'request_id' => $id, 'value' => 129 ] )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+		$calls === [], 'out-of-range host parameter rejected' );
 
 }
 
