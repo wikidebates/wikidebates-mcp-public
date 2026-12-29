@@ -775,7 +775,7 @@ function serviceManage( Config $config, RequestContext $context, string $authori
 const HOST_INSPECT = 'wikidebates_admin_host_inspect';
 const HOST_MANAGE = 'wikidebates_admin_host_manage';
 const HOST_UNITS = [ 'apache2.service', 'php8.4-fpm.service', 'wikidebates-mobile-owner-portal.service' ];
-const HOST_CONFIG = [ 'php-memory-limit' => [ 64, 4096 ], 'php-execution-time' => [ 30, 300 ], 'apache-timeout' => [ 30, 120 ] ];
+const HOST_CONFIG = [ 'php-memory-limit' => [ 64, 4096 ], 'php-execution-time' => [ 30, 300 ], 'apache-timeout' => [ 30, 300 ] ];
 const HOST_PERMISSIONS = [ 'managed-config', 'terminal-state', 'root-test-state' ];
 
 function hostTargets( bool $write ): array {

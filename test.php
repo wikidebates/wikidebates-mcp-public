@@ -2414,7 +2414,8 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 	check( ( $hostModern( $hostArgs, [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] )['structuredContent'] ?? [] ) === $fixture &&
 		count( $calls ) === 1 && $calls[0][1]['operation'] === 'host.manage', 'native confirmed host fixture' );
 	$calls = [];
-	check( ( $hostModern( [ 'action' => 'set', 'target' => 'apache-timeout', 'request_id' => $id, 'value' => 129 ] )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+	check( hostValue( 'set', 'apache-timeout', 300 ), 'existing Apache timeout accepted without a change' );
+	check( ( $hostModern( [ 'action' => 'set', 'target' => 'apache-timeout', 'request_id' => $id, 'value' => 301 ] )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
 		$calls === [], 'out-of-range host parameter rejected' );
 
 }
