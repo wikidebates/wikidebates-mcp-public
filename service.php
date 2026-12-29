@@ -787,7 +787,7 @@ function hostTargets( bool $write ): array {
 	] : [
 		'service' => HOST_UNITS, 'journal' => HOST_UNITS,
 		'config' => array_merge( array_keys( HOST_CONFIG ), [ 'php-pool', 'mcp-vhost' ] ),
-		'permissions' => HOST_PERMISSIONS
+		'permissions' => HOST_PERMISSIONS, 'syntax' => SERVICE_UNITS, 'fingerprints' => [ 'terminal-runtime' ]
 	];
 }
 
@@ -797,6 +797,13 @@ function hostValue( string $action, string $target, mixed $value ): bool {
 }
 
 function hostProjection( string $action, string $target, mixed $result ): bool {
+	if ( $action === 'syntax' ) {
+		return pythonFields( $result, [ 'syntax' ] ) && in_array( $result['syntax'], [ 'valid', 'unverified' ], true );
+	}
+	if ( $action === 'fingerprints' ) {
+		return pythonFields( $result, [ 'terminal_broker.py', 'host_maintenance.py' ] ) &&
+			pythonHex( $result['terminal_broker.py'], 64 ) && pythonHex( $result['host_maintenance.py'], 64 );
+	}
 	if ( $action === 'service' ) {
 		return pythonFields( $result, [ 'active', 'reloadable', 'daemon_reload_needed' ] ) &&
 			in_array( $result['active'], [ 'active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed', 'maintenance', 'refreshing' ], true ) &&
@@ -1528,7 +1535,7 @@ function serve(
 				hostMaintenance( $config, $context, $request->getHeaderLine( 'Authorization' ), false,
 					$action, $target, null, null, $terminalClientExchange ),
 			name: HOST_INSPECT,
-			description: 'Read fixed service state, bounded systemd lifecycle events, selected non-secret configuration or directory permission metadata. Requires the independent local maintenance grant.',
+			description: 'Read fixed service state, bounded systemd lifecycle events, selected non-secret configuration, directory permission metadata, Apache/FPM syntax or installed terminal runtime fingerprints. Requires the independent local maintenance grant; syntax checks require separately reviewed unit pins.',
 			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => array_keys( hostTargets( false ) ) ],

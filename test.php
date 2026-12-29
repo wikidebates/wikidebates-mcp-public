@@ -2383,6 +2383,24 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
 		'host rejects extra unprojected data' );
 	$calls = [];
+	$syntaxCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'syntax', 'target' => 'php8.4-fpm.service' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [ 'syntax' => 'valid' ] ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1]['action'] === 'syntax', 'existing read scope, fixed FPM syntax result' );
+	$calls = [];
+	$fixture['result']['raw'] = 'fixture';
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'syntax output must never include raw diagnostics' );
+	$calls = [];
+	$fingerprintCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'fingerprints', 'target' => 'terminal-runtime' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'terminal_broker.py' => str_repeat( 'a', 64 ), 'host_maintenance.py' => str_repeat( 'b', 64 )
+	] ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $fingerprintCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1]['action'] === 'fingerprints', 'only fixed runtime fingerprints returned' );
+	$calls = [];
 	$hostArgs = [ 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'request_id' => $id ];
 	$hostCall = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $hostArgs ] );
 	check( $send( $privileged, $hostRead, $hostCall )->getStatusCode() === 403 && $calls === [],
