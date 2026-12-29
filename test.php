@@ -2418,6 +2418,12 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 			json_encode( $wire, JSON_THROW_ON_ERROR ) ), $privileged, $validator, $status,
 			terminalClientExchange: $exchange )->getBody(), true, flags: JSON_THROW_ON_ERROR )['result'] ?? [];
 	};
+	foreach ( [ [ 'action' => 'reload', 'target' => 'php8.4-fpm.service' ],
+		[ 'action' => 'restart', 'target' => 'wikidebates-mobile-owner-portal.service' ] ] as $refused ) {
+		$result = $hostModern( $refused + [ 'request_id' => $id ], [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] );
+		check( $calls === [] && ( ( $result['structuredContent'] ?? TERMINAL_UNKNOWN ) === TERMINAL_UNKNOWN ),
+			'no duplicate reload or privileged portal restart in host catalogue' );
+	}
 	check( ( $hostModern( $hostArgs )['resultType'] ?? null ) === 'input_required' && $calls === [],
 		'first native form never sends host IPC' );
 	foreach ( [ [ 'action' => 'decline' ], [ 'action' => 'cancel' ],

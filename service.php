@@ -780,10 +780,10 @@ const HOST_PERMISSIONS = [ 'managed-config', 'terminal-state', 'root-test-state'
 
 function hostTargets( bool $write ): array {
 	return $write ? [
-		'reload' => SERVICE_UNITS, 'restart' => HOST_UNITS,
+		'restart' => SERVICE_UNITS,
 		'set' => array_keys( HOST_CONFIG ), 'backup' => array_keys( HOST_CONFIG ),
 		'restore' => array_keys( HOST_CONFIG ), 'repair' => [ 'managed-config' ],
-		'status' => array_merge( HOST_UNITS, array_keys( HOST_CONFIG ), [ 'managed-config' ] )
+		'status' => array_merge( SERVICE_UNITS, array_keys( HOST_CONFIG ), [ 'managed-config' ] )
 	] : [
 		'service' => HOST_UNITS, 'journal' => HOST_UNITS,
 		'config' => array_merge( array_keys( HOST_CONFIG ), [ 'php-pool', 'mcp-vhost' ] ),
@@ -1520,7 +1520,7 @@ function serve(
 				serviceManage( $config, $context, $request->getHeaderLine( 'Authorization' ),
 					$action, $request_id, $unit, $terminalClientExchange ),
 			name: SERVICE_MANAGE,
-			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
+			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. Managed fragments require the independent syntax grant and successful syntax validation. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => [ 'reload', 'status' ] ],
@@ -1548,7 +1548,7 @@ function serve(
 				hostMaintenance( $config, $context, $request->getHeaderLine( 'Authorization' ), true,
 					$action, $target, $request_id, $value, $terminalClientExchange ),
 			name: HOST_MANAGE,
-			description: 'Independently granted fixed reload/restart, bounded scalar configuration set/backup/restore, or managed directory mode repair. No arbitrary commands or paths. Config changes do not reload services. Native confirmation required. After uncertainty query status with the same ID.',
+			description: 'Independently granted Apache/FPM restart, bounded scalar configuration set/backup/restore, or managed directory mode repair. Reload stays in wikidebates_admin_service. Set/restore and restart require syntax validation; configuration changes do not reload services. No portal restart, arbitrary commands or paths. Native confirmation required. After uncertainty query status with the same ID.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => array_keys( hostTargets( true ) ) ],
