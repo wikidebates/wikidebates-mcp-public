@@ -66,7 +66,7 @@ class QueueTests(unittest.TestCase):
         return self.queue.approve(OWNER, request, row["digest"])
 
     def tick(self, adapter=None, cap=1000000, reserve=210000):
-        return self.queue.run_one(adapter or self.fake, monthly_cap_microusd=cap,
+        return self.queue.run_one(adapter or self.fake, owner=OWNER, monthly_cap_microusd=cap,
                                   reserve_per_attempt_microusd=reserve)
 
     def test_draft_never_sends(self):
@@ -120,6 +120,13 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.tick(cap=210000)["status"], "budget_blocked")
         self.assertEqual(len(self.fake.calls), 1)
 
+    def test_renaming_alias_does_not_reset_provider_identity_budget(self):
+        self.approved()
+        self.assertEqual(self.tick(cap=210000)["status"], "published")
+        self.fake.account = "renamed"
+        self.approved(ID2)
+        self.assertEqual(self.tick(cap=210000)["status"], "budget_blocked")
+
     def test_budget_zero(self):
         self.approved()
         self.assertEqual(self.tick(cap=0)["status"], "budget_blocked")
@@ -136,7 +143,7 @@ class QueueTests(unittest.TestCase):
         self.approved()
         self.fake.failure = Uncertain("private message")
         self.assertEqual(self.tick()["status"], "uncertain")
-        self.assertEqual(self.tick()["status"], "idle")
+        self.assertEqual(self.tick()["status"], "reconciliation_required")
         self.assertEqual(len(self.fake.calls), 1)
 
     def test_interrupted_worker_no_replay_after_restart(self):
@@ -147,9 +154,76 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.queue.status(OWNER, ID)["state"], "sending")
         self.queue.close()
         self.queue = Queue(self.path, lambda: self.now)
-        self.assertEqual(self.tick()["status"], "idle")
+        self.assertEqual(self.tick()["status"], "reconciliation_required")
         with self.assertRaises(ValueError):
             self.queue.cancel(OWNER, ID)
+
+    def test_worker_owner_binding(self):
+        row = self.queue.create(OTHER, ID, self.fake, "Other owner's post", NOW)
+        self.queue.approve(OTHER, ID, row["digest"])
+        self.assertEqual(self.tick()["status"], "idle")
+        self.assertEqual(self.queue.status(OTHER, ID)["state"], "approved")
+        self.assertEqual(self.fake.calls, [])
+
+    def test_batch_review_and_atomic_approval(self):
+        self.draft(ID)
+        self.draft(ID2, NOW + 100)
+        preview = self.queue.review_batch(OWNER, self.fake, [ID2, ID])
+        digest = preview["approval_digest"]
+        self.assertEqual(preview, self.queue.review_batch(OWNER, self.fake, [ID, ID2]))
+        with self.assertRaises(ValueError):
+            self.queue.approve_batch(OWNER, self.fake, [ID], digest)
+        self.assertEqual(self.queue.status(OWNER, ID)["state"], "draft")
+        result = self.queue.approve_batch(OWNER, self.fake, [ID, ID2], digest)
+        self.assertTrue(all(x["state"] == "approved" for x in result["items"]))
+        self.assertEqual(result, self.queue.approve_batch(OWNER, self.fake, [ID, ID2], digest))
+
+    def test_batch_cancelled_after_review_never_partially_approves(self):
+        self.draft(ID)
+        self.draft(ID2)
+        digest = self.queue.review_batch(OWNER, self.fake, [ID, ID2])["approval_digest"]
+        self.queue.cancel(OWNER, ID2)
+        with self.assertRaises(ValueError):
+            self.queue.approve_batch(OWNER, self.fake, [ID, ID2], digest)
+        self.assertEqual(self.queue.status(OWNER, ID)["state"], "draft")
+
+    def test_batch_rejects_wrong_owner_identity_and_duplicates(self):
+        self.draft(ID)
+        with self.assertRaises(LookupError):
+            self.queue.review_batch(OTHER, self.fake, [ID])
+        with self.assertRaises(ValueError):
+            self.queue.review_batch(OWNER, self.fake, [ID, ID])
+        self.fake.identity = "999"
+        with self.assertRaises(ValueError):
+            self.queue.review_batch(OWNER, self.fake, [ID])
+
+    def test_reconciliation_preserves_cost_and_never_resends(self):
+        row = self.approved()
+        self.approved(ID2)
+        self.fake.failure = Uncertain()
+        self.assertEqual(self.tick()["status"], "uncertain")
+        self.assertEqual(self.tick()["status"], "reconciliation_required")
+        with self.assertRaises(ValueError):
+            self.queue.reconcile(OWNER, self.fake, ID, "f"*64)
+        receipt = self.queue.reconcile(OWNER, self.fake, ID, row["digest"], "3456")
+        self.assertEqual(receipt["state"], "published")
+        self.assertEqual(receipt["reserved_microusd"], 210000)
+        self.assertEqual(self.tick(cap=210000)["status"], "budget_blocked")
+        self.assertEqual(len(self.fake.calls), 1)
+        self.fake.failure = None
+        self.assertEqual(self.tick()["status"], "published")
+        self.assertEqual(len(self.fake.calls), 2)
+
+    def test_reconciliation_confirmed_absence_is_terminal(self):
+        row = self.approved()
+        self.fake.failure = Uncertain()
+        self.tick()
+        receipt = self.queue.reconcile(OWNER, self.fake, ID, row["digest"])
+        self.assertEqual(receipt["state"], "failed")
+        self.assertEqual(receipt["reason"], "operator_confirmed_absence")
+        self.assertEqual(self.tick()["status"], "idle")
+        with self.assertRaises(ValueError):
+            self.queue.approve(OWNER, ID, row["digest"])
 
     def test_expired_item(self):
         self.approved()
@@ -267,6 +341,17 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli("approve", ID, draft["digest"], "--owner-confirmed")["state"], "approved")
             self.assertEqual(cli("run-once"), {"status": "disabled"})
             self.assertEqual(cli("cancel", ID)["state"], "cancelled")
+            second = cli("draft", ID2, str(int(time.time())+60), "--text-stdin", body="Bonsoir")
+            ids = json.dumps([ID2])
+            preview = cli("review-batch", "--ids-stdin", "--timezone", "Europe/Paris", body=ids)
+            self.assertEqual(preview["items"][0]["body"], "Bonsoir")
+            self.assertEqual(preview["items"][0]["digest"], second["digest"])
+            self.assertEqual(preview["display_timezone"], "Europe/Paris")
+            self.assertTrue(preview["items"][0]["due_at_utc"].endswith("+00:00"))
+            self.assertEqual(preview["estimated_max_reservation_microusd"], 210000)
+            confirmed = cli("approve-batch", preview["approval_digest"], "--ids-stdin", "--owner-confirmed", body=ids)
+            self.assertEqual(confirmed["items"][0]["state"], "approved")
+            self.assertEqual(cli("run-once"), {"status": "disabled"})
 
 
 if __name__ == "__main__":

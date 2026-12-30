@@ -1,8 +1,9 @@
 # Social publication — first portable foundation
 
 Development candidate only. The optional draft/read/cancel MCP tools are
-implemented but disabled by default; no production scheduler, live OAuth
-authorization, private profile or live provider call is enabled by this change. The first adapter supports original text posts to the official
+implemented but disabled by default; the standalone scheduler is implemented
+but not provisioned or running in production. No live OAuth authorization,
+private profile or live provider call is enabled by this change. The first adapter supports original text posts to the official
 X API, including text containing URLs. Media, threads, replies, DMs and
 analytics are intentionally not included.
 
@@ -30,15 +31,19 @@ analytics are intentionally not included.
   uncertain. A late approved message expires after one hour. A committed
   claim precedes external I/O. A crash can leave sending indefinitely,
   meaning delivery is unknown; neither sending nor uncertain is eligible
-  for automatic replay. Manual reconciliation against the real provider
-  is required before deciding whether any new publication is appropriate.
+  for automatic replay. Both receipts block subsequent attempts for the
+  same immutable provider identity until independent local reconciliation.
+  Reconciliation records confirmed delivery or confirmed absence; it never
+  turns the old item back into a draft or releases its reservation.
 - X checks the actual authorized user ID before each POST and refuses
   account mismatch. HTTP redirects and automatic retries are disabled.
   The ledger stores only a bounded reason and provider ID, never raw
   provider error bodies or credentials. The initial text validation is
   deliberately conservative, not the full weighted X text algorithm.
 - Monthly reservations use integer USD millionths, charged on attempts
-  rather than on confirmed success. Failure or ambiguity retains the
+  rather than on confirmed success, aggregated by platform and immutable
+  provider identity (changing a local alias cannot reset the cap). Failure
+  or ambiguity retains the
   reservation. The profile defaults to disabled and zero cap. The example
   reserve of USD 0.21 includes the current published worst-case URL post
   price and user identity check; this is a conservative reference estimate,
@@ -54,10 +59,11 @@ No additional dependencies. Run from the source directory:
     python3 -B test-social-publication.py
     python3 -B test-social-x-oauth.py
     python3 -B test-social-gateway.py
+    python3 -B test-social-worker.py
 
 The Python tests use temporary directories, local socket pairs and injected provider responses;
 it must not connect to a real account. The existing pinned public workflow
-is deliberately unchanged in this stage. Add the new test to the reviewed
+is deliberately unchanged in this stage. Add these Python tests to the reviewed
 CI inventory and update private source allowlists before activating an
 integration. Existing test.php contains synthetic MCP transport/scope tests.
 The standalone worker/harness has no production effect.
@@ -104,11 +110,62 @@ Inspect the commands with:
 
     python3 -B social_cli.py --help
 
-The owner-only CLI supports draft, list, status, approve, cancel and
-run-once. Draft body enters on stdin, not on the command line. due_at is
-UTC epoch seconds. Approval requires the displayed exact digest plus
-explicit local confirmation. It is not a substitute for MCP authorization.
-A disabled run-once cannot call the provider.
+The owner-only CLI supports draft, list, status, approve, cancel, run-once,
+review-batch, approve-batch and reconcile. Draft body enters on stdin,
+not on the command line. due_at is UTC epoch seconds. Approval requires
+the displayed exact digest plus explicit local confirmation. It is not a
+substitute for MCP authorization. A disabled run-once cannot call the
+provider.
+
+For a campaign of up to 50 posts, pass a JSON array of existing draft IDs
+through stdin to review-batch --ids-stdin --timezone Europe/Paris (or
+another IANA zone available on the host). The output contains each text,
+account/identity, UTC instant, local instant with numeric UTC offset, and
+the estimated total reservation. The owner must review the entire output
+before approving. Pass the same array to approve-batch APPROVAL_DIGEST
+--ids-stdin --owner-confirmed. Any mismatch, missing item, changed identity,
+cancellation or stale item aborts the entire approval transaction. Input
+order does not change the digest; only exact reviewed requests are approved.
+This is a trusted local action, never a gateway action. The estimate does
+not guarantee the campaign fits all monthly limits or that a provider
+will accept each post.
+
+## Standalone periodic worker (candidate, off by default)
+
+The implementation can be started only by a trusted local supervisor:
+
+    python3 -B social_worker.py --directory PRIVATE_DIRECTORY --interval-seconds 30
+
+The worker reads activation, configured owner, account identity and budget
+from the private profile each tick. It processes at most one due approved
+item, waits the configured 10–300 seconds after each completed tick, and
+does not catch up in a burst after restart. A lifetime lock prevents two
+supervisors or a concurrent manual run-once; a separate per-attempt lock
+serializes claims and local reconciliation. A change to the authorized owner
+cannot make the previous owner's records eligible. SIGTERM/SIGINT stops
+after the current tick; a forced termination may leave a sending receipt.
+Set enabled=false atomically to pause the next tick, and stop the supervisor
+for operations that must exclude in-flight traffic. Neither a pause nor a
+cancellation can recall a provider request already made. A private profile
+or ledger error stops the process; the supervisor must use an appropriate
+restart/backoff policy. The private health record contains only the last
+tick timestamp and bounded status. It is not a real-time liveness guarantee;
+monitor timestamp freshness and supervisor state. Lock files are persistent,
+owner-only, and must not be deleted or replaced while processes are running.
+
+After an uncertain or stranded sending receipt, independently inspect the
+provider account and stop/pause the worker while reviewing. Only the local
+operator can reconcile that exact ID and digest. Use reconcile ID DIGEST
+--owner-confirmed --published-id PROVIDER_ID if actual delivery was verified,
+or --confirmed-absent only if absence was independently established. The
+provider ID is operator-supplied; the reconciliation command itself does not
+query the provider. Keep the receipt unresolved if evidence is inconclusive.
+Reconciliation preserves all existing budget reservations. This is not a
+retry mechanism. Future approved items still expire when their late window
+is exceeded.
+
+This worker is not a provisioned production service. No generic supervisor
+template is supplied with credentials, paths, or production run identity.
 
 ## Optional MCP gateway (candidate, off by default)
 
@@ -141,11 +198,13 @@ is not exposed through MCP. The worker remains separate from the gateway.
    Design the separate publish-approval permission; require native or
    independently verified explicit approval of the digest before scheduling.
    Keep the first gateway incapable of granting approval or posting.
-3. Add a dedicated periodic worker with a global pause, independent of
-   existing wiki/administration and editorial workers. Extend the initial ledger count ceiling with explicit retention, bounded
-   storage, request size and output, handle activation/revocation and reconciliation,
-   and verify exact deployment/worker release identities. Map Europe/Paris
-   calendar selections to unambiguous UTC instants; display local time.
+3. Review and provision the implemented dedicated periodic worker with a
+   global pause, independent of other workers. Verify its supervisor
+   restart/backoff and monitoring, release identities and private run UID.
+   Extend the initial ledger count ceiling with explicit retention and
+   storage limits; review activation/revocation and local reconciliation.
+   Map user-facing calendar selections to unambiguous UTC instants;
+   the trusted batch review already displays UTC and selected local zone.
 4. Update protected CI and private assembly inventory under the established
    review gates, including schema compatibility, rollback and synthetic tests.
    No automatic deployment or activation.

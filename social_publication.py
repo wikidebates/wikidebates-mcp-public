@@ -20,6 +20,7 @@ from typing import Protocol
 MAX_FUTURE = 90 * 86400
 MAX_LATE = 3600
 MAX_RECORDS = 10000
+MAX_BATCH = 50
 HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 SLUG = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
@@ -207,6 +208,67 @@ class Queue:
                             (self.clock(), request_id))
             return self._view(self._row(owner, request_id))
 
+    def _batch(self, owner, adapter, ids):
+        _check(owner, HEX64, "owner")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH:
+            raise ValueError("invalid batch")
+        for request_id in ids:
+            _check(request_id, HEX32, "request id")
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate batch item")
+        rows = [self._row(owner, request_id) for request_id in sorted(ids)]
+        now = self.clock()
+        for row in rows:
+            if ((row["platform"], row["account"], row["identity"]) !=
+                    (adapter.platform, adapter.account, adapter.identity)
+                    or row["state"] not in ("draft", "approved")
+                    or now > row["due_at"] + MAX_LATE):
+                raise ValueError("batch item cannot be approved")
+        manifest = {"version": 1, "owner": owner,
+                    "items": [{"id": row["id"], "digest": row["digest"]} for row in rows]}
+        return rows, _digest(manifest), now
+
+    def review_batch(self, owner, adapter, ids):
+        """Return the full immutable content and a digest for local human review."""
+        with self._tx():
+            rows, digest, _ = self._batch(owner, adapter, ids)
+            return {"approval_digest": digest, "items": [self._view(row) for row in rows]}
+
+    def approve_batch(self, owner, adapter, ids, digest):
+        """Atomic all-or-none approval; must follow explicit local review."""
+        _check(digest, HEX64, "approval digest")
+        with self._tx():
+            rows, expected, now = self._batch(owner, adapter, ids)
+            if digest != expected:
+                raise ValueError("approval does not match batch")
+            for row in rows:
+                if row["state"] == "draft":
+                    self.db.execute("UPDATE publications SET state='approved',approved_at=? WHERE id=?",
+                                    (now, row["id"]))
+            return {"approval_digest": digest, "items": [
+                self._view(self._row(owner, row["id"])) for row in rows]}
+
+    def reconcile(self, owner, adapter, request_id, digest, remote_id=None):
+        """Local operator verified delivery/absence outside the queue.
+
+        The operator must hold the shared publication worker lock. No retry:
+        even confirmed absence leaves a terminal receipt and its reservation.
+        """
+        _check(digest, HEX64, "digest")
+        if remote_id is not None:
+            _check(remote_id, REMOTE_ID, "remote id")
+        with self._tx():
+            row = self._row(owner, request_id)
+            if (row["digest"] != digest or row["state"] not in ("sending", "uncertain")
+                    or (row["platform"], row["account"], row["identity"]) !=
+                       (adapter.platform, adapter.account, adapter.identity)):
+                raise ValueError("receipt cannot be reconciled")
+            state = "published" if remote_id is not None else "failed"
+            reason = "operator_confirmed_published" if remote_id is not None else "operator_confirmed_absence"
+            self.db.execute("UPDATE publications SET state=?,reason=?,remote_id=? WHERE id=?",
+                            (state, reason, remote_id, request_id))
+            return self._view(self._row(owner, request_id))
+
     def cancel(self, owner, request_id):
         with self._tx():
             row = self._row(owner, request_id)
@@ -217,13 +279,14 @@ class Queue:
             self.db.execute("UPDATE publications SET state='cancelled' WHERE id=?", (request_id,))
             return self._view(self._row(owner, request_id))
 
-    def run_one(self, adapter: Adapter, *, monthly_cap_microusd, reserve_per_attempt_microusd):
+    def run_one(self, adapter: Adapter, *, owner, monthly_cap_microusd, reserve_per_attempt_microusd):
         """One due, approved publication. No retry on failure or unknown delivery.
 
         Reservation is a local estimate, not the provider's actual bill. Failed
         and ambiguous attempts keep the reservation. An operator must configure
         a provider-side cap separately. No scheduled item is silently replayed.
         """
+        _check(owner, HEX64, "owner")
         _integer(monthly_cap_microusd, "monthly cap", 0, 10**12)
         _integer(reserve_per_attempt_microusd, "attempt reservation", 1, 10**9)
         _check(adapter.platform, SLUG, "platform")
@@ -232,17 +295,22 @@ class Queue:
         now = self.clock()
         month = _month(now)
         with self._tx():
+            unknown = self.db.execute("""SELECT 1 FROM publications
+                WHERE state IN ('sending','uncertain') AND platform=? AND identity=? LIMIT 1""",
+                (adapter.platform, adapter.identity)).fetchone()
+            if unknown is not None:
+                return {"status": "reconciliation_required"}
             self.db.execute("""UPDATE publications SET state='expired',reason='missed_window'
-                WHERE state='approved' AND due_at < ? AND platform=? AND account=?""",
-                (now - MAX_LATE, adapter.platform, adapter.account))
+                WHERE state='approved' AND due_at < ? AND owner=? AND platform=? AND account=? AND identity=?""",
+                (now - MAX_LATE, owner, adapter.platform, adapter.account, adapter.identity))
             row = self.db.execute("""SELECT * FROM publications WHERE state='approved'
-                AND platform=? AND account=? AND identity=? AND due_at<=? ORDER BY due_at,id LIMIT 1""",
-                (adapter.platform, adapter.account, adapter.identity, now)).fetchone()
+                AND owner=? AND platform=? AND account=? AND identity=? AND due_at<=? ORDER BY due_at,id LIMIT 1""",
+                (owner, adapter.platform, adapter.account, adapter.identity, now)).fetchone()
             if row is None:
                 return {"status": "idle"}
             total = self.db.execute("""SELECT COALESCE(SUM(reserved_microusd),0)
-                FROM publications WHERE attempt_month=? AND platform=? AND account=?""",
-                (month, adapter.platform, adapter.account)).fetchone()[0]
+                FROM publications WHERE attempt_month=? AND platform=? AND identity=?""",
+                (month, adapter.platform, adapter.identity)).fetchone()[0]
             if total + reserve_per_attempt_microusd > monthly_cap_microusd:
                 return {"status": "budget_blocked"}
             # Committed before making the external call. Process death leaves a
