@@ -16,7 +16,7 @@ import struct
 import sys
 
 from social_cli import configuration
-from social_review import request_link, review_configuration
+from social_review import request_link, configured_browser_review
 from social_publication import Queue, _secure_directory, _check, HEX64, _integer
 
 MAX_REQUEST = 8192
@@ -51,9 +51,9 @@ def dispatch(directory, request):
         if operation == "discover":
             approval = "independent_local"
             try:
-                review_configuration(directory)
+                configured_browser_review(directory)
                 approval = "independent_browser"
-            except (ValueError, PermissionError, FileNotFoundError):
+            except (ValueError, KeyError, PermissionError, FileNotFoundError, ImportError):
                 pass
             return {"status": "ok", "platform": adapter.platform, "account": adapter.account,
                     "publication_enabled": cfg["enabled"], "approval": approval}

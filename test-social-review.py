@@ -36,6 +36,9 @@ class ReviewTests(unittest.TestCase):
         self.review = {"version": 1, "enabled": True, "origin": ORIGIN, "timezone": "Europe/Paris",
                        "csrf_key": secrets.token_hex(32),
                        "subject_sha256": hashlib.sha256(SUBJECT.encode()).hexdigest()}
+        self.oidc = {"version": 1, "enabled": True, "issuer": "https://example.auth0.com/",
+                     "client_id": "review-client", "mcp_client_id": "mcp-client",
+                     "client_secret": secrets.token_urlsafe(32)}
         self.write_profiles()
         self.app = create_app(self.path)
         self.assertEqual(self.call("draft", {"id": ID, "platform": "x", "account": "example",
@@ -49,6 +52,7 @@ class ReviewTests(unittest.TestCase):
     def write_profiles(self):
         write_private_json(self.path / "social.local.json", self.cfg)
         write_private_json(self.path / "social-review.local.json", self.review)
+        write_private_json(self.path / "social-review-oidc.local.json", self.oidc)
 
     def call(self, operation, params, owner=OWNER):
         return dispatch(self.path, {"version": 1, "operation": operation, "owner": owner, "parameters": params})
@@ -196,6 +200,12 @@ class ReviewTests(unittest.TestCase):
         self.assertNotEqual(self.request()["status"], "ok")
         self.assertEqual(self.call("discover", {})["approval"], "independent_local")
         self.assertEqual(self.http()[0], "403 Forbidden")
+        self.assertEqual(self.state(), "draft")
+
+    def test_missing_oidc_profile_never_issues_browser_link(self):
+        (self.path / "social-review-oidc.local.json").unlink()
+        self.assertNotEqual(self.request()["status"], "ok")
+        self.assertEqual(self.call("discover", {})["approval"], "independent_local")
         self.assertEqual(self.state(), "draft")
 
     def test_double_confirm_concurrent_only_one_succeeds(self):

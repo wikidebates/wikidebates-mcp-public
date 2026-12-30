@@ -61,8 +61,15 @@ No additional dependencies. Run from the source directory:
     python3 -B test-social-gateway.py
     python3 -B test-social-worker.py
     python3 -B test-social-review.py
+    python3 -B test-social-review-oidc.py
 
 The Python tests use temporary directories, local socket pairs and injected provider responses;
+the browser-review tests require PyJWT and cryptography, with actual synthetic
+RSA signatures but no external identity calls. The reference validated versions
+are PyJWT 2.13.0 and cryptography 50.0.0; use a reviewed isolated dependency lock
+including transitive hashes and security review rather than altering shared
+system packages. These are tested reference versions, not a claim of latest
+versions or a complete dependency lock.
 it must not connect to a real account. The existing pinned public workflow
 is deliberately unchanged in this stage. Add these Python tests to the reviewed
 CI inventory and update private source allowlists before activating an
@@ -215,44 +222,107 @@ enables publication, increases the budget, or accesses provider tokens.
 If the current schedule is slightly overdue it may be eligible immediately
 after approval; the review explicitly warns about this.
 
-Private deployment requirements, not fulfilled by this candidate:
+## Dedicated Auth0 adapter and private installation requirements
 
-- Provision a separate HTTPS review origin (not the MCP endpoint), an
-  independent interactive OIDC application/client, confirmed owner identity,
-  and secure login/session handling, including provider issuer, client,
-  audience, expiry and subject verification. Do not accept the MCP client's
-  bearer token for this browser surface. No development web server or public
-  unauthenticated WSGI listener is provided.
-- The trusted authenticated front end must set WSGI server variables
-  REMOTE_USER to the verified raw OIDC subject and AUTH_TYPE to oidc.
-  It must never derive either from untrusted HTTP headers; strip spoofable
-  identity/forwarding headers and don't allow the upstream to be reached
-  directly. Ensure trusted request scheme and exact host; verify these
-  properties in private integration tests before enabling. The portable
-  WSGI factory checks the server variables; it does not implement OIDC
-  login, token verification, session issuance or the private hosting layer.
-- Provision social-review.local.json (0600, same trusted private directory).
-  Its shape is shown in social-review.example.json, disabled with fictional
-  values. Generate a fresh random 256-bit CSRF key locally, never use the
-  example key or share it in chat/MCP. Bind the independent owner subject
-  hash to the same approved operator as the publication profile; verify the
-  mapping. Select a dedicated origin, a supported IANA timezone and
-  enabled=false until the private identity boundary is reviewed. The
-  gateway's independent_browser discovery indicates configured review
-  capability only, not a live authentication or service health check.
-- Mount create_app(PRIVATE_DIRECTORY) using the existing reviewed production
-  WSGI/identity infrastructure under the dedicated unprivileged social
-  state owner. Review the trust boundary separately from the MCP runtime.
-  Limit requests, reject wrong host and untrusted forwarding, and log only
-  sanitized status, never draft content, CSRF, review URLs, auth headers
-  or raw owner identifiers.
+The public candidate now includes social_review_oidc.py, a standalone WSGI
+wrapper around the internal social_review.py view. It implements a dedicated
+confidential Auth0 interactive application using authorization code, PKCE S256,
+client-secret authentication, single-use state, nonce and bounded login
+transactions. The authorization request asks only for openid (no provider
+API or offline permission), with max_age=600. The exact Auth0 issuer is
+locally pinned. Exchange and JWKS requests go only to its fixed HTTPS paths,
+without redirects, and use bounded timeouts and response size. PyJWT verifies
+RSA signatures, RS256, issuer, exact dedicated audience, expiration, issue time,
+subject, nonce and recent auth_time. The configured owner subject hash must
+match. The OIDC tokens are not accepted as API credentials or stored.
+
+The wrapper ignores inherited REMOTE_USER, AUTH_TYPE, Authorization and
+forwarded-user headers for authentication. Only after a verified login does
+it create a short, owner-only session scoped to the exact review ID and
+configuration fingerprint. Opaque random browser cookies are Secure,
+HttpOnly, SameSite=Lax, host-only, and stored as hashes in a 0600 SQLite
+authentication ledger. State and browser-cookie binding are consumed before
+token exchange; ambiguous outcomes require a new login. A session is limited
+by the login's authentication age, ID token expiration, review expiry and
+ten-minute maximum lifetime. It is revoked after successful confirmation.
+No access token, ID token, refresh token or raw cookie is retained in the
+ledger. Pending PKCE verifier/nonce and verified subject are private
+short-lived records; expired rows are pruned on new login and secure deletion
+is enabled. There is a bounded 100-row limit per auth table.
+
+Private deployment requirements, still not fulfilled by the source candidate:
+
+- Provision and approve a dedicated HTTPS review hostname (not the MCP
+  endpoint), TLS certificate and isolated local Gunicorn WSGI upstream.
+  Verify the existing HTTP server's reverse-proxy capability and actual
+  runtime versions; no production web server or system service is installed
+  by this source. Do not mount social_review.create_app directly. Mount only
+  social_review_oidc.create_authenticated_app(PRIVATE_DIRECTORY) using a
+  reviewed Gunicorn configuration under the unprivileged social state owner.
+  Bind a restricted local Unix socket in a separate private runtime directory,
+  allowing only the trusted reverse proxy to reach it, not the public
+  network or all local users. Preserve strict 0700 state directory and 0600
+  private files; do not make that state directory traversable by the proxy.
+  Proxy must preserve the exact configured host and set trusted HTTPS scheme
+  only on incoming authenticated TLS connections; strip all client-supplied
+  forwarding/identity headers first. Apply request-size, rate and timeout
+  limits, HSTS and no access logs containing callback URLs, authorization
+  codes, cookies or review IDs. Verify wrong host, scheme, forged headers
+  and direct-upstream refusal in private staging. No public development
+  server, arbitrary socket or automatic deployment is supplied.
+- In the existing Auth0 tenant, create a **separate** Regular Web Application,
+  not the MCP client's interactive app. Configure authorization-code grant,
+  RS256 ID tokens and client_secret_basic authentication; exact callback is
+  the dedicated origin followed by /auth/callback. No wildcard callbacks,
+  refresh token/offline access, M2M or MCP API grants. The code requests
+  openid only and verifies max_age/auth_time. Confirm this configuration
+  and a real interactive login at that exact origin before activation.
+  Use the authorized existing operator's verified subject hash, not the
+  MCP client ID or a guessed identity. Keep the existing Auth0 management
+  probe read-only; no management credential or write scope is needed by
+  this app. The local profile must explicitly name the existing MCP client
+  ID so reuse of that client as the new browser client is refused.
+- Provision social-review.local.json and social-review-oidc.local.json
+  (0600, same trusted private directory). The example JSON files are
+  disabled with fictional values. Generate a fresh random 256-bit CSRF key
+  locally. Supply the actual dedicated confidential client secret only in
+  the private profile, not in Git, chat, shell arguments or logs. Bind the
+  review subject hash to the same approved operator as the publication
+  profile. Select a dedicated origin and supported IANA timezone; keep
+  both review profiles disabled until the private identity boundary is
+  reviewed. The gateway issues a browser review link only when both
+  private profiles validate and auth libraries can be loaded; discovery
+  independent_browser is a configuration check, not a live health check.
+- Prepare an isolated Python environment with the reviewed dependency lock
+  and compatible Gunicorn. No shared runtime upgrade. Run all six synthetic
+  suites under the exact target environment. The portable local preflight
+  is a read-only profile/dependency check:
+
+      python3 -B social_review_preflight.py --directory PRIVATE_DIRECTORY
+
+  It reports only bounded profile booleans and dependency versions, never
+  paths, credentials, contents or owner identity. It makes no network call,
+  starts no process and opens no ledger. It reports readiness for a local
+  paused test only when the reference crypto versions are present,
+  Gunicorn is available, both review profiles validate, and publication is
+  paused with zero cap. Any other reviewed dependency versions require
+  new signed-token tests and an updated reference. Even a passing result
+  does not verify TLS, proxy isolation, real Auth0 login or provider access.
 - Schema v2 adds campaign_reviews in an immediate transaction; existing
   v1 publication records and indexes remain unchanged. Back up the private
   ledger before migration and stop every old-version process; prior code
   rejects v2, so rollback needs a reviewed backup/restore and reconciliation
-  plan, never downgrade after unaccounted external attempts. Bound the
-  review ledger to 10,000 rows; explicit retention is still needed before
-  scale. The disabled, unprovisioned candidate has no production effect.
+  plan, never downgrade after unaccounted external attempts. The auth adapter
+  uses its own new schema v1 ledger, review-auth.sqlite3. It stores no OAuth
+  tokens and can be discarded/recreated only under a stopped private review
+  service after reviewing permissions; doing so cancels pending logins and
+  sessions but not approval/publication receipts. Bound the review ledger
+  to 10,000 rows; explicit retention is still needed before scale.
+- Before enabling any posting, prove a real owner can log in and confirm a
+  synthetic batch while publication remains paused and monthly cap is zero;
+  prove a different owner, stale session, wrong origin, replay and MCP bearer
+  are refused. Confirm actual provider account and budget separately, and
+  require separate authorization for exactly one live test post.
 
 
 ## Next private integration milestone

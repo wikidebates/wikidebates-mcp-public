@@ -1,8 +1,8 @@
 """Independent, owner-authenticated browser confirmation.
 
-WSGI application only, never a public development server. The private reviewed
-host must use a separate interactive OIDC client, authenticated HTTPS origin
-and trusted server-side REMOTE_USER / AUTH_TYPE (not forwarded request headers).
+Internal WSGI review view only; never mount this unwrapped view publicly.
+The standalone social_review_oidc.create_authenticated_app wrapper performs
+independent Auth0 login and injects trusted REMOTE_USER / AUTH_TYPE internally.
 MCP is only able to create a review request; neither a URL nor a digest is an
 authorization credential. No network calls, credentials or provider publishing
 are exposed by this app.
@@ -66,8 +66,18 @@ def profile_digest(cfg, review):
         k: review[k] for k in ("enabled", "origin", "subject_sha256", "timezone")}})
 
 
-def request_link(directory, cfg, adapter, queue, review_id, ids):
+def configured_browser_review(directory):
+    # No link until both profiles are explicitly enabled and the standalone
+    # Auth0 code/dependencies are loadable. Avoid making JWT a dependency of
+    # the queue, scheduler or X-only functions.
+    from social_review_oidc import auth_configuration
     review = review_configuration(directory)
+    auth_configuration(directory, review)
+    return review
+
+
+def request_link(directory, cfg, adapter, queue, review_id, ids):
+    review = configured_browser_review(directory)
     receipt = queue.request_review(cfg["owner"], adapter, review_id, ids, profile_digest(cfg, review))
     return receipt | {"review_url": review["origin"] + "/review/" + review_id}
 
