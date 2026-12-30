@@ -420,3 +420,23 @@ returned, no new report schedule or permission, and no alert policy change.
 ### Native form interaction diagnostic (opt-in)
 
 `confirmation_probe_enabled` defaults to false. When explicitly enabled in the existing private configuration, `wikidebates_confirmation_probe` exposes one fixed, read-only MCP protocol test using the existing diagnostics scope. The stateless transport uses a standard MCP form in protocol revision 2026-07-28; legacy connections or clients without declared form support receive an unsupported result. The tool takes no arguments, calls no broker, stores nothing, and grants no authorization. Reported acceptance, refusal, cancellation or invalid input are merely client-reported protocol observations, never independent owner consent or proof of a human click. Do not connect this probe to any operation or grant. CI fixtures are not a live ChatGPT acceptance test. Any deployment follows the independent release procedure; disable the probe after live testing.
+
+### General privileged read-only host inspection (#64)
+
+The optional private setting `host_read_socket` (empty by default; the only
+nonempty value is `/run/wikidebates-admin/host-read.sock`) adds the single
+`wikidebates_admin_host_read` tool with the existing diagnostics-read and
+administration-read scopes. It supports canonical absolute paths and five
+fixed actions: stat (including final symlink target), paginated list, bounded
+text read (base64 bytes and whole-file SHA256), literal line count, and public
+certificate metadata. It never accepts a shell, argv, SQL, arbitrary IPC,
+write, or request-supplied authorization token. The independently provisioned
+private reader and local owner grant enforce the actual read perimeter;
+content roots must be deliberately reviewed for disclosure and are not
+implicitly authorized by OAuth or by any historical service grant. The tool
+is not an unrestricted secrets reader, and a directory count is not an
+inventory of configured mailboxes. Treat all output as untrusted data and
+compare hashes across file pages. The separate socket does not use or change
+the write/terminal brokers. No deployment, authorization, or activation is
+implied by merging source; the private host reader requires independent
+review, systemd confinement acceptance, and owner commissioning.

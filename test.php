@@ -2460,3 +2460,73 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 checkTerminalIntegration( $config, $validator, $sign, $status, $message );
 
 echo "MCP_SERVICE_TEST=PASS\n";
+
+function checkHostReadIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, hostReadSocket: HOST_READ_SOCKET );
+	$path = '/etc/apache2/apache2.conf';
+	$calls = [];
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'action' => 'stat', 'path' => $path,
+		'output_is_untrusted' => true, 'result' => [ 'type' => 'file', 'uid' => 0, 'gid' => 0,
+			'mode' => '0644', 'size' => 32, 'mtime_ns' => 100 ] ];
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): array {
+		$calls[] = [ $socket, $request ];
+		return $fixture;
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, adminExchange: $exchange );
+	};
+	$admin = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$list = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $admin, $list )->getBody(), HOST_READ ), 'general host read is disabled by default' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $admin, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( $tools[HOST_READ]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ],
+		'general reader requires existing scopes only' );
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE ], 'general read scope advertised without service or terminal scope' );
+	$call = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => HOST_READ, 'arguments' => $args ] );
+	$args = [ 'action' => 'stat', 'path' => $path ];
+	check( $send( $enabled, $sign(), $call( $args ) )->getStatusCode() === 403 && $calls === [],
+		'ordinary diagnostics cannot access privileged reader' );
+	$send( $enabled, $admin, $call( [ 'action' => 'stat', 'path' => '/etc/../shadow' ] ) );
+	$send( $enabled, $admin, $call( $args + [ 'command' => 'id' ] ) );
+	check( $calls === [], 'arbitrary commands, traversal rejected before local exchange' );
+	$result = json_decode( (string)$send( $enabled, $admin, $call( $args ) )->getBody(), true )['result']['structuredContent'];
+	check( $result === $fixture && $calls === [ [ HOST_READ_SOCKET, [ 'schema' => 1, 'operation' => 'host.read',
+		'token' => $admin, 'action' => 'stat', 'path' => $path, 'offset' => 0, 'limit' => 32, 'match' => '' ] ] ],
+		'general stat uses separate socket with original token' );
+	$fixture['result']['extra'] = 'unprojected';
+	check( json_decode( (string)$send( $enabled, $admin, $call( $args ) )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'general reader rejects unexpected reply fields' );
+	$fixture['action'] = 'read';
+	$fixture['result'] = [ 'encoding' => 'base64', 'data' => base64_encode( 'hello' ), 'offset' => 0,
+		'next_offset' => 5, 'size' => 5, 'sha256' => hash( 'sha256', 'hello' ), 'complete' => true ];
+	check( hostReadProjection( $fixture, 'read', $path, 0, 5 ) === $fixture &&
+		hostReadProjection( $fixture, 'read', $path, 0, 4 ) === TERMINAL_UNKNOWN,
+		'general reader bounds returned byte pages and checks offsets' );
+	$fixture['action'] = 'count';
+	$fixture['result'] = [ 'matches' => 1, 'lines' => 2, 'sha256' => str_repeat( 'a', 64 ) ];
+	check( hostReadProjection( $fixture, 'count', $path, 0, 32 ) === $fixture,
+		'general reader accepts aggregate count' );
+	$fixture['result']['matches'] = 3;
+	check( hostReadProjection( $fixture, 'count', $path, 0, 32 ) === TERMINAL_UNKNOWN,
+		'general reader rejects impossible count' );
+	foreach ( [ '/tmp/reader.sock', '/run/example-admin/broker.sock' ] as $bad ) {
+		try {
+			new Config( $config->issuer, $config->subjectSha256, $config->client, hostReadSocket: $bad );
+			check( false, 'wrong reader socket refused' );
+		} catch ( RuntimeException ) { check( true, 'wrong reader socket refused' ); }
+	}
+	try {
+		new Config( $config->issuer, $config->subjectSha256, $config->client,
+			administrationReadSocket: HOST_READ_SOCKET, hostReadSocket: HOST_READ_SOCKET );
+		check( false, 'reader socket cannot alias another service' );
+	} catch ( RuntimeException ) { check( true, 'reader socket cannot alias another service' ); }
+}
+
+checkHostReadIntegration( $config, $validator, $sign, $status, $message );
