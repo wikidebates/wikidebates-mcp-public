@@ -21,6 +21,8 @@ MAX_FUTURE = 90 * 86400
 MAX_LATE = 3600
 MAX_RECORDS = 10000
 MAX_BATCH = 50
+MAX_REVIEWS = 10000
+REVIEW_TTL = 1800
 HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 SLUG = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
@@ -120,8 +122,16 @@ class Queue:
                     )""")
                     self.db.execute("CREATE INDEX publication_due ON publications(state, due_at)")
                     self.db.execute("PRAGMA user_version=1")
-                elif version != 1:
+                elif version not in (1, 2):
                     raise RuntimeError("unsupported publication schema")
+                if version < 2:
+                    self.db.execute("""CREATE TABLE campaign_reviews(
+                        id TEXT PRIMARY KEY, owner TEXT NOT NULL, ids TEXT NOT NULL,
+                        digest TEXT NOT NULL, profile_digest TEXT NOT NULL,
+                        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                        approved_at INTEGER
+                    )""")
+                    self.db.execute("PRAGMA user_version=2")
         except BaseException:
             self.db.close()
             raise
@@ -247,6 +257,83 @@ class Queue:
                                     (now, row["id"]))
             return {"approval_digest": digest, "items": [
                 self._view(self._row(owner, row["id"])) for row in rows]}
+
+    def _review_record(self, owner, review_id):
+        _check(owner, HEX64, "owner")
+        _check(review_id, HEX32, "review id")
+        row = self.db.execute("SELECT * FROM campaign_reviews WHERE id=? AND owner=?",
+                              (review_id, owner)).fetchone()
+        if row is None:
+            raise LookupError("review unavailable")
+        return row
+
+    @staticmethod
+    def _review_summary(row):
+        return {"id": row["id"], "approval_digest": row["digest"],
+                "count": len(json.loads(row["ids"])), "created_at": row["created_at"],
+                "expires_at": row["expires_at"], "approved_at": row["approved_at"]}
+
+    def request_review(self, owner, adapter, review_id, ids, profile_digest):
+        """MCP may only create a review request; it cannot approve it."""
+        _check(review_id, HEX32, "review id")
+        _check(profile_digest, HEX64, "profile digest")
+        _check(owner, HEX64, "owner")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH:
+            raise ValueError("invalid batch")
+        for item in ids:
+            _check(item, HEX32, "request id")
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate batch item")
+        canonical_ids = json.dumps(sorted(ids), separators=(",", ":"))
+        with self._tx():
+            existing = self.db.execute("SELECT * FROM campaign_reviews WHERE id=?", (review_id,)).fetchone()
+            if existing is not None:
+                if ((existing["owner"], existing["ids"], existing["profile_digest"]) !=
+                        (owner, canonical_ids, profile_digest)):
+                    raise ValueError("review id unavailable")
+                return self._review_summary(existing)
+            rows, digest, now = self._batch(owner, adapter, ids)
+            if self.db.execute("SELECT COUNT(*) FROM campaign_reviews").fetchone()[0] >= MAX_REVIEWS:
+                raise ValueError("review ledger full")
+            if any(row["state"] != "draft" for row in rows):
+                raise ValueError("review requires unapproved drafts")
+            self.db.execute("""INSERT INTO campaign_reviews
+                (id,owner,ids,digest,profile_digest,created_at,expires_at) VALUES (?,?,?,?,?,?,?)""",
+                (review_id, owner, canonical_ids, digest, profile_digest, now, now + REVIEW_TTL))
+            return self._review_summary(self._review_record(owner, review_id))
+
+    def _pending_review(self, owner, adapter, review_id, profile_digest):
+        record = self._review_record(owner, review_id)
+        if (record["approved_at"] is not None or self.clock() >= record["expires_at"]
+                or record["profile_digest"] != profile_digest):
+            raise ValueError("review no longer pending")
+        rows, digest, now = self._batch(owner, adapter, json.loads(record["ids"]))
+        if (not record["created_at"] <= now < record["expires_at"]
+                or digest != record["digest"] or any(row["state"] != "draft" for row in rows)):
+            raise ValueError("review no longer matches drafts")
+        return record, rows, now
+
+    def inspect_review(self, owner, adapter, review_id, profile_digest):
+        """Authenticated independent review: return immutable exact content."""
+        with self._tx():
+            record, rows, _ = self._pending_review(owner, adapter, review_id, profile_digest)
+            return self._review_summary(record) | {"items": [self._view(row) for row in rows]}
+
+    def confirm_review(self, owner, adapter, review_id, digest, profile_digest):
+        """Call only from the independently authenticated owner review surface.
+
+        Atomic one-use approval and receipt in the same transaction. No provider IO.
+        """
+        _check(digest, HEX64, "approval digest")
+        with self._tx():
+            record, rows, now = self._pending_review(owner, adapter, review_id, profile_digest)
+            if digest != record["digest"]:
+                raise ValueError("review digest mismatch")
+            for row in rows:
+                self.db.execute("UPDATE publications SET state='approved',approved_at=? WHERE id=?",
+                                (now, row["id"]))
+            self.db.execute("UPDATE campaign_reviews SET approved_at=? WHERE id=?", (now, review_id))
+            return self._review_summary(self._review_record(owner, review_id))
 
     def reconcile(self, owner, adapter, request_id, digest, remote_id=None):
         """Local operator verified delivery/absence outside the queue.

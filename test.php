@@ -1939,6 +1939,15 @@ function checkSocialIntegration( Config $config, $validator, Closure $sign, Clos
 		if ( $request['operation'] === 'discover' ) {
 			return [ 'status' => 'ok', 'platform' => 'x', 'account' => 'example', 'publication_enabled' => false, 'approval' => 'independent_local' ];
 		}
+		if ( $request['operation'] === 'request_review' ) {
+			$id = $request['parameters']->id;
+			return [ 'status' => 'ok', 'review' => [
+				'id' => $id, 'approval_digest' => str_repeat( 'd', 64 ),
+				'count' => count( $request['parameters']->ids ), 'created_at' => 1800000000,
+				'expires_at' => 1800001800, 'approved_at' => null,
+				'review_url' => 'https://review.example.org/review/' . $id,
+			] ];
+		}
 		return [ 'status' => 'invalid_request', 'secret' => 'not for client' ];
 	};
 	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp', string $method = 'POST' )
@@ -1981,6 +1990,31 @@ function checkSocialIntegration( Config $config, $validator, Closure $sign, Clos
 	check( $reply->getStatusCode() === 200 && !str_contains( (string)$reply->getBody(), 'not for client' ),
 		'Social gateway rejects extra provider fields' );
 	check( $calls === [ 'discover', 'draft' ], 'Only authorized scoped calls reach the local bridge' );
+	$reviewParams = [ 'id' => str_repeat( 'c', 32 ), 'ids' => [ str_repeat( 'a', 32 ) ] ];
+	$reviewCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_request_review',
+		'arguments' => $reviewParams ] );
+	check( $send( $enabled, $read, $reviewCall )->getStatusCode() === 403, 'Social read cannot request owner review' );
+	$reply = $send( $enabled, $manage, $reviewCall );
+	$body = json_decode( (string)$reply->getBody(), true );
+	$reviewResult = $body['result']['structuredContent'] ?? [];
+	check( $reply->getStatusCode() === 200 && ( $reviewResult['review']['review_url'] ?? '' ) ===
+		'https://review.example.org/review/' . $reviewParams['id'] &&
+		$reviewResult['review']['approved_at'] === null, 'Social review tool returns only pending independent review link' );
+	$duplicate = $message( 'tools/call', [ 'name' => 'wikidebates_social_request_review',
+		'arguments' => [ 'id' => $reviewParams['id'], 'ids' => [ str_repeat( 'a', 32 ), str_repeat( 'a', 32 ) ] ] ] );
+	$send( $enabled, $manage, $duplicate );
+	check( $calls === [ 'discover', 'draft', 'request_review' ], 'Social review rejects duplicate IDs before gateway' );
+	$validReview = $reviewResult['review'];
+	foreach ( [
+		array_replace( $validReview, [ 'review_url' => 'http://review.example.org/review/' . $reviewParams['id'] ] ),
+		array_replace( $validReview, [ 'review_url' => 'https://review.example.org/review/' . str_repeat( 'f', 32 ) ] ),
+		array_replace( $validReview, [ 'review_url' => 'https://review.example.org/review/' . $reviewParams['id'] . '?token=secret' ] ),
+		array_replace( $validReview, [ 'expires_at' => 1800001801 ] ),
+		array_replace( $validReview, [ 'secret' => 'never emit' ] ),
+	] as $invalidReview ) {
+		check( socialProject( [ 'status' => 'ok', 'review' => $invalidReview ], 'request_review', $reviewParams ) ===
+			[ 'status' => 'unavailable' ], 'Social review rejects malformed link or private fields' );
+	}
 	$receipt = [
 		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'identity' => '100',
 		'body' => 'Synthetic draft', 'due_at' => 1800000000, 'digest' => str_repeat( 'b', 64 ),

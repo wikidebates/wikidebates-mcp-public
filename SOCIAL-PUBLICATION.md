@@ -60,6 +60,7 @@ No additional dependencies. Run from the source directory:
     python3 -B test-social-x-oauth.py
     python3 -B test-social-gateway.py
     python3 -B test-social-worker.py
+    python3 -B test-social-review.py
 
 The Python tests use temporary directories, local socket pairs and injected provider responses;
 it must not connect to a real account. The existing pinned public workflow
@@ -177,15 +178,82 @@ private state owner (no root):
     python3 -B social_gateway.py --directory PRIVATE_DIRECTORY
 
 The socket must be owner-only; the gateway verifies peer credentials and
-limits frames and page sizes. It exposes only discover, draft, status, list
-and cancel. No provider calls occur through the gateway. A stale socket
+limits frames and page sizes. It exposes discover, draft, status, list,
+cancel and request_review. No provider calls occur through the gateway. A stale socket
 must be reconciled by the operator rather than blindly removed. The public
 PHP transport checks the exact socket path, identity, type and permissions
 before use, and bounds and projects received data. Its private config
 social_enabled defaults to false. The tool registration adds separate
 social:read and social:manage permissions on top of existing diagnostics
-scope. Approval remains an independent exact-digest operator action; it
+scope. Approval remains an independent exact-digest owner action; it
 is not exposed through MCP. The worker remains separate from the gateway.
+
+## Independent browser review (candidate, off by default)
+
+ChatGPT can request a review of 1–50 exact existing draft IDs via
+wikidebates_social_request_review. It receives a 30-minute HTTPS review
+link, count, immutable batch digest and timestamps only. The review ID is
+not a credential. Reuse the same review ID after an uncertain request:
+the receipt is stable and never extends the expiration. Do not have the
+MCP client open or submit the owner confirmation page on the owner's behalf.
+The connector can read the approval timestamp on a repeated identical
+request and the publication states via its existing read tool. There is
+no MCP approve/confirm/publish operation.
+
+The standalone WSGI application factory in social_review.py renders the
+exact texts, destination account and immutable provider identity, UTC and
+local schedule, total attempt reservation estimate, monthly cap and
+activation state. Its GET cannot approve anything. POST requires a
+separately authenticated owner, exact same Origin, bounded form, explicit
+checkbox, a digest and HMAC CSRF token bound to the review profile and
+expiry. No raw HTML from drafts is interpolated unescaped, no external
+assets/scripts are loaded, and the page cannot be framed. The batch
+approval and one-use receipt commit atomically in the same SQLite database.
+Expiry, cancellation, prior approval, identity/cap/activation/profile
+change or mismatched digest prevents approval. The page never publishes,
+enables publication, increases the budget, or accesses provider tokens.
+If the current schedule is slightly overdue it may be eligible immediately
+after approval; the review explicitly warns about this.
+
+Private deployment requirements, not fulfilled by this candidate:
+
+- Provision a separate HTTPS review origin (not the MCP endpoint), an
+  independent interactive OIDC application/client, confirmed owner identity,
+  and secure login/session handling, including provider issuer, client,
+  audience, expiry and subject verification. Do not accept the MCP client's
+  bearer token for this browser surface. No development web server or public
+  unauthenticated WSGI listener is provided.
+- The trusted authenticated front end must set WSGI server variables
+  REMOTE_USER to the verified raw OIDC subject and AUTH_TYPE to oidc.
+  It must never derive either from untrusted HTTP headers; strip spoofable
+  identity/forwarding headers and don't allow the upstream to be reached
+  directly. Ensure trusted request scheme and exact host; verify these
+  properties in private integration tests before enabling. The portable
+  WSGI factory checks the server variables; it does not implement OIDC
+  login, token verification, session issuance or the private hosting layer.
+- Provision social-review.local.json (0600, same trusted private directory).
+  Its shape is shown in social-review.example.json, disabled with fictional
+  values. Generate a fresh random 256-bit CSRF key locally, never use the
+  example key or share it in chat/MCP. Bind the independent owner subject
+  hash to the same approved operator as the publication profile; verify the
+  mapping. Select a dedicated origin, a supported IANA timezone and
+  enabled=false until the private identity boundary is reviewed. The
+  gateway's independent_browser discovery indicates configured review
+  capability only, not a live authentication or service health check.
+- Mount create_app(PRIVATE_DIRECTORY) using the existing reviewed production
+  WSGI/identity infrastructure under the dedicated unprivileged social
+  state owner. Review the trust boundary separately from the MCP runtime.
+  Limit requests, reject wrong host and untrusted forwarding, and log only
+  sanitized status, never draft content, CSRF, review URLs, auth headers
+  or raw owner identifiers.
+- Schema v2 adds campaign_reviews in an immediate transaction; existing
+  v1 publication records and indexes remain unchanged. Back up the private
+  ledger before migration and stop every old-version process; prior code
+  rejects v2, so rollback needs a reviewed backup/restore and reconciliation
+  plan, never downgrade after unaccounted external attempts. Bound the
+  review ledger to 10,000 rows; explicit retention is still needed before
+  scale. The disabled, unprovisioned candidate has no production effect.
+
 
 ## Next private integration milestone
 
@@ -195,9 +263,10 @@ is not exposed through MCP. The worker remains separate from the gateway.
    account verification before enabling any posting.
 2. Review and validate the implemented opt-in read/manage MCP tools and
    local bridge, including PHP runtime validation and production ownership.
-   Design the separate publish-approval permission; require native or
-   independently verified explicit approval of the digest before scheduling.
-   Keep the first gateway incapable of granting approval or posting.
+   Provision and test the independent interactive OIDC browser identity
+   boundary and the implemented review application. Require explicit
+   approval of the digest from the independently authenticated owner.
+   Keep the gateway incapable of granting approval or posting.
 3. Review and provision the implemented dedicated periodic worker with a
    global pause, independent of other workers. Verify its supervisor
    restart/backoff and monitoring, release identities and private run UID.

@@ -16,6 +16,7 @@ import struct
 import sys
 
 from social_cli import configuration
+from social_review import request_link, review_configuration
 from social_publication import Queue, _secure_directory, _check, HEX64, _integer
 
 MAX_REQUEST = 8192
@@ -27,6 +28,7 @@ OPERATIONS = {
     "status": {"id"},
     "list": {"limit", "offset"},
     "cancel": {"id"},
+    "request_review": {"id", "ids"},
 }
 
 
@@ -47,8 +49,14 @@ def dispatch(directory, request):
         if not hmac.compare_digest(cfg["owner"], request["owner"]):
             return {"status": "not_authorized"}
         if operation == "discover":
+            approval = "independent_local"
+            try:
+                review_configuration(directory)
+                approval = "independent_browser"
+            except (ValueError, PermissionError, FileNotFoundError):
+                pass
             return {"status": "ok", "platform": adapter.platform, "account": adapter.account,
-                    "publication_enabled": cfg["enabled"], "approval": "independent_local"}
+                    "publication_enabled": cfg["enabled"], "approval": approval}
         if operation == "draft" and (params["platform"] != adapter.platform or params["account"] != adapter.account):
             return {"status": "invalid_request"}
         if operation == "list":
@@ -56,6 +64,8 @@ def dispatch(directory, request):
             _integer(params["offset"], "offset", 0, 1000000)
         queue = Queue(directory)
         owner = cfg["owner"]
+        if operation == "request_review":
+            return {"status": "ok", "review": request_link(directory, cfg, adapter, queue, params["id"], params["ids"])}
         if operation == "draft":
             item = queue.create(owner, params["id"], adapter, params["body"], params["due_at"])
         elif operation == "status":

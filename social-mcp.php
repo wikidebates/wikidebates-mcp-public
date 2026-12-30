@@ -17,6 +17,7 @@ const SOCIAL_TOOLS = [
 	'wikidebates_social_status' => SOCIAL_READ,
 	'wikidebates_social_list' => SOCIAL_READ,
 	'wikidebates_social_cancel' => SOCIAL_MANAGE,
+	'wikidebates_social_request_review' => SOCIAL_MANAGE,
 ];
 
 function socialSocketReady( string $directory ): bool {
@@ -90,8 +91,23 @@ function socialProject( mixed $response, string $operation, array $params ): arr
 	if ( $operation === 'discover' ) {
 		if ( count( $response ) !== 5 || !socialSlug( $response['platform'] ?? null ) ||
 			!socialSlug( $response['account'] ?? null ) || !is_bool( $response['publication_enabled'] ?? null ) ||
-			( $response['approval'] ?? null ) !== 'independent_local' ) { return $unknown; }
+			!in_array( $response['approval'] ?? null, [ 'independent_local', 'independent_browser' ], true ) ) { return $unknown; }
 		return $response;
+	}
+	if ( $operation === 'request_review' ) {
+		$r = $response['review'] ?? null;
+		$keys = [ 'id', 'approval_digest', 'count', 'created_at', 'expires_at', 'approved_at', 'review_url' ];
+		if ( count( $response ) !== 2 || !is_array( $r ) || count( $r ) !== count( $keys ) ||
+			array_diff( $keys, array_keys( $r ) ) || $r['id'] !== $params['id'] ||
+			!jobHex( $r['approval_digest'], 64 ) || $r['count'] !== count( $params['ids'] ) ||
+			!is_int( $r['created_at'] ) || $r['created_at'] <= 0 || $r['created_at'] > 1099511627776 ||
+			!is_int( $r['expires_at'] ) || $r['expires_at'] !== $r['created_at'] + 1800 ||
+			( $r['approved_at'] !== null && ( !is_int( $r['approved_at'] ) ||
+				$r['approved_at'] < $r['created_at'] || $r['approved_at'] >= $r['expires_at'] ) ) ||
+			!is_string( $r['review_url'] ) || strlen( $r['review_url'] ) > 300 ||
+			!preg_match( '~\Ahttps://[a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9][a-z0-9-]{0,62})+/review/' .
+				$params['id'] . '\z~D', $r['review_url'] ) ) { return $unknown; }
+		return [ 'status' => 'ok', 'review' => array_intersect_key( $r, array_flip( $keys ) ) ];
 	}
 	if ( $operation === 'list' ) {
 		$items = $response['items'] ?? null;
@@ -115,16 +131,26 @@ function socialProject( mixed $response, string $operation, array $params ): arr
 }
 
 function socialCall( Config $config, RequestContext $context, string $operation, array $params, Closure $exchange ): array {
-	$scope = in_array( $operation, [ 'draft', 'cancel' ], true ) ? SOCIAL_MANAGE : SOCIAL_READ;
+	$scope = in_array( $operation, [ 'draft', 'cancel', 'request_review' ], true ) ? SOCIAL_MANAGE : SOCIAL_READ;
 	$token = $context->getAccessToken();
 	if ( !$config->socialEnabled || $token?->hasScope( SCOPE ) !== true || $token?->hasScope( $scope ) !== true ) {
 		return [ 'status' => 'not_authorized' ];
 	}
-	if ( !in_array( $operation, [ 'discover', 'draft', 'status', 'list', 'cancel' ], true ) ) {
+	if ( !in_array( $operation, [ 'discover', 'draft', 'status', 'list', 'cancel', 'request_review' ], true ) ) {
 		return [ 'status' => 'invalid_request' ];
 	}
-	if ( in_array( $operation, [ 'draft', 'status', 'cancel' ], true ) && !jobHex( $params['id'] ?? null, 32 ) ) {
+	if ( in_array( $operation, [ 'draft', 'status', 'cancel', 'request_review' ], true ) && !jobHex( $params['id'] ?? null, 32 ) ) {
 		return [ 'status' => 'invalid_request' ];
+	}
+	if ( $operation === 'request_review' ) {
+		$ids = $params['ids'] ?? null;
+		if ( !is_array( $ids ) || !array_is_list( $ids ) || count( $ids ) < 1 || count( $ids ) > 50 ) {
+			return [ 'status' => 'invalid_request' ];
+		}
+		foreach ( $ids as $id ) {
+			if ( !jobHex( $id, 32 ) ) { return [ 'status' => 'invalid_request' ]; }
+		}
+		if ( count( array_unique( $ids ) ) !== count( $ids ) ) { return [ 'status' => 'invalid_request' ]; }
 	}
 	if ( $operation === 'draft' && ( !socialSlug( $params['platform'] ?? null ) || !socialSlug( $params['account'] ?? null ) ||
 		!is_string( $params['body'] ?? null ) || strlen( $params['body'] ) > 2048 ||
@@ -187,5 +213,14 @@ function socialRegister( $server, Config $config, Closure $exchange ): void {
 		description: 'Cancel an own draft or approved publication that has not been claimed. Does not delete published posts or interrupt a provider request.',
 		annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 		inputSchema: [ 'type' => 'object', 'properties' => [ 'id' => $id ], 'required' => [ 'id' ], 'additionalProperties' => false ], meta: $manage
+	)->addTool(
+		handler: static fn ( RequestContext $context, string $id, array $ids ): array =>
+			socialCall( $config, $context, 'request_review', compact( 'id', 'ids' ), $exchange ),
+		name: 'wikidebates_social_request_review',
+		description: 'Prepare an expiring independent owner review of 1–50 exact existing draft IDs. Return an HTTPS review link for the human owner to open directly. Reuse the same review ID after an uncertain response. Never approves, publishes, or authenticates on the owner’s behalf. The link is not a credential.',
+		annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+		inputSchema: [ 'type' => 'object', 'properties' => [
+			'id' => $id, 'ids' => [ 'type' => 'array', 'minItems' => 1, 'maxItems' => 50, 'uniqueItems' => true, 'items' => $id ],
+		], 'required' => [ 'id', 'ids' ], 'additionalProperties' => false ], meta: $manage
 	);
 }
