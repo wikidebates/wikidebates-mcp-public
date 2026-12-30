@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "client_id": "fictional-client-id",
+  "client_secret": null,
+  "redirect_uri": "http://127.0.0.1:8765/callback",
+  "expected_username": "example"
+}

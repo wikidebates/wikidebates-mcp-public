@@ -3,26 +3,12 @@ import argparse
 import json
 import os
 from pathlib import Path
-import stat
 import sys
 
-from social_publication import Queue, _secure_directory, _secure_file, _check, HEX64, _integer
+from social_publication import Queue, _secure_directory, _check, HEX64, _integer
 from social_x import XAdapter
-
-
-def read_private(path: Path, limit=16384):
-    _secure_file(path)
-    # Open only the fixed local profile or token file; never follow a link.
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
-        s = os.fstat(f.fileno())
-        if (s.st_uid != os.getuid() or not stat.S_ISREG(s.st_mode)
-                or stat.S_IMODE(s.st_mode) != 0o600 or s.st_nlink != 1
-                or s.st_size > limit):
-            raise PermissionError("unsafe private file")
-        data = f.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("private file too large")
-    return data
+from social_private import read_private
+from social_x_oauth import Config as OAuthConfig, Store as OAuthStore
 
 
 def configuration(directory):
@@ -39,7 +25,7 @@ def configuration(directory):
     # (including the identity check at the documented reference prices).
     _integer(config["reserve_per_attempt_microusd"], "reservation", 210000, 10**9)
     adapter = XAdapter(config["account"], config["x_user_id"],
-                       lambda: read_private(directory / "x-access-token", 4096).decode("ascii").strip())
+                       lambda: OAuthStore(directory, OAuthConfig.load(directory)).token_for(config["x_user_id"]))
     return config, adapter
 
 

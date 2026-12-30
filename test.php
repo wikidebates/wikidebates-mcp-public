@@ -1929,6 +1929,62 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 
 checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
 
+/** The social gateway uses independent scopes and does not expose approval or publication. */
+function checkSocialIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, socialEnabled: true );
+	$calls = [];
+	$exchange = static function ( string $directory, array $request ) use ( &$calls, $enabled ): array {
+		check( $directory === SOCIAL_DIRECTORY && $request['owner'] === jobOwner( $enabled ), 'Social gateway binds trusted owner and fixed directory' );
+		$calls[] = $request['operation'];
+		if ( $request['operation'] === 'discover' ) {
+			return [ 'status' => 'ok', 'platform' => 'x', 'account' => 'example', 'publication_enabled' => false, 'approval' => 'independent_local' ];
+		}
+		return [ 'status' => 'invalid_request', 'secret' => 'not for client' ];
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, socialClientExchange: $exchange );
+	};
+	$list = $message( 'tools/list' );
+	$normal = $sign();
+	$read = $sign( [ 'scope' => SCOPE . ' ' . SOCIAL_READ ] );
+	$manage = $sign( [ 'scope' => SCOPE . ' ' . SOCIAL_MANAGE ] );
+	check( !str_contains( (string)$send( $config, $read, $list )->getBody(), 'wikidebates_social_discover' ),
+		'Social capability disabled by default' );
+	$wire = json_decode( (string)$send( $enabled, $normal, $list )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	$tools = array_column( $wire['result']['tools'], null, 'name' );
+	foreach ( SOCIAL_TOOLS as $name => $scope ) {
+		$schemes = [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, $scope ] ] ];
+		check( $tools[$name]['securitySchemes'] === $schemes && $tools[$name]['_meta']['securitySchemes'] === $schemes,
+			'Social distinct OAuth descriptor ' . $name );
+	}
+	check( !isset( $tools['wikidebates_social_approve'] ) && !isset( $tools['wikidebates_social_publish'] ),
+		'No remote approval or publish operation' );
+	$metadata = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $metadata['scopes_supported'] === [ SCOPE, SOCIAL_READ, SOCIAL_MANAGE ], 'Social independent scopes advertised' );
+	$discover = $message( 'tools/call', [ 'name' => 'wikidebates_social_discover', 'arguments' => new \stdClass() ] );
+	check( $send( $enabled, $normal, $discover )->getStatusCode() === 403, 'Diagnostic scope cannot read social gateway' );
+	check( $send( $enabled, $manage, $discover )->getStatusCode() === 403, 'Manage alone cannot read social gateway' );
+	$reply = $send( $enabled, $read, $discover );
+	check( $reply->getStatusCode() === 200 && str_contains( (string)$reply->getBody(), 'independent_local' ), 'Social discovery with read scope' );
+	$draft = $message( 'tools/call', [ 'name' => 'wikidebates_social_draft', 'arguments' => [
+		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'body' => 'Synthetic draft',
+		'due_at' => 1800000000,
+	] ] );
+	check( $send( $enabled, $read, $draft )->getStatusCode() === 403, 'Social read cannot draft' );
+	$reply = $send( $enabled, $manage, $draft );
+	check( $reply->getStatusCode() === 200 && !str_contains( (string)$reply->getBody(), 'not for client' ),
+		'Social gateway rejects extra provider fields' );
+	check( $calls === [ 'discover', 'draft' ], 'Only authorized scoped calls reach the local bridge' );
+}
+checkSocialIntegration( $config, $validator, $sign, $status, $message );
+
+
 
 function checkAdministrationIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
 	$path = '/run/example-admin/broker.sock';

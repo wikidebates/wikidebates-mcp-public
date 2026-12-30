@@ -1,0 +1,186 @@
+<?php
+declare( strict_types = 1 );
+
+namespace Wikidebates\Mcp;
+
+use Closure;
+use Mcp\Schema\ToolAnnotations;
+use Mcp\Server\RequestContext;
+use Throwable;
+
+const SOCIAL_READ = 'wikidebates:social:read';
+const SOCIAL_MANAGE = 'wikidebates:social:manage';
+const SOCIAL_DIRECTORY = InstallationProfile::PRIVATE_ROOT . '/social-v1';
+const SOCIAL_TOOLS = [
+	'wikidebates_social_discover' => SOCIAL_READ,
+	'wikidebates_social_draft' => SOCIAL_MANAGE,
+	'wikidebates_social_status' => SOCIAL_READ,
+	'wikidebates_social_list' => SOCIAL_READ,
+	'wikidebates_social_cancel' => SOCIAL_MANAGE,
+];
+
+function socialSocketReady( string $directory ): bool {
+	clearstatcache( true );
+	$dir = @lstat( $directory );
+	$socket = @lstat( $directory . '/social.sock' );
+	$uid = installationStateUid( __FILE__ );
+	return $uid !== false && $dir && $socket && @realpath( $directory ) === $directory &&
+		( $dir['mode'] & 0170777 ) === 0040700 && $dir['uid'] === $uid &&
+		( $socket['mode'] & 0170777 ) === 0140600 && $socket['uid'] === $uid &&
+		$socket['nlink'] === 1;
+}
+
+function socialExchange( string $directory, array $request ): ?array {
+	if ( !socialSocketReady( $directory ) ) { return null; }
+	$wire = json_encode( $request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE ) . "\n";
+	if ( strlen( $wire ) > 8192 ) { return null; }
+	$connection = @stream_socket_client( 'unix://' . $directory . '/social.sock', $errno, $error, 0.5 );
+	if ( !$connection ) { return null; }
+	try {
+		if ( !socialSocketReady( $directory ) || !stream_set_timeout( $connection, 6 ) ||
+			@fwrite( $connection, $wire ) !== strlen( $wire ) ) { return null; }
+		$raw = @fgets( $connection, 32769 );
+		if ( !is_string( $raw ) || !str_ends_with( $raw, "\n" ) ||
+			strlen( $raw ) > 32768 || stream_get_meta_data( $connection )['timed_out'] ) { return null; }
+		$row = json_decode( $raw, true, 12, JSON_THROW_ON_ERROR );
+		return is_array( $row ) ? $row : null;
+	} finally { fclose( $connection ); }
+}
+
+function socialSlug( mixed $value ): bool {
+	return is_string( $value ) && preg_match( '/\A[a-z][a-z0-9_-]{0,63}\z/D', $value ) === 1;
+}
+
+function socialItem( mixed $value ): ?array {
+	$keys = [ 'id', 'platform', 'account', 'identity', 'body', 'due_at', 'digest', 'state',
+		'created_at', 'approved_at', 'attempt_at', 'reserved_microusd', 'remote_id', 'reason' ];
+	if ( !is_array( $value ) || count( $value ) !== count( $keys ) ||
+		array_diff( $keys, array_keys( $value ) ) ||
+		!jobHex( $value['id'], 32 ) || !jobHex( $value['digest'], 64 ) ||
+		!socialSlug( $value['platform'] ) || !socialSlug( $value['account'] ) ||
+		!is_string( $value['body'] ) || strlen( $value['body'] ) > 2048 ||
+		!in_array( $value['state'], [ 'draft', 'approved', 'sending', 'published',
+			'failed', 'uncertain', 'cancelled', 'expired' ], true ) ) { return null; }
+	foreach ( [ 'identity', 'remote_id' ] as $key ) {
+		if ( $key === 'remote_id' && $value[$key] === null ) { continue; }
+		if ( !is_string( $value[$key] ) || !preg_match( '/\A[A-Za-z0-9._:-]{1,128}\z/D', $value[$key] ) ) { return null; }
+	}
+	foreach ( [ 'due_at', 'created_at', 'approved_at', 'attempt_at', 'reserved_microusd' ] as $key ) {
+		if ( !in_array( $key, [ 'due_at', 'created_at' ], true ) && $value[$key] === null ) { continue; }
+		if ( !is_int( $value[$key] ) || $value[$key] < 0 || $value[$key] > 1099511627776 ) { return null; }
+	}
+	if ( !in_array( $value['reason'], [ null, 'missed_window', 'unknown_delivery',
+		'provider_rejected_or_preflight_failed' ], true ) ) { return null; }
+	return array_intersect_key( $value, array_flip( $keys ) );
+}
+
+function socialProject( mixed $response, string $operation, array $params ): array {
+	$unknown = [ 'status' => 'unavailable' ];
+	if ( !is_array( $response ) ) { return $unknown; }
+	if ( in_array( $response['status'] ?? null,
+		[ 'invalid_request', 'not_authorized', 'invalid_or_unavailable_publication', 'unavailable' ], true ) ) {
+		return [ 'status' => $response['status'] ];
+	}
+	if ( ( $response['status'] ?? null ) !== 'ok' ) { return $unknown; }
+	if ( $operation === 'discover' ) {
+		if ( count( $response ) !== 5 || !socialSlug( $response['platform'] ?? null ) ||
+			!socialSlug( $response['account'] ?? null ) || !is_bool( $response['publication_enabled'] ?? null ) ||
+			( $response['approval'] ?? null ) !== 'independent_local' ) { return $unknown; }
+		return $response;
+	}
+	if ( $operation === 'list' ) {
+		$items = $response['items'] ?? null;
+		if ( count( $response ) !== 2 || !is_array( $items ) || !array_is_list( $items ) ||
+			count( $items ) > $params['limit'] ) { return $unknown; }
+		$projected = [];
+		foreach ( $items as $item ) {
+			$row = socialItem( $item );
+			if ( $row === null ) { return $unknown; }
+			$projected[] = $row;
+		}
+		return [ 'status' => 'ok', 'items' => $projected ];
+	}
+	$item = socialItem( $response['item'] ?? null );
+	if ( count( $response ) !== 2 || $item === null || $item['id'] !== $params['id'] ) { return $unknown; }
+	if ( $operation === 'draft' &&
+		( $item['platform'] !== $params['platform'] || $item['account'] !== $params['account'] ||
+			$item['due_at'] !== $params['due_at'] || $item['body'] !== $params['body'] ) ) { return $unknown; }
+	if ( $operation === 'cancel' && $item['state'] !== 'cancelled' ) { return $unknown; }
+	return [ 'status' => 'ok', 'item' => $item ];
+}
+
+function socialCall( Config $config, RequestContext $context, string $operation, array $params, Closure $exchange ): array {
+	$scope = in_array( $operation, [ 'draft', 'cancel' ], true ) ? SOCIAL_MANAGE : SOCIAL_READ;
+	$token = $context->getAccessToken();
+	if ( !$config->socialEnabled || $token?->hasScope( SCOPE ) !== true || $token?->hasScope( $scope ) !== true ) {
+		return [ 'status' => 'not_authorized' ];
+	}
+	if ( !in_array( $operation, [ 'discover', 'draft', 'status', 'list', 'cancel' ], true ) ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	if ( in_array( $operation, [ 'draft', 'status', 'cancel' ], true ) && !jobHex( $params['id'] ?? null, 32 ) ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	if ( $operation === 'draft' && ( !socialSlug( $params['platform'] ?? null ) || !socialSlug( $params['account'] ?? null ) ||
+		!is_string( $params['body'] ?? null ) || strlen( $params['body'] ) > 2048 ||
+		!is_int( $params['due_at'] ?? null ) || $params['due_at'] <= 0 || $params['due_at'] > 1099511627776 ) ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	if ( $operation === 'list' && ( !is_int( $params['limit'] ?? null ) || $params['limit'] < 1 || $params['limit'] > 10 ||
+		!is_int( $params['offset'] ?? null ) || $params['offset'] < 0 || $params['offset'] > 1000000 ) ) {
+		return [ 'status' => 'invalid_request' ];
+	}
+	try {
+		return socialProject( $exchange( SOCIAL_DIRECTORY, [
+			'version' => 1, 'operation' => $operation, 'owner' => jobOwner( $config ),
+			'parameters' => (object)$params,
+		] ), $operation, $params );
+	} catch ( Throwable ) { return [ 'status' => 'unavailable' ]; }
+}
+
+function socialRegister( $server, Config $config, Closure $exchange ): void {
+	$read = [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SOCIAL_READ ] ] ] ];
+	$manage = [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SOCIAL_MANAGE ] ] ] ];
+	$id = [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}$' ];
+	$server->addTool(
+		handler: static fn ( RequestContext $context ): array => socialCall( $config, $context, 'discover', [], $exchange ),
+		name: 'wikidebates_social_discover',
+		description: 'Discover the locally configured social platform and account. No publication or provider call.',
+		annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+		inputSchema: [ 'type' => 'object', 'properties' => [], 'additionalProperties' => false ], meta: $read
+	)->addTool(
+		handler: static fn ( RequestContext $context, string $id, string $platform, string $account, string $body, int $due_at ): array =>
+			socialCall( $config, $context, 'draft', compact( 'id', 'platform', 'account', 'body', 'due_at' ), $exchange ),
+		name: 'wikidebates_social_draft',
+		description: 'Create an immutable draft for one specified account and UTC Unix due time. Reuse the same 32-hex id after uncertain delivery. This never approves or publishes.',
+		annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+		inputSchema: [ 'type' => 'object', 'properties' => [
+			'id' => $id, 'platform' => [ 'type' => 'string', 'maxLength' => 64 ],
+			'account' => [ 'type' => 'string', 'maxLength' => 64 ],
+			'body' => [ 'type' => 'string', 'maxLength' => 2048 ],
+			'due_at' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 1099511627776 ],
+		], 'required' => [ 'id', 'platform', 'account', 'body', 'due_at' ], 'additionalProperties' => false ], meta: $manage
+	)->addTool(
+		handler: static fn ( RequestContext $context, string $id ): array => socialCall( $config, $context, 'status', [ 'id' => $id ], $exchange ),
+		name: 'wikidebates_social_status',
+		description: 'Inspect the receipt of one own social publication. A sending or uncertain receipt is not evidence that no post was delivered.',
+		annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+		inputSchema: [ 'type' => 'object', 'properties' => [ 'id' => $id ], 'required' => [ 'id' ], 'additionalProperties' => false ], meta: $read
+	)->addTool(
+		handler: static fn ( RequestContext $context, int $limit = 10, int $offset = 0 ): array =>
+			socialCall( $config, $context, 'list', compact( 'limit', 'offset' ), $exchange ),
+		name: 'wikidebates_social_list',
+		description: 'Read a bounded page of the own social publication calendar/receipts. No provider requests.',
+		annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+		inputSchema: [ 'type' => 'object', 'properties' => [
+			'limit' => [ 'type' => 'integer', 'minimum' => 1, 'maximum' => 10, 'default' => 10 ],
+			'offset' => [ 'type' => 'integer', 'minimum' => 0, 'maximum' => 1000000, 'default' => 0 ],
+		], 'additionalProperties' => false ], meta: $read
+	)->addTool(
+		handler: static fn ( RequestContext $context, string $id ): array => socialCall( $config, $context, 'cancel', [ 'id' => $id ], $exchange ),
+		name: 'wikidebates_social_cancel',
+		description: 'Cancel an own draft or approved publication that has not been claimed. Does not delete published posts or interrupt a provider request.',
+		annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
+		inputSchema: [ 'type' => 'object', 'properties' => [ 'id' => $id ], 'required' => [ 'id' ], 'additionalProperties' => false ], meta: $manage
+	);
+}

@@ -1,8 +1,8 @@
 # Social publication — first portable foundation
 
-Development candidate only. No production scheduler, MCP tool registration,
-OAuth authorization, private profile or live provider call is enabled by
-this change. The first adapter supports original text posts to the official
+Development candidate only. The optional draft/read/cancel MCP tools are
+implemented but disabled by default; no production scheduler, live OAuth
+authorization, private profile or live provider call is enabled by this change. The first adapter supports original text posts to the official
 X API, including text containing URLs. Media, threads, replies, DMs and
 analytics are intentionally not included.
 
@@ -13,10 +13,13 @@ analytics are intentionally not included.
   identity, text and UTC due time. A future adapter implements the same
   validate/publish contract. The synthetic second-provider test is not a
   real integration.
-- The owner-only CLI is a local integration harness, not a remote MCP
-  gateway. Never expose it via generic terminal, a public URL, or user
-  supplied paths. Future MCP tools derive the owner from the existing
-  verified identity, never from tool arguments.
+- The owner-only CLI is a local integration harness. Never expose it via
+  generic terminal, a public URL, or user-supplied paths. The optional MCP
+  gateway derives the owner from the existing verified identity, never
+  from tool arguments. A fixed mode-0600 Unix socket in a mode-0700 directory
+  accepts only the expected local worker UID and checks the owner digest.
+  The gateway is deliberately incapable of approval, publication, OAuth
+  enrollment, token retrieval, shell execution or arbitrary file access.
 - Creation is a draft; scheduling cannot publish until separately
   approved. Approval binds the precise content digest, platform, account
   and instant. A changed publication requires a new draft and cancellation
@@ -49,12 +52,15 @@ Python 3 standard library only; SQLite is included in typical Python builds.
 No additional dependencies. Run from the source directory:
 
     python3 -B test-social-publication.py
+    python3 -B test-social-x-oauth.py
+    python3 -B test-social-gateway.py
 
-The test suite uses temporary directories and injected provider responses;
+The Python tests use temporary directories, local socket pairs and injected provider responses;
 it must not connect to a real account. The existing pinned public workflow
 is deliberately unchanged in this stage. Add the new test to the reviewed
 CI inventory and update private source allowlists before activating an
-integration. The standalone worker/harness has no production effect.
+integration. Existing test.php contains synthetic MCP transport/scope tests.
+The standalone worker/harness has no production effect.
 
 ## Private local harness (not installation instructions)
 
@@ -62,11 +68,36 @@ A separately provisioned 0700 directory owned by the worker account is
 required. Place an owner-only 0600 local profile named social.local.json
 there; the exact shape is shown in social.example.json with fictitious
 identifiers. The profile must remain outside source control. The database
-is created as 0600. A live run additionally requires an owner-only
-x-access-token file obtained via the official OAuth 2.0 user authorization;
-never paste tokens into tool inputs, chat, shell arguments or logs.
-The current harness does not implement OAuth enrollment or token renewal.
-Keep enabled=false and cap=0 until the private integration is reviewed.
+is created as 0600. A live run additionally requires the owner-only OAuth store. The shape of
+x-oauth.local.json is shown in x-oauth.example.json, with fictional values.
+Never paste codes, tokens or secrets into tool inputs, chat, shell arguments
+or logs. Keep enabled=false and cap=0 until the private integration is reviewed.
+Use the explicitly registered callback, initially restricted to an IPv4
+loopback HTTP URI. Whether that exact callback is accepted by the provider
+for the selected app type must be checked in the developer console.
+For a worker on a remote server, arrange an owner-controlled local port
+forward or review a dedicated HTTPS callback separately; do not make this
+local listener public.
+
+From an authorized private terminal, the operator can run:
+
+    python3 -B social_x_oauth.py --directory PRIVATE_DIRECTORY
+
+The command prints the browser consent URL only to that terminal, uses
+PKCE S256 and one-time state, accepts one bounded callback, verifies the
+actual handle and numeric account ID, then writes an owner-only token
+record. The command returns only the verified username and numeric ID.
+Use that numeric ID in the publication profile. The example uses a public
+client; if the console requires a confidential client, supply its secret
+only in the private profile. Request exactly tweet.read, tweet.write,
+users.read and offline.access. Refresh is locked and replaces rotated
+tokens atomically; an interrupted or ambiguous rotation leaves a durable
+blocked marker and requires explicit re-enrollment of the same identity.
+No background refresh occurs merely by opening the queue, reading status,
+or enrolling; the worker requests a usable token only after an approved
+publication has been claimed. The initial local harness has not performed
+any live exchange. The actual configured account name is private
+installation data, not a public fixture.
 A single account is configured in this first harness.
 
 Inspect the commands with:
@@ -79,17 +110,37 @@ UTC epoch seconds. Approval requires the displayed exact digest plus
 explicit local confirmation. It is not a substitute for MCP authorization.
 A disabled run-once cannot call the provider.
 
+## Optional MCP gateway (candidate, off by default)
+
+The private operator may provision the dedicated gateway directory using the
+private installation profile. The owner digest must match the existing
+MCP jobOwner calculation. Run the separate gateway process as that same
+private state owner (no root):
+
+    python3 -B social_gateway.py --directory PRIVATE_DIRECTORY
+
+The socket must be owner-only; the gateway verifies peer credentials and
+limits frames and page sizes. It exposes only discover, draft, status, list
+and cancel. No provider calls occur through the gateway. A stale socket
+must be reconciled by the operator rather than blindly removed. The public
+PHP transport checks the exact socket path, identity, type and permissions
+before use, and bounds and projects received data. Its private config
+social_enabled defaults to false. The tool registration adds separate
+social:read and social:manage permissions on top of existing diagnostics
+scope. Approval remains an independent exact-digest operator action; it
+is not exposed through MCP. The worker remains separate from the gateway.
+
 ## Next private integration milestone
 
-1. Implement OAuth 2.0 Authorization Code + PKCE, account verification,
-   state validation, and refresh-token rotation with a protected secret
-   store. Request only tweet.read, tweet.write, users.read and offline.access.
-   Review the exact provider callback and client type before registering.
-2. Add explicitly gated social tools in the existing MCP service and a
-   tightly bounded private worker bridge. Use separate read, draft/manage
-   and publish-approval permissions; require native or independently verified
-   explicit approval of the digest before scheduling. Bind all account
-   selection to the operator's reviewed profile.
+1. Review and provision the now-implemented local OAuth flow and private
+   profile. Confirm the exact provider callback/client type, owner-controlled
+   forwarding or separately reviewed HTTPS callback, and successful live
+   account verification before enabling any posting.
+2. Review and validate the implemented opt-in read/manage MCP tools and
+   local bridge, including PHP runtime validation and production ownership.
+   Design the separate publish-approval permission; require native or
+   independently verified explicit approval of the digest before scheduling.
+   Keep the first gateway incapable of granting approval or posting.
 3. Add a dedicated periodic worker with a global pause, independent of
    existing wiki/administration and editorial workers. Extend the initial ledger count ceiling with explicit retention, bounded
    storage, request size and output, handle activation/revocation and reconciliation,
