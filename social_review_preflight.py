@@ -17,7 +17,8 @@ from social_review import review_configuration
 
 # Exact versions used by the synthetic signed-token tests. A different
 # reviewed dependency lock requires running those tests under that lock.
-REFERENCE = {"PyJWT": "2.13.0", "cryptography": "50.0.0"}
+REFERENCE = {"PyJWT": "2.15.0", "cryptography": "51.0.1", "cffi": "2.1.1",
+             "pycparser": "3.0", "gunicorn": "27.0.1"}
 
 
 def version(package):
@@ -31,13 +32,13 @@ def version(package):
 def inspect(directory):
     directory = Path(directory).absolute()
     report = {"version": 1, "read_only": True, "dependencies": {
-        x: version(x) for x in ("PyJWT", "cryptography", "gunicorn")},
+        x: version(x) for x in REFERENCE},
         "private_directory": False, "publication_profile": False,
         "publication_paused": False, "budget_zero": False, "review_profile": False,
         "dedicated_oidc_profile": False, "status": "blocked",
-        "reference_crypto_versions": False,
+        "reference_dependency_versions": False,
         "live_identity_verified": False, "proxy_tls_verified": False}
-    report["reference_crypto_versions"] = all(report["dependencies"][k] == v for k, v in REFERENCE.items())
+    report["reference_dependency_versions"] = all(report["dependencies"][k] == v for k, v in REFERENCE.items())
     try:
         _secure_directory(directory)
         report["private_directory"] = True
@@ -50,7 +51,7 @@ def inspect(directory):
         from social_review_oidc import auth_configuration
         auth_configuration(directory, review)
         report["dedicated_oidc_profile"] = True
-        if (all(report["dependencies"].values()) and report["reference_crypto_versions"]
+        if (all(report["dependencies"].values()) and report["reference_dependency_versions"]
                 and report["publication_paused"]
                 and report["budget_zero"]):
             report["status"] = "local_profiles_ready_for_paused_test"

@@ -54,6 +54,9 @@ class OidcTests(unittest.TestCase):
             self.assertEqual(self.call("draft", {"id": draft, "platform": "x", "account": "example",
               "body": "Texte synthétique", "due_at": self.now+600})["status"], "ok")
             self.assertEqual(self.call("request_review", {"id": review, "ids": [draft]})["status"], "ok")
+        # Campaign creation uses the actual wall clock, so capture the test
+        # clock afterwards; a second boundary must not make a new review stale.
+        self.now = int(time.time())
         self.network = []
         self.nonce = None
         self.verifier_challenge = None
@@ -269,12 +272,13 @@ class OidcTests(unittest.TestCase):
         from social_review_preflight import inspect
         before = set(self.path.iterdir())
         with patch("social_review_preflight.version", side_effect=lambda n: {
-                "PyJWT": "2.13.0", "cryptography": "50.0.0", "gunicorn": "23.0.0"}[n]):
+                "PyJWT": "2.15.0", "cryptography": "51.0.1", "cffi": "2.1.1",
+                "pycparser": "3.0", "gunicorn": "27.0.1"}[n]):
             result = inspect(self.path)
         self.assertEqual(result["status"], "local_profiles_ready_for_paused_test")
         self.assertFalse(result["live_identity_verified"])
         self.assertFalse(result["proxy_tls_verified"])
-        self.assertTrue(result["reference_crypto_versions"])
+        self.assertTrue(result["reference_dependency_versions"])
         with patch("social_review_preflight.version", return_value="1.0"):
             self.assertEqual(inspect(self.path)["status"], "blocked")
         self.assertEqual(set(self.path.iterdir()), before)
@@ -283,7 +287,8 @@ class OidcTests(unittest.TestCase):
         self.publication["enabled"] = True
         self.write_profiles()
         with patch("social_review_preflight.version", side_effect=lambda n: {
-                "PyJWT": "2.13.0", "cryptography": "50.0.0", "gunicorn": "23.0.0"}[n]):
+                "PyJWT": "2.15.0", "cryptography": "51.0.1", "cffi": "2.1.1",
+                "pycparser": "3.0", "gunicorn": "27.0.1"}[n]):
             self.assertEqual(inspect(self.path)["status"], "blocked")
 
     def test_private_store_contains_no_raw_browser_cookie_or_tokens(self):

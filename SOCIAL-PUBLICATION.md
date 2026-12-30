@@ -66,14 +66,16 @@ No additional dependencies. Run from the source directory:
 The Python tests use temporary directories, local socket pairs and injected provider responses;
 the browser-review tests require PyJWT and cryptography, with actual synthetic
 RSA signatures but no external identity calls. The reference validated versions
-are PyJWT 2.13.0 and cryptography 50.0.0; use a reviewed isolated dependency lock
-including transitive hashes and security review rather than altering shared
-system packages. These are tested reference versions, not a claim of latest
-versions or a complete dependency lock.
-it must not connect to a real account. The existing pinned public workflow
-is deliberately unchanged in this stage. Add these Python tests to the reviewed
-CI inventory and update private source allowlists before activating an
-integration. Existing test.php contains synthetic MCP transport/scope tests.
+are pinned in requirements-social-review.txt, including transitive
+dependencies and Gunicorn. The lock selects reviewed Linux x86_64 wheels for
+CPython 3.12–3.14; do not install source distributions or resolve versions.
+Use an isolated virtual environment rather than altering shared system packages.
+The pinned versions need a fresh dependency security review before a live
+installation; success in synthetic tests is not a security certification.
+it must not connect to a real account. The candidate public workflow now runs all six social suites in a separate
+hash-locked Python environment after the existing MCP checks. Review and
+pin the new workflow blob and source inventory in the private release gate
+before activation. Existing test.php contains synthetic MCP transport/scope tests.
 The standalone worker/harness has no production effect.
 
 ## Private local harness (not installation instructions)
@@ -294,8 +296,10 @@ Private deployment requirements, still not fulfilled by the source candidate:
   private profiles validate and auth libraries can be loaded; discovery
   independent_browser is a configuration check, not a live health check.
 - Prepare an isolated Python environment with the reviewed dependency lock
-  and compatible Gunicorn. No shared runtime upgrade. Run all six synthetic
-  suites under the exact target environment. The portable local preflight
+  in requirements-social-review.txt. No shared runtime upgrade. Build the
+  isolated environment using wheel-only, hash-verifying installation and
+  pip check; run all six synthetic suites under the exact environment.
+  Never fall back to a source build or an unpinned package. The portable local preflight
   is a read-only profile/dependency check:
 
       python3 -B social_review_preflight.py --directory PRIVATE_DIRECTORY
@@ -303,8 +307,7 @@ Private deployment requirements, still not fulfilled by the source candidate:
   It reports only bounded profile booleans and dependency versions, never
   paths, credentials, contents or owner identity. It makes no network call,
   starts no process and opens no ledger. It reports readiness for a local
-  paused test only when the reference crypto versions are present,
-  Gunicorn is available, both review profiles validate, and publication is
+  paused test only when all exact reference dependency versions are present, both review profiles validate, and publication is
   paused with zero cap. Any other reviewed dependency versions require
   new signed-token tests and an updated reference. Even a passing result
   does not verify TLS, proxy isolation, real Auth0 login or provider access.
