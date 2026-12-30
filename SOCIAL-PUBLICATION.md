@@ -17,7 +17,7 @@ analytics are intentionally not included.
 - The owner-only CLI is a local integration harness. Never expose it via
   generic terminal, a public URL, or user-supplied paths. The optional MCP
   gateway derives the owner from the existing verified identity, never
-  from tool arguments. A fixed mode-0600 Unix socket in a mode-0700 directory
+  from tool arguments. A root-provisioned mode-0660 Unix socket in a mode-0750 directory
   accepts only the expected local worker UID and checks the owner digest.
   The gateway is deliberately incapable of approval, publication, OAuth
   enrollment, token retrieval, shell execution or arbitrary file access.
@@ -179,23 +179,41 @@ template is supplied with credentials, paths, or production run identity.
 
 ## Optional MCP gateway (candidate, off by default)
 
-The private operator may provision the dedicated gateway directory using the
-private installation profile. The owner digest must match the existing
-MCP jobOwner calculation. Run the separate gateway process as that same
-private state owner (no root):
+Provision an independently controlled social state UID, distinct from the MCP
+PHP runtime, release assembler, reverse proxy and any general-command identity.
+The private publication/review directory is owned only by that social UID
+(mode 0700, files 0600). The MCP runtime must not be able to read or change
+its ledger, profiles, credentials, approvals or worker activation. In particular,
+a tool that runs general commands under the PHP UID must not be able to bypass
+browser approval by running the local CLI. The immutable installation profile
+may set SOCIAL_SOCKET_DIRECTORY (a single canonical directory directly under
+/run), SOCIAL_GATEWAY_UID (the dedicated social UID) and SOCIAL_CLIENT_GID
+(a dedicated IPC group). All three are required; the real PHP transport
+refuses the legacy same-owner socket, including when the opt-in flag is true.
+The root-owned directory must be 0750 with the dedicated IPC group, and
+social.sock must be a socket owned by the social UID, group IPC, mode 0660.
+Only the reviewed MCP peer and gateway identities may be members of that
+group. Review the exact PHP open_basedir/socket path without broadening it to
+all runtime directories. The owner digest must match the existing MCP jobOwner
+calculation. The gateway must inherit exactly one named listening socket from
+the trusted system manager and verify its local metadata and peer UID:
 
-    python3 -B social_gateway.py --directory PRIVATE_DIRECTORY
+    python3 -B social_gateway.py --directory PRIVATE_STATE_DIRECTORY --socket-activation --socket-directory IPC_DIRECTORY --client-uid MCP_RUNTIME_UID --client-gid IPC_GID
 
-The socket must be owner-only; the gateway verifies peer credentials and
-limits frames and page sizes. It exposes discover, draft, status, list,
-cancel and request_review. No provider calls occur through the gateway. A stale socket
-must be reconciled by the operator rather than blindly removed. The public
-PHP transport checks the exact socket path, identity, type and permissions
-before use, and bounds and projects received data. Its private config
-social_enabled defaults to false. The tool registration adds separate
-social:read and social:manage permissions on top of existing diagnostics
-scope. Approval remains an independent exact-digest owner action; it
-is not exposed through MCP. The worker remains separate from the gateway.
+The process refuses root, equal UID, incorrect socket activation metadata,
+wrong descriptor/path, mode or group. It verifies Linux peer credentials for
+each connection, bounds frames and page sizes and exposes only discover,
+draft, status, list, cancel and request_review. No provider calls occur.
+The local owner-only socket is available only with explicit --local-test
+for synthetic use; the real PHP adapter will not connect to it. Do not mount
+the generic terminal or existing MCP identity as the social state owner.
+A separate trusted operator must provision the service identities and prove
+with actual OS identities that PHP/general terminal can use only the permitted
+IPC operations and cannot inspect/write social state or access the review
+upstream directly. The PHP private config social_enabled defaults to false.
+The registration adds separate social:read and social:manage permissions on
+top of existing diagnostics scope. Approval and publishing remain unavailable
+through MCP, and the worker remains separate from the gateway.
 
 ## Independent browser review (candidate, off by default)
 

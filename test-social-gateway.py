@@ -3,12 +3,14 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
+from types import SimpleNamespace
 import tempfile
 import threading
 import time
 import unittest
 
-from social_gateway import dispatch, handle
+from social_gateway import dispatch, handle, validate_activation, socket_metadata_matches
 
 OWNER = "a"*64
 ID = "b"*32
@@ -58,6 +60,27 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call("draft", dict(self.draft, account="other"))["status"], "invalid_request")
         self.assertEqual(self.call("draft", dict(self.draft, path="/tmp/other"))["status"], "invalid_request")
         self.assertFalse((self.path / "publications.sqlite3").exists())
+
+    def test_split_activation_requires_distinct_uid_and_single_named_descriptor(self):
+        env = {"LISTEN_PID": "123", "LISTEN_FDS": "1", "LISTEN_FDNAMES": "social"}
+        self.assertEqual(validate_activation("/run/example-social", 1201, 1203, env, 1202, 123), Path("/run/example-social"))
+        for uid, gid, bad_env in ((1202, 1203, env), (0, 1203, env), (1201, 0, env),
+                                  (1201, 1203, dict(env, LISTEN_PID="124")),
+                                  (1201, 1203, dict(env, LISTEN_FDS="2")),
+                                  (1201, 1203, dict(env, LISTEN_FDNAMES="other"))):
+            with self.assertRaises(PermissionError):
+                validate_activation("/run/example-social", uid, gid, bad_env, 1202, 123)
+        for path in ("/tmp/example", "/run/a/b", "/run/../example", "/run/a b"):
+            with self.assertRaises(ValueError):
+                validate_activation(path, 1201, 1203, env, 1202, 123)
+
+    def test_split_socket_metadata_refuses_wrong_owner_mode_group(self):
+        parent = dict(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=1203)
+        node = dict(st_mode=stat.S_IFSOCK | 0o660, st_uid=1202, st_gid=1203, st_nlink=1)
+        self.assertTrue(socket_metadata_matches(SimpleNamespace(**parent), SimpleNamespace(**node), 1202, 1203))
+        for change in ({"st_uid": 1201}, {"st_gid": 1204}, {"st_mode": stat.S_IFSOCK | 0o666}, {"st_nlink": 2}):
+            self.assertFalse(socket_metadata_matches(SimpleNamespace(**parent), SimpleNamespace(**(node | change)), 1202, 1203))
+        self.assertFalse(socket_metadata_matches(SimpleNamespace(**(parent | {"st_uid": 1201})), SimpleNamespace(**node), 1202, 1203))
 
     def test_page_bound(self):
         self.assertEqual(self.call("list", {"limit": 11, "offset": 0})["status"],

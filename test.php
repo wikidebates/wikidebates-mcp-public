@@ -1931,10 +1931,19 @@ checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
 
 /** The social gateway uses independent scopes and does not expose approval or publication. */
 function checkSocialIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	check( socialSocketDirectory() === '' && !socialSocketReady( InstallationProfile::PRIVATE_ROOT . '/social-v1' ),
+		'Social real transport refuses the legacy same-owner socket without split profile' );
+	$dirMeta = [ 'mode' => 0040750, 'uid' => 0, 'gid' => 1234 ];
+	$sockMeta = [ 'mode' => 0140660, 'uid' => 1235, 'gid' => 1234, 'nlink' => 1 ];
+	check( socialSocketMetadataMatches( $dirMeta, $sockMeta, 1235, 1234 ), 'Separated social socket metadata accepted' );
+	foreach ( [ [ 'mode' => 0140666 ], [ 'uid' => 1236 ], [ 'gid' => 1236 ], [ 'nlink' => 2 ] ] as $change ) {
+		check( !socialSocketMetadataMatches( $dirMeta, array_replace( $sockMeta, $change ), 1235, 1234 ), 'Unsafe social socket metadata rejected' );
+	}
+	check( !socialSocketMetadataMatches( array_replace( $dirMeta, [ 'uid' => 1236 ] ), $sockMeta, 1235, 1234 ), 'Writable non-root socket parent rejected' );
 	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, socialEnabled: true );
 	$calls = [];
 	$exchange = static function ( string $directory, array $request ) use ( &$calls, $enabled ): array {
-		check( $directory === SOCIAL_DIRECTORY && $request['owner'] === jobOwner( $enabled ), 'Social gateway binds trusted owner and fixed directory' );
+		check( $directory === socialSocketDirectory() && $request['owner'] === jobOwner( $enabled ), 'Social gateway binds trusted owner and fixed directory' );
 		$calls[] = $request['operation'];
 		if ( $request['operation'] === 'discover' ) {
 			return [ 'status' => 'ok', 'platform' => 'x', 'account' => 'example', 'publication_enabled' => false, 'approval' => 'independent_local' ];

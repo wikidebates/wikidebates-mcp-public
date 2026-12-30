@@ -10,7 +10,6 @@ use Throwable;
 
 const SOCIAL_READ = 'wikidebates:social:read';
 const SOCIAL_MANAGE = 'wikidebates:social:manage';
-const SOCIAL_DIRECTORY = InstallationProfile::PRIVATE_ROOT . '/social-v1';
 const SOCIAL_TOOLS = [
 	'wikidebates_social_discover' => SOCIAL_READ,
 	'wikidebates_social_draft' => SOCIAL_MANAGE,
@@ -20,15 +19,46 @@ const SOCIAL_TOOLS = [
 	'wikidebates_social_request_review' => SOCIAL_MANAGE,
 ];
 
+/** The real transport requires a separately provisioned social state identity. */
+function socialSocketConfiguration(): ?array {
+	foreach ( [ 'SOCIAL_SOCKET_DIRECTORY', 'SOCIAL_GATEWAY_UID', 'SOCIAL_CLIENT_GID' ] as $key ) {
+		if ( !defined( InstallationProfile::class . '::' . $key ) ) { return null; }
+	}
+	$directory = InstallationProfile::SOCIAL_SOCKET_DIRECTORY;
+	$gateway = InstallationProfile::SOCIAL_GATEWAY_UID;
+	$group = InstallationProfile::SOCIAL_CLIENT_GID;
+	$runtime = installationStateUid( __FILE__ );
+	$delivery = @fileowner( __FILE__ );
+	if ( !is_string( $directory ) || !preg_match( '~\A/run/[A-Za-z0-9][A-Za-z0-9_-]{0,62}\z~D', $directory ) ||
+		str_contains( $directory, '//' ) || str_ends_with( $directory, '/' ) ||
+		array_intersect( explode( '/', $directory ), [ '.', '..' ] ) || strlen( $directory . '/social.sock' ) > 107 ||
+		!is_int( $gateway ) || $gateway <= 0 || $gateway >= 4294967295 ||
+		!is_int( $group ) || $group <= 0 || $group >= 4294967295 ||
+		!is_int( $runtime ) || $runtime <= 0 || $gateway === $runtime || !is_int( $delivery ) || $delivery <= 0 || $gateway === $delivery ) {
+		return null;
+	}
+	return [ 'directory' => $directory, 'gateway' => $gateway, 'group' => $group ];
+}
+
+function socialSocketDirectory(): string {
+	return socialSocketConfiguration()['directory'] ?? '';
+}
+
+function socialSocketMetadataMatches( array $dir, array $socket, int $gateway, int $group ): bool {
+	return $gateway > 0 && $group > 0 && ( $dir['mode'] & 0170777 ) === 0040750 &&
+		$dir['uid'] === 0 && $dir['gid'] === $group &&
+		( $socket['mode'] & 0170777 ) === 0140660 && $socket['uid'] === $gateway &&
+		$socket['gid'] === $group && $socket['nlink'] === 1;
+}
+
 function socialSocketReady( string $directory ): bool {
+	$cfg = socialSocketConfiguration();
+	if ( $cfg === null || $directory !== $cfg['directory'] ) { return false; }
 	clearstatcache( true );
 	$dir = @lstat( $directory );
 	$socket = @lstat( $directory . '/social.sock' );
-	$uid = installationStateUid( __FILE__ );
-	return $uid !== false && $dir && $socket && @realpath( $directory ) === $directory &&
-		( $dir['mode'] & 0170777 ) === 0040700 && $dir['uid'] === $uid &&
-		( $socket['mode'] & 0170777 ) === 0140600 && $socket['uid'] === $uid &&
-		$socket['nlink'] === 1;
+	return $dir && $socket && @realpath( $directory ) === $directory &&
+		socialSocketMetadataMatches( $dir, $socket, $cfg['gateway'], $cfg['group'] );
 }
 
 function socialExchange( string $directory, array $request ): ?array {
@@ -162,7 +192,7 @@ function socialCall( Config $config, RequestContext $context, string $operation,
 		return [ 'status' => 'invalid_request' ];
 	}
 	try {
-		return socialProject( $exchange( SOCIAL_DIRECTORY, [
+		return socialProject( $exchange( socialSocketDirectory(), [
 			'version' => 1, 'operation' => $operation, 'owner' => jobOwner( $config ),
 			'parameters' => (object)$params,
 		] ), $operation, $params );

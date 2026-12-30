@@ -9,6 +9,7 @@ import argparse
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import stat
@@ -116,25 +117,29 @@ def handle(connection, directory, caller_uid):
     connection.sendall(wire)
 
 
+def serve_listener(listener, directory, caller_uid):
+    while True:
+        connection, _ = listener.accept()
+        with connection:
+            try:
+                handle(connection, directory, caller_uid)
+            except Exception:
+                # No raw content or errors in logs.
+                pass
+
+
 def serve(directory):
+    """Explicit local synthetic mode; the real PHP transport will not use it."""
     directory = Path(directory).absolute()
     _secure_directory(directory)
     path = directory / SOCKET_NAME
-    # Never remove an unknown socket. Operator reconciles stale sockets.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(path))
         inode = path.lstat()
         try:
             path.chmod(0o600)
             listener.listen(8)
-            while True:
-                connection, _ = listener.accept()
-                with connection:
-                    try:
-                        handle(connection, directory, os.getuid())
-                    except Exception:
-                        # No raw content or errors in logs.
-                        pass
+            serve_listener(listener, directory, os.getuid())
         finally:
             current = path.lstat() if os.path.lexists(path) else None
             if (current and stat.S_ISSOCK(current.st_mode)
@@ -142,13 +147,70 @@ def serve(directory):
                 path.unlink()
 
 
+def socket_metadata_matches(parent, node, gateway_uid, client_gid):
+    return (stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0
+            and parent.st_gid == client_gid and stat.S_IMODE(parent.st_mode) == 0o750
+            and stat.S_ISSOCK(node.st_mode) and node.st_uid == gateway_uid
+            and node.st_gid == client_gid and stat.S_IMODE(node.st_mode) == 0o660
+            and node.st_nlink == 1)
+
+
+def validate_socket_directory(value):
+    raw = str(value)
+    if (not re.fullmatch(r"/run/[A-Za-z0-9][A-Za-z0-9_-]{0,62}", raw) or "//" in raw or raw.endswith("/")
+            or any(part in (".", "..") for part in raw.split("/"))
+            or len((raw + "/" + SOCKET_NAME).encode()) > 107):
+        raise ValueError("unsafe socket directory")
+    return Path(raw)
+
+
+def validate_activation(directory, client_uid, client_gid, env, uid, pid):
+    directory = validate_socket_directory(directory)
+    if (type(client_uid) is not int or not 0 < client_uid < 2**32-1 or client_uid == uid
+            or type(client_gid) is not int or not 0 < client_gid < 2**32-1 or uid <= 0
+            or env.get("LISTEN_PID") != str(pid) or env.get("LISTEN_FDS") != "1"
+            or env.get("LISTEN_FDNAMES") != "social"):
+        raise PermissionError("untrusted socket activation")
+    return directory
+
+
+def serve_activated(directory, socket_directory, client_uid, client_gid):
+    """Systemd owns the pathname. The dedicated social UID cannot be the MCP peer."""
+    directory = Path(directory).absolute()
+    _secure_directory(directory)
+    uid = os.getuid()
+    if uid != os.geteuid():
+        raise PermissionError("unsafe gateway identity")
+    parent = validate_activation(socket_directory, client_uid, client_gid, os.environ, uid, os.getpid())
+    path = parent / SOCKET_NAME
+    if parent.resolve() != parent or not socket_metadata_matches(parent.lstat(), path.lstat(), uid, client_gid):
+        raise PermissionError("unsafe activated socket")
+    with socket.socket(fileno=3) as listener:
+        if (listener.family != socket.AF_UNIX or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                or listener.getsockname() != str(path)):
+            raise PermissionError("unexpected activated descriptor")
+        serve_listener(listener, directory, client_uid)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--local-test", action="store_true")
+    mode.add_argument("--socket-activation", action="store_true")
+    parser.add_argument("--socket-directory")
+    parser.add_argument("--client-uid", type=int)
+    parser.add_argument("--client-gid", type=int)
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        serve(args.directory)
+        if args.socket_activation:
+            serve_activated(args.directory, args.socket_directory, args.client_uid, args.client_gid)
+        elif any(value is not None for value in (args.socket_directory, args.client_uid, args.client_gid)):
+            raise ValueError("unexpected local test parameters")
+        else:
+            serve(args.directory)
         return 0
     except KeyboardInterrupt:
         return 0
