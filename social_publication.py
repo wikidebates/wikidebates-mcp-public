@@ -1,0 +1,267 @@
+"""Portable, private social-publication queue. No network calls at import time.
+
+This module is a worker-side component, not an MCP authorization boundary.
+The gateway must supply an independently authorized owner and account alias.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Protocol
+
+MAX_FUTURE = 90 * 86400
+MAX_LATE = 3600
+MAX_RECORDS = 10000
+HEX32 = re.compile(r"[0-9a-f]{32}\Z")
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+SLUG = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
+REMOTE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+
+
+class Rejected(Exception):
+    """Fixed reason: no publication was attempted or provider rejected it."""
+
+
+class Uncertain(Exception):
+    """An external publication may have happened. Never retry automatically."""
+
+
+class Adapter(Protocol):
+    platform: str
+    account: str
+    identity: str
+
+    def validate(self, text: str) -> None: ...
+    def publish(self, text: str) -> str: ...
+
+
+def _check(value, pattern, label):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"invalid {label}")
+
+
+def _integer(value, label, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"invalid {label}")
+
+
+def _digest(payload):
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _now():
+    return int(time.time())
+
+
+def _month(now):
+    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m")
+
+
+def _secure_directory(path: Path):
+    # The directory must be preprovisioned by the operator. Never follow symlinks.
+    s = path.lstat()
+    if (path.resolve() != path or s.st_uid != os.getuid()
+            or not stat.S_ISDIR(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o700):
+        raise PermissionError("unsafe publication directory")
+
+
+def _secure_file(path: Path):
+    s = path.lstat()
+    if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid()
+            or stat.S_IMODE(s.st_mode) != 0o600 or s.st_nlink != 1):
+        raise PermissionError("unsafe publication file")
+
+
+class Queue:
+    """SQLite ledger. One immutable request ID per intended publication."""
+
+    def __init__(self, directory: Path, clock=_now):
+        directory = Path(directory).absolute()
+        _secure_directory(directory)
+        path = directory / "publications.sqlite3"
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        _secure_file(path)
+        # Rollback journal files remain in the owner-only directory.
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = Path(str(path) + suffix)
+            if os.path.lexists(sidecar):
+                _secure_file(sidecar)
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=5)
+        self.db.row_factory = sqlite3.Row
+        self.clock = clock
+        try:
+            self.db.execute("PRAGMA synchronous=FULL")
+            with self._tx():
+                version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    self.db.execute("""CREATE TABLE publications(
+                        id TEXT PRIMARY KEY, owner TEXT NOT NULL, platform TEXT NOT NULL,
+                        account TEXT NOT NULL, identity TEXT NOT NULL, body TEXT NOT NULL, due_at INTEGER NOT NULL,
+                        digest TEXT NOT NULL, created_at INTEGER NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('draft','approved','sending',
+                            'published','failed','uncertain','cancelled','expired')),
+                        approved_at INTEGER, attempt_at INTEGER, attempt_month TEXT,
+                        reserved_microusd INTEGER, remote_id TEXT, reason TEXT
+                    )""")
+                    self.db.execute("CREATE INDEX publication_due ON publications(state, due_at)")
+                    self.db.execute("PRAGMA user_version=1")
+                elif version != 1:
+                    raise RuntimeError("unsupported publication schema")
+        except BaseException:
+            self.db.close()
+            raise
+
+    def close(self):
+        self.db.close()
+
+    @contextmanager
+    def _tx(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.rollback()
+            raise
+        else:
+            self.db.commit()
+
+    def _row(self, owner, request_id):
+        _check(owner, HEX64, "owner")
+        _check(request_id, HEX32, "request id")
+        row = self.db.execute("SELECT * FROM publications WHERE id=? AND owner=?",
+                              (request_id, owner)).fetchone()
+        if row is None:
+            raise LookupError("publication unavailable")
+        return row
+
+    @staticmethod
+    def _view(row):
+        return {key: row[key] for key in ("id", "platform", "account", "identity", "body", "due_at",
+                 "digest", "state", "created_at", "approved_at", "attempt_at",
+                 "reserved_microusd", "remote_id", "reason")}
+
+    def create(self, owner, request_id, adapter: Adapter, body, due_at):
+        _check(owner, HEX64, "owner")
+        _check(request_id, HEX32, "request id")
+        _check(adapter.platform, SLUG, "platform")
+        _check(adapter.account, SLUG, "account")
+        _check(adapter.identity, REMOTE_ID, "account identity")
+        _integer(due_at, "due_at", 1, 2**40)
+        # No adapter may perform I/O in validate().
+        adapter.validate(body)
+        payload = dict(platform=adapter.platform, account=adapter.account, identity=adapter.identity, body=body, due_at=due_at)
+        digest = _digest(payload)
+        with self._tx():
+            existing = self.db.execute("SELECT * FROM publications WHERE id=?", (request_id,)).fetchone()
+            if existing is not None:
+                if existing["owner"] != owner or existing["digest"] != digest:
+                    raise ValueError("request id unavailable")
+                return self._view(existing)
+            if self.db.execute("SELECT COUNT(*) FROM publications").fetchone()[0] >= MAX_RECORDS:
+                raise ValueError("publication ledger full")
+            now = self.clock()
+            _integer(due_at, "due_at", now, now + MAX_FUTURE)
+            self.db.execute("""INSERT INTO publications
+                (id,owner,platform,account,identity,body,due_at,digest,created_at,state)
+                VALUES (?,?,?,?,?,?,?,?,?, 'draft')""",
+                (request_id, owner, adapter.platform, adapter.account, adapter.identity, body, due_at, digest, now))
+            return self._view(self._row(owner, request_id))
+
+    def status(self, owner, request_id):
+        return self._view(self._row(owner, request_id))
+
+    def list(self, owner, limit=50, offset=0):
+        _check(owner, HEX64, "owner")
+        _integer(limit, "limit", 1, 100)
+        _integer(offset, "offset", 0, 1000000)
+        return [self._view(row) for row in self.db.execute(
+            "SELECT * FROM publications WHERE owner=? ORDER BY created_at DESC,id LIMIT ? OFFSET ?",
+            (owner, limit, offset))]
+
+    def approve(self, owner, request_id, digest):
+        """Must be called only after independent, explicit owner confirmation."""
+        _check(digest, HEX64, "digest")
+        with self._tx():
+            row = self._row(owner, request_id)
+            if row["digest"] != digest:
+                raise ValueError("approval does not match publication")
+            if row["state"] == "approved":
+                return self._view(row)
+            if row["state"] != "draft" or self.clock() > row["due_at"] + MAX_LATE:
+                raise ValueError("publication cannot be approved")
+            self.db.execute("UPDATE publications SET state='approved',approved_at=? WHERE id=?",
+                            (self.clock(), request_id))
+            return self._view(self._row(owner, request_id))
+
+    def cancel(self, owner, request_id):
+        with self._tx():
+            row = self._row(owner, request_id)
+            if row["state"] == "cancelled":
+                return self._view(row)
+            if row["state"] not in ("draft", "approved"):
+                raise ValueError("publication cannot be cancelled")
+            self.db.execute("UPDATE publications SET state='cancelled' WHERE id=?", (request_id,))
+            return self._view(self._row(owner, request_id))
+
+    def run_one(self, adapter: Adapter, *, monthly_cap_microusd, reserve_per_attempt_microusd):
+        """One due, approved publication. No retry on failure or unknown delivery.
+
+        Reservation is a local estimate, not the provider's actual bill. Failed
+        and ambiguous attempts keep the reservation. An operator must configure
+        a provider-side cap separately. No scheduled item is silently replayed.
+        """
+        _integer(monthly_cap_microusd, "monthly cap", 0, 10**12)
+        _integer(reserve_per_attempt_microusd, "attempt reservation", 1, 10**9)
+        _check(adapter.platform, SLUG, "platform")
+        _check(adapter.account, SLUG, "account")
+        _check(adapter.identity, REMOTE_ID, "account identity")
+        now = self.clock()
+        month = _month(now)
+        with self._tx():
+            self.db.execute("""UPDATE publications SET state='expired',reason='missed_window'
+                WHERE state='approved' AND due_at < ? AND platform=? AND account=?""",
+                (now - MAX_LATE, adapter.platform, adapter.account))
+            row = self.db.execute("""SELECT * FROM publications WHERE state='approved'
+                AND platform=? AND account=? AND identity=? AND due_at<=? ORDER BY due_at,id LIMIT 1""",
+                (adapter.platform, adapter.account, adapter.identity, now)).fetchone()
+            if row is None:
+                return {"status": "idle"}
+            total = self.db.execute("""SELECT COALESCE(SUM(reserved_microusd),0)
+                FROM publications WHERE attempt_month=? AND platform=? AND account=?""",
+                (month, adapter.platform, adapter.account)).fetchone()[0]
+            if total + reserve_per_attempt_microusd > monthly_cap_microusd:
+                return {"status": "budget_blocked"}
+            # Committed before making the external call. Process death leaves a
+            # durable 'sending' receipt, never re-selected by any worker.
+            self.db.execute("""UPDATE publications SET state='sending',attempt_at=?,
+                attempt_month=?,reserved_microusd=? WHERE id=?""",
+                (now, month, reserve_per_attempt_microusd, row["id"]))
+        state, reason, remote = "uncertain", "unknown_delivery", None
+        try:
+            adapter.validate(row["body"])
+            remote = adapter.publish(row["body"])
+            _check(remote, REMOTE_ID, "remote id")
+            state, reason = "published", None
+        except Rejected:
+            state, reason, remote = "failed", "provider_rejected_or_preflight_failed", None
+        except Exception:
+            # No exception message/body may enter the operational ledger.
+            remote = None
+        with self._tx():
+            self.db.execute("""UPDATE publications SET state=?,reason=?,remote_id=?
+                WHERE id=? AND state='sending'""", (state, reason, remote, row["id"]))
+        return {"status": state, "id": row["id"], "remote_id": remote}
