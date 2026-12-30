@@ -70,7 +70,12 @@ function socialItem( mixed $value ): ?array {
 		if ( !is_int( $value[$key] ) || $value[$key] < 0 || $value[$key] > 1099511627776 ) { return null; }
 	}
 	if ( !in_array( $value['reason'], [ null, 'missed_window', 'unknown_delivery',
-		'provider_rejected_or_preflight_failed' ], true ) ) { return null; }
+		'provider_rejected_or_preflight_failed', 'operator_confirmed_published',
+		'operator_confirmed_absence' ], true ) ) { return null; }
+	if ( ( $value['reason'] === 'operator_confirmed_published' &&
+		( $value['state'] !== 'published' || $value['remote_id'] === null ) ) ||
+		( $value['reason'] === 'operator_confirmed_absence' &&
+		( $value['state'] !== 'failed' || $value['remote_id'] !== null ) ) ) { return null; }
 	return array_intersect_key( $value, array_flip( $keys ) );
 }
 

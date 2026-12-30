@@ -1981,6 +1981,25 @@ function checkSocialIntegration( Config $config, $validator, Closure $sign, Clos
 	check( $reply->getStatusCode() === 200 && !str_contains( (string)$reply->getBody(), 'not for client' ),
 		'Social gateway rejects extra provider fields' );
 	check( $calls === [ 'discover', 'draft' ], 'Only authorized scoped calls reach the local bridge' );
+	$receipt = [
+		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'identity' => '100',
+		'body' => 'Synthetic draft', 'due_at' => 1800000000, 'digest' => str_repeat( 'b', 64 ),
+		'state' => 'published', 'created_at' => 1799999000, 'approved_at' => 1799999100,
+		'attempt_at' => 1800000000, 'reserved_microusd' => 210000, 'remote_id' => '123',
+		'reason' => 'operator_confirmed_published',
+	];
+	$params = [ 'id' => $receipt['id'] ];
+	check( socialProject( [ 'status' => 'ok', 'item' => $receipt ], 'status', $params )['item'] === $receipt,
+		'Social status projects reconciled published receipt' );
+	$absent = array_replace( $receipt, [ 'state' => 'failed', 'remote_id' => null, 'reason' => 'operator_confirmed_absence' ] );
+	check( socialProject( [ 'status' => 'ok', 'item' => $absent ], 'status', $params )['item'] === $absent,
+		'Social status projects reconciled absent receipt' );
+	foreach ( [ array_replace( $receipt, [ 'state' => 'failed' ] ),
+		array_replace( $absent, [ 'remote_id' => '123' ] ),
+		array_replace( $receipt, [ 'reason' => 'unexpected private provider response' ] ) ] as $invalid ) {
+		check( socialProject( [ 'status' => 'ok', 'item' => $invalid ], 'status', $params ) === [ 'status' => 'unavailable' ],
+			'Social status refuses inconsistent or unrecognized reconciliation' );
+	}
 }
 checkSocialIntegration( $config, $validator, $sign, $status, $message );
 
