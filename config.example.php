@@ -14,6 +14,8 @@ return [
 	'administration_read_socket' => '',
 	// Separate opt-in for paired cache-policy diagnostics; no broker is installed by this file.
 	'administration_pair_socket' => '',
+	// Separate general read-only host observer; empty means disabled.
+	'host_read_socket' => '',
 	// Empty disables all Python tools. Requires a separate independently provisioned SEQPACKET socket.
 	'python_client_socket' => '',
 	// Empty disables the general non-root terminal; independent local grant required.
