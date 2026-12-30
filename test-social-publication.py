@@ -252,7 +252,9 @@ class QueueTests(unittest.TestCase):
 
     def test_unsafe_directory(self):
         unsafe = self.path / "unsafe"
-        unsafe.mkdir(mode=0o755)
+        unsafe.mkdir(mode=0o700)
+        # Explicit mode: a restrictive supervisor umask would mask 0755.
+        unsafe.chmod(0o755)
         with self.assertRaises(PermissionError):
             Queue(unsafe)
 

@@ -167,7 +167,9 @@ class WorkerTests(unittest.TestCase):
                 pass
         self.assertEqual(target.read_text(), "unchanged")
         lock.unlink()
-        lock.touch(mode=0o644)
+        lock.touch(mode=0o600)
+        # Deliberately insecure fixture, independent of the test runner umask.
+        lock.chmod(0o644)
         with self.assertRaises(PermissionError):
             with worker_lock(self.path):
                 pass
