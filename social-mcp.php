@@ -19,16 +19,44 @@ const SOCIAL_TOOLS = [
 	'wikidebates_social_request_review' => SOCIAL_MANAGE,
 ];
 
+/** Fallback only to a fixed root-provisioned socket, never to a request path. */
+const SOCIAL_ROOT_SOCKET_DIRECTORY = '/run/wikidebates-social-gateway';
+
+function socialRootSocketIdentity( array $dir, array $socket, int|false $runtime, int|false $delivery ): ?array {
+	$gateway = $socket['uid'] ?? null;
+	$group = $dir['gid'] ?? null;
+	if ( !is_int( $gateway ) || $gateway <= 0 || $gateway >= 4294967295 ||
+		!is_int( $group ) || $group <= 0 || $group >= 4294967295 ||
+		!is_int( $runtime ) || $runtime <= 0 || !is_int( $delivery ) || $delivery <= 0 ||
+		$gateway === $runtime || $gateway === $delivery || $runtime === $delivery ||
+		!socialSocketMetadataMatches( $dir, $socket, $gateway, $group ) ) {
+		return null;
+	}
+	return [ 'directory' => SOCIAL_ROOT_SOCKET_DIRECTORY, 'gateway' => $gateway, 'group' => $group ];
+}
+
 /** The real transport requires a separately provisioned social state identity. */
 function socialSocketConfiguration(): ?array {
-	foreach ( [ 'SOCIAL_SOCKET_DIRECTORY', 'SOCIAL_GATEWAY_UID', 'SOCIAL_CLIENT_GID' ] as $key ) {
-		if ( !defined( InstallationProfile::class . '::' . $key ) ) { return null; }
+	$keys = [ 'SOCIAL_SOCKET_DIRECTORY', 'SOCIAL_GATEWAY_UID', 'SOCIAL_CLIENT_GID' ];
+	$count = count( array_filter( $keys, static fn ( string $key ): bool => defined( InstallationProfile::class . '::' . $key ) ) );
+	$runtime = installationStateUid( __FILE__ );
+	$delivery = @fileowner( __FILE__ );
+	if ( $count === 0 ) {
+		// In the split deployment the immutable installation profile is carried
+		// forward verbatim. Root alone can provision this fixed, non-writable
+		// directory and its systemd socket. No runtime configuration grants a
+		// path, UID or group, and a missing/unsafe socket fails closed.
+		$directory = SOCIAL_ROOT_SOCKET_DIRECTORY;
+		clearstatcache( true );
+		$dir = @lstat( $directory );
+		$socket = @lstat( $directory . '/social.sock' );
+		return $dir && $socket && @realpath( $directory ) === $directory
+			? socialRootSocketIdentity( $dir, $socket, $runtime, $delivery ) : null;
 	}
+	if ( $count !== count( $keys ) ) { return null; }
 	$directory = InstallationProfile::SOCIAL_SOCKET_DIRECTORY;
 	$gateway = InstallationProfile::SOCIAL_GATEWAY_UID;
 	$group = InstallationProfile::SOCIAL_CLIENT_GID;
-	$runtime = installationStateUid( __FILE__ );
-	$delivery = @fileowner( __FILE__ );
 	if ( !is_string( $directory ) || !preg_match( '~\A/run/[A-Za-z0-9][A-Za-z0-9_-]{0,62}\z~D', $directory ) ||
 		str_contains( $directory, '//' ) || str_ends_with( $directory, '/' ) ||
 		array_intersect( explode( '/', $directory ), [ '.', '..' ] ) || strlen( $directory . '/social.sock' ) > 107 ||

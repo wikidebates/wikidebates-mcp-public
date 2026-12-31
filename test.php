@@ -1940,6 +1940,23 @@ function checkSocialIntegration( Config $config, $validator, Closure $sign, Clos
 		check( !socialSocketMetadataMatches( $dirMeta, array_replace( $sockMeta, $change ), 1235, 1234 ), 'Unsafe social socket metadata rejected' );
 	}
 	check( !socialSocketMetadataMatches( array_replace( $dirMeta, [ 'uid' => 1236 ] ), $sockMeta, 1235, 1234 ), 'Writable non-root socket parent rejected' );
+	check( socialRootSocketIdentity( $dirMeta, $sockMeta, 1201, 1202 ) === [
+		'directory' => SOCIAL_ROOT_SOCKET_DIRECTORY, 'gateway' => 1235, 'group' => 1234,
+	], 'Fixed root socket derives separated identity from trusted metadata' );
+	foreach ( [
+		[ array_replace( $dirMeta, [ 'uid' => 1201 ] ), $sockMeta, 1201, 1202 ],
+		[ array_replace( $dirMeta, [ 'mode' => 0040770 ] ), $sockMeta, 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'mode' => 0120777 ] ), 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'gid' => 4321 ] ), 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'nlink' => 2 ] ), 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'uid' => 0 ] ), 1201, 1202 ],
+		[ $dirMeta, $sockMeta, 1235, 1202 ],
+		[ $dirMeta, $sockMeta, 1201, 1235 ],
+		[ $dirMeta, $sockMeta, 1201, 1201 ],
+	] as [ $dir, $socket, $runtime, $delivery ] ) {
+		check( socialRootSocketIdentity( $dir, $socket, $runtime, $delivery ) === null,
+			'Fixed root socket rejects unsafe or shared identity' );
+	}
 	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, socialEnabled: true );
 	$calls = [];
 	$exchange = static function ( string $directory, array $request ) use ( &$calls, $enabled ): array {
