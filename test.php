@@ -1929,6 +1929,124 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 
 checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
 
+/** The social gateway uses independent scopes and does not expose approval or publication. */
+function checkSocialIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	check( socialSocketDirectory() === '' && !socialSocketReady( InstallationProfile::PRIVATE_ROOT . '/social-v1' ),
+		'Social real transport refuses the legacy same-owner socket without split profile' );
+	$dirMeta = [ 'mode' => 0040750, 'uid' => 0, 'gid' => 1234 ];
+	$sockMeta = [ 'mode' => 0140660, 'uid' => 1235, 'gid' => 1234, 'nlink' => 1 ];
+	check( socialSocketMetadataMatches( $dirMeta, $sockMeta, 1235, 1234 ), 'Separated social socket metadata accepted' );
+	foreach ( [ [ 'mode' => 0140666 ], [ 'uid' => 1236 ], [ 'gid' => 1236 ], [ 'nlink' => 2 ] ] as $change ) {
+		check( !socialSocketMetadataMatches( $dirMeta, array_replace( $sockMeta, $change ), 1235, 1234 ), 'Unsafe social socket metadata rejected' );
+	}
+	check( !socialSocketMetadataMatches( array_replace( $dirMeta, [ 'uid' => 1236 ] ), $sockMeta, 1235, 1234 ), 'Writable non-root socket parent rejected' );
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, socialEnabled: true );
+	$calls = [];
+	$exchange = static function ( string $directory, array $request ) use ( &$calls, $enabled ): array {
+		check( $directory === socialSocketDirectory() && $request['owner'] === jobOwner( $enabled ), 'Social gateway binds trusted owner and fixed directory' );
+		$calls[] = $request['operation'];
+		if ( $request['operation'] === 'discover' ) {
+			return [ 'status' => 'ok', 'platform' => 'x', 'account' => 'example', 'publication_enabled' => false, 'approval' => 'independent_local' ];
+		}
+		if ( $request['operation'] === 'request_review' ) {
+			$id = $request['parameters']->id;
+			return [ 'status' => 'ok', 'review' => [
+				'id' => $id, 'approval_digest' => str_repeat( 'd', 64 ),
+				'count' => count( $request['parameters']->ids ), 'created_at' => 1800000000,
+				'expires_at' => 1800001800, 'approved_at' => null,
+				'review_url' => 'https://review.example.org/review/' . $id,
+			] ];
+		}
+		return [ 'status' => 'invalid_request', 'secret' => 'not for client' ];
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, socialClientExchange: $exchange );
+	};
+	$list = $message( 'tools/list' );
+	$normal = $sign();
+	$read = $sign( [ 'scope' => SCOPE . ' ' . SOCIAL_READ ] );
+	$manage = $sign( [ 'scope' => SCOPE . ' ' . SOCIAL_MANAGE ] );
+	check( !str_contains( (string)$send( $config, $read, $list )->getBody(), 'wikidebates_social_discover' ),
+		'Social capability disabled by default' );
+	$wire = json_decode( (string)$send( $enabled, $normal, $list )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	$tools = array_column( $wire['result']['tools'], null, 'name' );
+	foreach ( SOCIAL_TOOLS as $name => $scope ) {
+		$schemes = [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, $scope ] ] ];
+		check( $tools[$name]['securitySchemes'] === $schemes && $tools[$name]['_meta']['securitySchemes'] === $schemes,
+			'Social distinct OAuth descriptor ' . $name );
+	}
+	check( !isset( $tools['wikidebates_social_approve'] ) && !isset( $tools['wikidebates_social_publish'] ),
+		'No remote approval or publish operation' );
+	$metadata = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $metadata['scopes_supported'] === [ SCOPE, SOCIAL_READ, SOCIAL_MANAGE ], 'Social independent scopes advertised' );
+	$discover = $message( 'tools/call', [ 'name' => 'wikidebates_social_discover', 'arguments' => new \stdClass() ] );
+	check( $send( $enabled, $normal, $discover )->getStatusCode() === 403, 'Diagnostic scope cannot read social gateway' );
+	check( $send( $enabled, $manage, $discover )->getStatusCode() === 403, 'Manage alone cannot read social gateway' );
+	$reply = $send( $enabled, $read, $discover );
+	check( $reply->getStatusCode() === 200 && str_contains( (string)$reply->getBody(), 'independent_local' ), 'Social discovery with read scope' );
+	$draft = $message( 'tools/call', [ 'name' => 'wikidebates_social_draft', 'arguments' => [
+		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'body' => 'Synthetic draft',
+		'due_at' => 1800000000,
+	] ] );
+	check( $send( $enabled, $read, $draft )->getStatusCode() === 403, 'Social read cannot draft' );
+	$reply = $send( $enabled, $manage, $draft );
+	check( $reply->getStatusCode() === 200 && !str_contains( (string)$reply->getBody(), 'not for client' ),
+		'Social gateway rejects extra provider fields' );
+	check( $calls === [ 'discover', 'draft' ], 'Only authorized scoped calls reach the local bridge' );
+	$reviewParams = [ 'id' => str_repeat( 'c', 32 ), 'ids' => [ str_repeat( 'a', 32 ) ] ];
+	$reviewCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_request_review',
+		'arguments' => $reviewParams ] );
+	check( $send( $enabled, $read, $reviewCall )->getStatusCode() === 403, 'Social read cannot request owner review' );
+	$reply = $send( $enabled, $manage, $reviewCall );
+	$body = json_decode( (string)$reply->getBody(), true );
+	$reviewResult = $body['result']['structuredContent'] ?? [];
+	check( $reply->getStatusCode() === 200 && ( $reviewResult['review']['review_url'] ?? '' ) ===
+		'https://review.example.org/review/' . $reviewParams['id'] &&
+		$reviewResult['review']['approved_at'] === null, 'Social review tool returns only pending independent review link' );
+	$duplicate = $message( 'tools/call', [ 'name' => 'wikidebates_social_request_review',
+		'arguments' => [ 'id' => $reviewParams['id'], 'ids' => [ str_repeat( 'a', 32 ), str_repeat( 'a', 32 ) ] ] ] );
+	$send( $enabled, $manage, $duplicate );
+	check( $calls === [ 'discover', 'draft', 'request_review' ], 'Social review rejects duplicate IDs before gateway' );
+	$validReview = $reviewResult['review'];
+	foreach ( [
+		array_replace( $validReview, [ 'review_url' => 'http://review.example.org/review/' . $reviewParams['id'] ] ),
+		array_replace( $validReview, [ 'review_url' => 'https://review.example.org/review/' . str_repeat( 'f', 32 ) ] ),
+		array_replace( $validReview, [ 'review_url' => 'https://review.example.org/review/' . $reviewParams['id'] . '?token=secret' ] ),
+		array_replace( $validReview, [ 'expires_at' => 1800001801 ] ),
+		array_replace( $validReview, [ 'secret' => 'never emit' ] ),
+	] as $invalidReview ) {
+		check( socialProject( [ 'status' => 'ok', 'review' => $invalidReview ], 'request_review', $reviewParams ) ===
+			[ 'status' => 'unavailable' ], 'Social review rejects malformed link or private fields' );
+	}
+	$receipt = [
+		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'identity' => '100',
+		'body' => 'Synthetic draft', 'due_at' => 1800000000, 'digest' => str_repeat( 'b', 64 ),
+		'state' => 'published', 'created_at' => 1799999000, 'approved_at' => 1799999100,
+		'attempt_at' => 1800000000, 'reserved_microusd' => 210000, 'remote_id' => '123',
+		'reason' => 'operator_confirmed_published',
+	];
+	$params = [ 'id' => $receipt['id'] ];
+	check( socialProject( [ 'status' => 'ok', 'item' => $receipt ], 'status', $params )['item'] === $receipt,
+		'Social status projects reconciled published receipt' );
+	$absent = array_replace( $receipt, [ 'state' => 'failed', 'remote_id' => null, 'reason' => 'operator_confirmed_absence' ] );
+	check( socialProject( [ 'status' => 'ok', 'item' => $absent ], 'status', $params )['item'] === $absent,
+		'Social status projects reconciled absent receipt' );
+	foreach ( [ array_replace( $receipt, [ 'state' => 'failed' ] ),
+		array_replace( $absent, [ 'remote_id' => '123' ] ),
+		array_replace( $receipt, [ 'reason' => 'unexpected private provider response' ] ) ] as $invalid ) {
+		check( socialProject( [ 'status' => 'ok', 'item' => $invalid ], 'status', $params ) === [ 'status' => 'unavailable' ],
+			'Social status refuses inconsistent or unrecognized reconciliation' );
+	}
+}
+checkSocialIntegration( $config, $validator, $sign, $status, $message );
+
+
 
 function checkAdministrationIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
 	$path = '/run/example-admin/broker.sock';

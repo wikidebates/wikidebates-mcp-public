@@ -44,6 +44,7 @@ require_once __DIR__ . '/jobs.php';
 require_once __DIR__ . '/filesystem.php';
 require_once __DIR__ . '/github-operations.php';
 require_once __DIR__ . '/wikidebia.php';
+require_once __DIR__ . '/social-mcp.php';
 
 const RESOURCE = InstallationProfile::RESOURCE;
 const HOST = InstallationProfile::HOST;
@@ -81,7 +82,8 @@ final readonly class Config {
 		public string $releaseDiagnosticClient = '',
 		public bool $confirmationProbeEnabled = false,
 		public string $rootTestSocket = '',
-		public string $hostReadSocket = ''
+		public string $hostReadSocket = '',
+		public bool $socialEnabled = false
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -158,7 +160,8 @@ final readonly class Config {
 			$settings['release_diagnostic_client_id'] ?? '',
 			( $settings['confirmation_probe_enabled'] ?? false ) === true,
 			$settings['root_test_socket'] ?? '',
-			$settings['host_read_socket'] ?? ''
+			$settings['host_read_socket'] ?? '',
+			( $settings['social_enabled'] ?? false ) === true
 		);
 	}
 }
@@ -1110,7 +1113,11 @@ function oauthCapabilityStatus( RequestContext $context, Config $config ): array
 		'github_workflow_dispatch_granted' => $token?->hasScope( WorkflowDispatchPolicy::SCOPE ) === true,
 		'wikidebia_enabled' => $config->wikidebiaEnabled,
 		'wikidebia_granted' => $token?->hasScope( WDIA_SCOPE ) === true,
-	] + ( $config->pythonClientSocket !== '' ? [
+	] + ( $config->socialEnabled ? [
+		'social_enabled' => true,
+		'social_read_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( SOCIAL_READ ) === true,
+		'social_manage_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( SOCIAL_MANAGE ) === true,
+	] : [] ) + ( $config->pythonClientSocket !== '' ? [
 		'python_client_enabled' => true,
 		'python_submit_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.submit'] ) === true,
 		'python_dispatch_granted' => $token?->hasScope( SCOPE ) === true && $token?->hasScope( PYTHON_SCOPES['python.dispatch'] ) === true,
@@ -1301,7 +1308,8 @@ function serve(
 	?Closure $githubWorkflowLock = null,
 	?Closure $pythonClientExchange = null,
 	?Closure $terminalClientExchange = null,
-	?Closure $rootTestExchange = null
+	?Closure $rootTestExchange = null,
+	?Closure $socialClientExchange = null
 ): ResponseInterface {
 	if ( $config === null || $validator === null ) {
 		return reject( 503 );
@@ -1342,7 +1350,8 @@ function serve(
 			$config->pythonClientSocket !== '' ? array_values( PYTHON_SCOPES ) : [],
 			$config->terminalClientSocket !== '' ? [ TERMINAL_SCOPE ] : [],
 			$config->serviceManagementEnabled ? [ SERVICE_SCOPE ] : [],
-			$config->rootTestSocket !== '' ? [ ROOT_TEST_SCOPE ] : [] ),
+			$config->rootTestSocket !== '' ? [ ROOT_TEST_SCOPE ] : [],
+			$config->socialEnabled ? [ SOCIAL_READ, SOCIAL_MANAGE ] : [] ),
 		resourceName: 'Wikidebates'
 	);
 	$registry = new Registry();
@@ -1489,6 +1498,13 @@ function serve(
 		);
 	}
 	$toolScopes = $config->githubRepositoryCreationEnabled ? [ GITHUB_EXECUTE => [ GitHubRepositoryCreation::WRITE_SCOPE ] ] : [];
+	if ( $config->socialEnabled ) {
+		$socialClientExchange ??= static fn ( string $directory, array $payload ): ?array => socialExchange( $directory, $payload );
+		socialRegister( $server, $config, $socialClientExchange );
+		foreach ( SOCIAL_TOOLS as $name => $scope ) {
+			$toolScopes[$name] = [ SCOPE, $scope ];
+		}
+	}
 	if ( $config->wikidebiaEnabled ) {
 		wdiaRegister( $server, $config, $wikidebiaDirectory );
 		foreach ( WDIA_TOOLS as $name ) {

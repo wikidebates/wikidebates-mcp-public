@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "enabled": false,
+  "issuer": "https://example.auth0.com/",
+  "client_id": "example-review-client",
+  "client_secret": "replace-locally-with-real-secret",
+  "mcp_client_id": "example-mcp-client"
+}

@@ -6,6 +6,8 @@ return [
 	'enabled' => false,
 	'github_repository_creation_enabled' => false,
 	'wikidebia_enabled' => false,
+	// Social tools are draft/read/cancel only; independent approval is local.
+	'social_enabled' => false,
 	// Read-only interaction diagnostic; never grants permission.
 	'confirmation_probe_enabled' => false,
 	// Fixed one-use root test only; independent installation and explicit scope required.
