@@ -188,10 +188,17 @@ a tool that runs general commands under the PHP UID must not be able to bypass
 browser approval by running the local CLI. The immutable installation profile
 may set SOCIAL_SOCKET_DIRECTORY (a single canonical directory directly under
 /run), SOCIAL_GATEWAY_UID (the dedicated social UID) and SOCIAL_CLIENT_GID
-(a dedicated IPC group). All three are required; the real PHP transport
-refuses the legacy same-owner socket, including when the opt-in flag is true.
+(a dedicated IPC group). If any of these constants is set, all three must be
+valid. If none are set, the split installation may use the single fixed
+root-provisioned directory /run/wikidebates-social-gateway. Its gateway UID
+and IPC GID are derived only from verified directory and socket metadata,
+not from MCP runtime configuration or a caller-selected path. This preserves
+the immutable installation profile across public-only deliveries. A missing,
+partial, unsafe or shared-identity configuration fails closed; the legacy
+same-owner socket is not accepted, even when the opt-in flag is true.
 The root-owned directory must be 0750 with the dedicated IPC group, and
-social.sock must be a socket owned by the social UID, group IPC, mode 0660.
+social.sock must be a socket owned by the distinct social UID, group IPC,
+mode 0660, with one link.
 Only the reviewed MCP peer and gateway identities may be members of that
 group. Review the exact PHP open_basedir/socket path without broadening it to
 all runtime directories. The owner digest must match the existing MCP jobOwner
