@@ -2452,11 +2452,11 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 		terminalClientSocket: $path, serviceManagementEnabled: true );
 	$rootToken = $sign( [ 'scope' => SCOPE . ' ' . SERVICE_SCOPE ] );
 	$tools = array_column( json_decode( (string)$send( $privileged, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
-	check( count( $tools ) === 9 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
+	check( count( $tools ) === 11 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
 		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ]
 	], 'service management is a separate opt-in scope and tool' );
 	$meta = json_decode( (string)$send( $privileged, null, [], METADATA_PATH, 'GET' )->getBody(), true );
-	check( $meta['scopes_supported'] === [ SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
 		'privileged scope published only with explicit enablement' );
 	$calls = [];
 	$serviceArgs = [ 'action' => 'reload', 'request_id' => $id, 'unit' => 'php8.4-fpm.service' ];
@@ -2480,6 +2480,98 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 		'arguments' => array_replace( $serviceArgs, [ 'unit' => 'sshd.service' ] ) ] );
 	$send( $privileged, $rootToken, $bad );
 	check( $calls === [], 'arbitrary unit refused before exchange' );
+
+	check( !isset( $disabled[HOST_INSPECT] ) && !isset( $disabled[HOST_MANAGE] ) &&
+		$tools[HOST_INSPECT]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] &&
+		$tools[HOST_MANAGE]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ],
+		'host maintenance uses only existing administrative scopes' );
+	$hostRead = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$hostReadCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'service', 'target' => 'php8.4-fpm.service' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'active' => 'active', 'reloadable' => true, 'daemon_reload_needed' => false
+	] ];
+	check( $send( $privileged, $token, $hostReadCall )->getStatusCode() === 403 && $calls === [],
+		'terminal scope cannot inspect root catalogue' );
+	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1] === [ 'schema' => 1, 'operation' => 'host.inspect', 'token' => $hostRead,
+			'action' => 'service', 'target' => 'php8.4-fpm.service' ], 'bounded host read' );
+	$calls = [];
+	$fixture['result']['secret'] = 'fixture';
+	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'host rejects extra unprojected data' );
+	$calls = [];
+	$syntaxCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'syntax', 'target' => 'php8.4-fpm.service' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [ 'syntax' => 'valid' ] ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1]['action'] === 'syntax', 'existing read scope, fixed FPM syntax result' );
+	$calls = [];
+	$fixture['result']['raw'] = 'fixture';
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'syntax output must never include raw diagnostics' );
+	$calls = [];
+	$fixture = [ 'schema' => 1, 'status' => 'rejected' ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN &&
+		count( $calls ) === 1, 'dependency drift rejection is not a successful syntax check' );
+	$calls = [];
+	$fingerprintCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'fingerprints', 'target' => 'terminal-runtime' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'terminal_broker.py' => str_repeat( 'a', 64 ), 'host_maintenance.py' => str_repeat( 'b', 64 )
+	] ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $fingerprintCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1]['action'] === 'fingerprints', 'only fixed runtime fingerprints returned' );
+	$calls = [];
+	$hostArgs = [ 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'request_id' => $id ];
+	$hostCall = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $hostArgs ] );
+	check( $send( $privileged, $hostRead, $hostCall )->getStatusCode() === 403 && $calls === [],
+		'admin read cannot operate host catalogue' );
+	check( json_decode( (string)$send( $privileged, $rootToken, $hostCall )->getBody(), true )['result']['structuredContent'] ===
+		[ 'schema' => 1, 'status' => 'not_confirmed' ] && $calls === [], 'legacy client refuses host mutation' );
+	$hostModern = static function ( array $args, array $response = [] ) use ( $privileged, $validator, $status, $exchange, $rootToken, $message ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'Mcp-Method' => 'tools/call', 'Mcp-Name' => HOST_MANAGE, 'Mcp-Protocol-Version' => '2026-07-28', 'Authorization' => 'Bearer ' . $rootToken ];
+		$wire = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $args,
+			'_meta' => [ 'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+				'io.modelcontextprotocol/clientCapabilities' => (object)[ 'elicitation' => (object)[ 'form' => (object)[] ] ] ],
+		] + ( $response === [] ? [] : [ 'inputResponses' => [ 'confirm' => $response ] ] ) );
+		return json_decode( (string)serve( new ServerRequest( 'POST', RESOURCE, $headers,
+			json_encode( $wire, JSON_THROW_ON_ERROR ) ), $privileged, $validator, $status,
+			terminalClientExchange: $exchange )->getBody(), true, flags: JSON_THROW_ON_ERROR )['result'] ?? [];
+	};
+	foreach ( [ [ 'action' => 'reload', 'target' => 'php8.4-fpm.service' ],
+		[ 'action' => 'restart', 'target' => 'wikidebates-mobile-owner-portal.service' ] ] as $refused ) {
+		$result = $hostModern( $refused + [ 'request_id' => $id ], [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] );
+		check( $calls === [] && ( ( $result['structuredContent'] ?? TERMINAL_UNKNOWN ) === TERMINAL_UNKNOWN ),
+			'no duplicate reload or privileged portal restart in host catalogue' );
+	}
+	check( ( $hostModern( $hostArgs )['resultType'] ?? null ) === 'input_required' && $calls === [],
+		'first native form never sends host IPC' );
+	foreach ( [ [ 'action' => 'decline' ], [ 'action' => 'cancel' ],
+		[ 'action' => 'accept', 'content' => [ 'confirm' => false ] ] ] as $answer ) {
+		check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === [ 'schema' => 1, 'status' => 'not_confirmed' ] &&
+			$calls === [], 'host refusal never sends IPC' );
+	}
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'id' => $id, 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'value' => null,
+		'state' => 'succeeded', 'created' => 100, 'updated' => 101
+	] ];
+	check( ( $hostModern( $hostArgs, [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] )['structuredContent'] ?? [] ) === $fixture &&
+		count( $calls ) === 1 && $calls[0][1]['operation'] === 'host.manage', 'native confirmed host fixture' );
+	$calls = [];
+	$fixture['result']['state'] = 'uncertain';
+	$answer = [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ];
+	check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === $fixture &&
+		count( $calls ) === 1, 'timeout or unverified rollback remains uncertain' );
+	$calls = [];
+	$fixture['result']['preimage'] = [ 'old_value' => 60, 'prior_backup' => 45 ];
+	check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+		count( $calls ) === 1, 'root recovery metadata never crosses public projection' );
+	$calls = [];
+	check( hostValue( 'set', 'apache-timeout', 300 ), 'existing Apache timeout accepted without a change' );
+	check( ( $hostModern( [ 'action' => 'set', 'target' => 'apache-timeout', 'request_id' => $id, 'value' => 301 ] )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+		$calls === [], 'out-of-range host parameter rejected' );
 
 }
 
@@ -2529,6 +2621,13 @@ function checkHostReadIntegration( Config $config, $validator, Closure $sign, Cl
 	$added = array_values( array_diff( $bothNames, $legacyNames ) );
 	check( $added === [ HOST_READ ] && array_diff( $legacyNames, $bothNames ) === [] &&
 		in_array( SERVICE_MANAGE, $legacyNames, true ), 'reader adds only one tool and preserves historical reload catalogue' );
+
+	check( in_array( HOST_INSPECT, $bothNames, true ) && in_array( HOST_MANAGE, $bothNames, true ) &&
+		!isset( $tools[HOST_INSPECT] ) && !isset( $tools[HOST_MANAGE] ),
+		'combined catalogue retains both maintenance tools; reader-only never enables them' );
+	$bothMeta = json_decode( (string)$send( $both, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $bothMeta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
+		'combined catalogue advertises the same existing scopes only' );
 	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
 	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE ], 'general read scope advertised without service or terminal scope' );
 	$call = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => HOST_READ, 'arguments' => $args ] );

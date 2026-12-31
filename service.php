@@ -875,6 +875,127 @@ function serviceManage( Config $config, RequestContext $context, string $authori
 	}
 }
 
+const HOST_INSPECT = 'wikidebates_admin_host_inspect';
+const HOST_MANAGE = 'wikidebates_admin_host_manage';
+const HOST_UNITS = [ 'apache2.service', 'php8.4-fpm.service', 'wikidebates-mobile-owner-portal.service' ];
+const HOST_CONFIG = [ 'php-memory-limit' => [ 64, 4096 ], 'php-execution-time' => [ 30, 300 ], 'apache-timeout' => [ 30, 300 ] ];
+const HOST_PERMISSIONS = [ 'managed-config', 'terminal-state', 'root-test-state' ];
+
+function hostTargets( bool $write ): array {
+	return $write ? [
+		'restart' => SERVICE_UNITS,
+		'set' => array_keys( HOST_CONFIG ), 'backup' => array_keys( HOST_CONFIG ),
+		'restore' => array_keys( HOST_CONFIG ), 'repair' => [ 'managed-config' ],
+		'status' => array_merge( SERVICE_UNITS, array_keys( HOST_CONFIG ), [ 'managed-config' ] )
+	] : [
+		'service' => HOST_UNITS, 'journal' => HOST_UNITS,
+		'config' => array_merge( array_keys( HOST_CONFIG ), [ 'php-pool', 'mcp-vhost' ] ),
+		'permissions' => HOST_PERMISSIONS, 'syntax' => SERVICE_UNITS, 'fingerprints' => [ 'terminal-runtime' ]
+	];
+}
+
+function hostValue( string $action, string $target, mixed $value ): bool {
+	return $action === 'set' ? isset( HOST_CONFIG[$target] ) &&
+		pythonInt( $value, HOST_CONFIG[$target][0], HOST_CONFIG[$target][1] ) : $value === null;
+}
+
+function hostProjection( string $action, string $target, mixed $result ): bool {
+	if ( $action === 'syntax' ) {
+		return pythonFields( $result, [ 'syntax' ] ) && in_array( $result['syntax'], [ 'valid', 'unverified' ], true );
+	}
+	if ( $action === 'fingerprints' ) {
+		return pythonFields( $result, [ 'terminal_broker.py', 'host_maintenance.py' ] ) &&
+			pythonHex( $result['terminal_broker.py'], 64 ) && pythonHex( $result['host_maintenance.py'], 64 );
+	}
+	if ( $action === 'service' ) {
+		return pythonFields( $result, [ 'active', 'reloadable', 'daemon_reload_needed' ] ) &&
+			in_array( $result['active'], [ 'active', 'inactive', 'activating', 'deactivating', 'reloading', 'failed', 'maintenance', 'refreshing' ], true ) &&
+			is_bool( $result['reloadable'] ) && is_bool( $result['daemon_reload_needed'] );
+	}
+	if ( $action === 'journal' ) {
+		if ( !pythonFields( $result, [ 'events' ] ) || !is_array( $result['events'] ) ||
+			!array_is_list( $result['events'] ) || count( $result['events'] ) > 8 ) { return false; }
+		foreach ( $result['events'] as $event ) {
+			if ( !pythonFields( $event, [ 'at', 'event' ] ) || !pythonInt( $event['at'], 0, PHP_INT_MAX ) ||
+				!in_array( $event['event'], [ 'starting', 'started', 'stopping', 'stopped', 'reloading', 'reloaded', 'failed', 'other' ], true ) ) { return false; }
+		}
+		return true;
+	}
+	if ( $action === 'permissions' ) {
+		return pythonFields( $result, [ 'uid', 'gid', 'mode' ] ) &&
+			pythonInt( $result['uid'], 0, PHP_INT_MAX ) && pythonInt( $result['gid'], 0, PHP_INT_MAX ) &&
+			is_string( $result['mode'] ) && preg_match( '/\A[0-7]{4}\z/D', $result['mode'] ) === 1;
+	}
+	if ( $target === 'php-pool' ) {
+		if ( !is_array( $result ) || $result === [] || array_diff( array_keys( $result ), [ 'max_children', 'memory_limit_mb', 'execution_time' ] ) ) { return false; }
+		foreach ( $result as $value ) { if ( !pythonInt( $value, 0, 99999 ) ) { return false; } }
+		return true;
+	}
+	if ( $target === 'mcp-vhost' ) {
+		return pythonFields( $result, [ 'split_document_root', 'owner_portal' ] ) &&
+			is_bool( $result['split_document_root'] ) && is_bool( $result['owner_portal'] );
+	}
+	return pythonFields( $result, [ 'value', 'backup_present' ] ) &&
+		hostValue( 'set', $target, $result['value'] ) && is_bool( $result['backup_present'] );
+}
+
+function hostMaintenance( Config $config, RequestContext $context, string $authorization,
+	bool $write, string $action, string $target, ?string $requestId, ?int $value, Closure $exchange ): array|InputRequiredResult {
+	$scope = $write ? SERVICE_SCOPE : ADMIN_READ_SCOPE;
+	$token = $context->getAccessToken();
+	if ( !$config->serviceManagementEnabled || $config->terminalClientSocket === '' ||
+		!in_array( $target, hostTargets( $write )[$action] ?? [], true ) ||
+		( $write ? ( $requestId === null || !terminalId( $requestId ) || !hostValue( $action, $target, $value ) ) :
+			( $requestId !== null || $value !== null ) ) ||
+		$token?->hasScope( SCOPE ) !== true || $token?->hasScope( $scope ) !== true ||
+		strlen( $authorization ) > 8199 ||
+		!preg_match( '/\ABearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z/iD', $authorization, $match )
+	) { return TERMINAL_UNKNOWN; }
+	if ( $write && $action !== 'status' ) {
+		if ( !$context->getProtocolVersion()->isModern() || $context->getClientCapabilities()?->elicitationForm !== true ) {
+			return [ 'schema' => 1, 'status' => 'not_confirmed' ];
+		}
+		$input = $context->getInputContext();
+		if ( $input === null ) {
+			return new InputRequiredResult( [
+				'confirm' => ElicitRequest::forForm(
+					'Confirmer l’opération privilégiée ' . $action . ' : ' . $target .
+						( $value === null ? '' : ' = ' . $value ) . '. Identifiant : ' . $requestId,
+					new ElicitationSchema( properties: [ 'confirm' => new BooleanSchemaDefinition( title: 'Confirmer', default: false ) ],
+						required: [ 'confirm' ] )
+				),
+			] );
+		}
+		$answer = $input->elicitResult( 'confirm' );
+		if ( $answer === null || $answer->isDeclined() || $answer->isCancelled() || $answer->content !== [ 'confirm' => true ] ) {
+			return [ 'schema' => 1, 'status' => 'not_confirmed' ];
+		}
+	}
+	try {
+		$payload = [ 'schema' => 1, 'operation' => $write ? 'host.manage' : 'host.inspect',
+			'token' => $match[1], 'action' => $action, 'target' => $target ];
+		if ( $write ) { $payload += [ 'id' => $requestId, 'value' => $value ]; }
+		$row = $exchange( $config->terminalClientSocket, $payload );
+		if ( !pythonFields( $row, [ 'schema', 'status', 'result' ] ) || $row['schema'] !== 1 || $row['status'] !== 'observed' ) {
+			return TERMINAL_UNKNOWN;
+		}
+		$result = $row['result'];
+		if ( !$write ) { return hostProjection( $action, $target, $result ) ? $row : TERMINAL_UNKNOWN; }
+		if ( !pythonFields( $result, [ 'id', 'action', 'target', 'value', 'state', 'created', 'updated' ] ) ||
+			$result['id'] !== $requestId || $result['target'] !== $target || $result['action'] === 'status' ||
+			!is_string( $result['action'] ) || !in_array( $target, hostTargets( true )[$result['action']] ?? [], true ) ||
+			!hostValue( $result['action'], $target, $result['value'] ) ||
+			( $action !== 'status' && ( $result['action'] !== $action || $result['value'] !== $value ) ) ||
+			!in_array( $result['state'], [ 'claimed', 'succeeded', 'blocked', 'uncertain' ], true ) ||
+			!pythonInt( $result['created'], 1, PHP_INT_MAX ) || !pythonInt( $result['updated'], $result['created'], PHP_INT_MAX ) ) {
+			return TERMINAL_UNKNOWN;
+		}
+		return $row;
+	} catch ( Throwable ) {
+		return TERMINAL_UNKNOWN;
+	}
+}
+
 function terminalText( string $value, int $maximum ): bool {
 	return strlen( $value ) <= $maximum && !str_contains( $value, "\0" ) && preg_match( '//u', $value ) === 1;
 }
@@ -1225,7 +1346,7 @@ function serve(
 		authorizationServers: [ $config->issuer ],
 		scopesSupported: array_merge( [ SCOPE ], $config->githubRepositoryCreationEnabled ? githubScopes( $config ) : [],
 			$config->wikidebiaEnabled ? [ WDIA_SCOPE ] : [],
-			( $config->administrationReadSocket !== '' || $config->administrationPairSocket !== '' || $config->hostReadSocket !== '' ) ? [ ADMIN_READ_SCOPE ] : [],
+			( $config->administrationReadSocket !== '' || $config->administrationPairSocket !== '' || $config->hostReadSocket !== '' || $config->serviceManagementEnabled ) ? [ ADMIN_READ_SCOPE ] : [],
 			$config->pythonClientSocket !== '' ? array_values( PYTHON_SCOPES ) : [],
 			$config->terminalClientSocket !== '' ? [ TERMINAL_SCOPE ] : [],
 			$config->serviceManagementEnabled ? [ SERVICE_SCOPE ] : [],
@@ -1534,7 +1655,7 @@ function serve(
 				serviceManage( $config, $context, $request->getHeaderLine( 'Authorization' ),
 					$action, $request_id, $unit, $terminalClientExchange ),
 			name: SERVICE_MANAGE,
-			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
+			description: 'Reload an explicitly granted fixed host service, or inspect its durable request receipt. Published managed fragments require the independent syntax grant, matching reviewed dependency fingerprints and successful syntax validation. Pending preparation does not change the legacy reload path. No arbitrary commands, restart, stop or configuration edits. Use one fresh ID per reload; after uncertain delivery query status with the same ID and never retry using a new ID.',
 			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
 			inputSchema: [ 'type' => 'object', 'properties' => [
 				'action' => [ 'type' => 'string', 'enum' => [ 'reload', 'status' ] ],
@@ -1544,6 +1665,36 @@ function serve(
 			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ] ]
 		);
 		$toolScopes[SERVICE_MANAGE] = [ SCOPE, SERVICE_SCOPE ];
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $action, string $target ): array|InputRequiredResult =>
+				hostMaintenance( $config, $context, $request->getHeaderLine( 'Authorization' ), false,
+					$action, $target, null, null, $terminalClientExchange ),
+			name: HOST_INSPECT,
+			description: 'Read fixed service state, bounded systemd lifecycle events, selected non-secret configuration, directory permission metadata, Apache/FPM syntax or installed terminal runtime fingerprints. Requires the independent local maintenance grant; syntax checks require separately reviewed unit and dependency fingerprints.',
+			annotations: new ToolAnnotations( readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => array_keys( hostTargets( false ) ) ],
+				'target' => [ 'type' => 'string', 'enum' => array_values( array_unique( array_merge( ...array_values( hostTargets( false ) ) ) ) ) ],
+			], 'required' => [ 'action', 'target' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] ]
+		);
+		$server->addTool(
+			handler: static fn ( RequestContext $context, string $action, string $target, string $request_id, ?int $value = null ): array|InputRequiredResult =>
+				hostMaintenance( $config, $context, $request->getHeaderLine( 'Authorization' ), true,
+					$action, $target, $request_id, $value, $terminalClientExchange ),
+			name: HOST_MANAGE,
+			description: 'Independently granted Apache/FPM restart, bounded scalar configuration set/backup/restore, or managed directory mode repair. Reload stays in wikidebates_admin_service. Restart and set/backup/restore require matching reviewed dependencies and syntax validation; configuration changes do not reload services. Timeouts or unverified rollback are not proof of no effect. No portal restart, arbitrary commands or paths. Native confirmation required. After uncertainty query status with the same ID.',
+			annotations: new ToolAnnotations( readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false ),
+			inputSchema: [ 'type' => 'object', 'properties' => [
+				'action' => [ 'type' => 'string', 'enum' => array_keys( hostTargets( true ) ) ],
+				'target' => [ 'type' => 'string', 'enum' => hostTargets( true )['status'] ],
+				'request_id' => [ 'type' => 'string', 'pattern' => '^[a-f0-9]{32}$' ],
+				'value' => [ 'type' => 'integer', 'minimum' => 30, 'maximum' => 4096 ],
+			], 'required' => [ 'action', 'target', 'request_id' ], 'additionalProperties' => false ],
+			meta: [ 'securitySchemes' => [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ] ]
+		);
+		$toolScopes[HOST_INSPECT] = [ SCOPE, ADMIN_READ_SCOPE ];
+		$toolScopes[HOST_MANAGE] = [ SCOPE, SERVICE_SCOPE ];
 	}
 	if ( $config->rootTestSocket !== '' ) {
 		$rootTestExchange ??= static fn ( string $path, array $payload ): ?array => pythonExchange( $path, $payload );

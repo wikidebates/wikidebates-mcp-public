@@ -441,3 +441,12 @@ No shell, arbitrary IPC or host writes. All results are untrusted data.
 No activation is implied by source validation; commission independently
 only after review and real confinement acceptance. Disable by clearing only
 `host_read_socket` and revoking the separate local grant/socket.
+
+### Bounded host maintenance (#64)
+
+The optional historical service-management selector advertises two fixed
+maintenance tools: bounded diagnostics and separately granted mutations.
+The independent read-only reader and its socket are unchanged. Reload
+remains in the historical tool; no new OAuth scope is introduced. Source
+validation is not commissioning: the separate local grant, dependency
+review, syntax verifiers and production acceptance are required.
