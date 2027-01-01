@@ -509,6 +509,96 @@ class ImageStageTests(unittest.TestCase):
             self.begin()
 
 
+class ImagePublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.queue = Queue(Path(self.temp.name), lambda: NOW)
+        self.profile = {'enabled': True, 'reserve_microusd': 250000, 'cost_reviewed_until': NOW + 1000}
+        self.requests = []
+        self.responses = [ {'data': {'id': '100'}}, {'data': {'id': '200','expires_after_secs': 900}},
+                           {'data': {'id':'200'}}, {'data': {'id':'300'}} ]
+        def request(method, path, token, body=None):
+            self.requests.append((method,path,token,body))
+            self.assertEqual(self.queue.status(OWNER, ID)['state'], 'sending')
+            result = self.responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        self.adapter = XAdapter('example','100',lambda: self.fail('text token used'),
+                                image_profile=self.profile, image_token_source=lambda:'synthetic-media-token',
+                                image_request=request, clock=lambda: NOW, monotonic=lambda: 0)
+        self.blob = image()
+        self.item = self.queue.create_image(OWNER, ID, self.adapter, 'Example caption', NOW, '7'*32,
+                                            inspect_png(self.blob), self.blob, 'Synthetic alt', True)
+
+    def tearDown(self):
+        self.queue.close()
+        self.temp.cleanup()
+
+    def confirm(self):
+        review = self.queue.request_review(OWNER, self.adapter, '8'*32, [ID], '9'*64)
+        self.assertIsNone(review['approved_at'])
+        self.queue.confirm_review(OWNER,self.adapter,'8'*32,review['approval_digest'],'9'*64)
+
+    def run_one(self, cap=250000):
+        return self.queue.run_one(self.adapter, owner=OWNER,monthly_cap_microusd=cap,reserve_per_attempt_microusd=210000)
+
+    def test_exact_browser_review_claim_and_media_post(self):
+        with self.assertRaises(ValueError):
+            self.queue.approve(OWNER,ID,self.item['digest'])
+        with self.assertRaises(ValueError):
+            self.queue.review_batch(OWNER,self.adapter,[ID])
+        self.assertEqual(self.run_one()['status'],'idle')
+        self.confirm()
+        self.assertEqual(self.run_one(249999)['status'],'budget_blocked')
+        self.assertFalse(self.requests)
+        outcome=self.run_one()
+        self.assertEqual(outcome,{'status':'published','id':ID,'remote_id':'300'})
+        self.assertEqual(self.queue.status(OWNER,ID)['reserved_microusd'],250000)
+        self.assertEqual([x[:2] for x in self.requests],[('GET','/2/users/me'),('POST','/2/media/upload'),('POST','/2/media/metadata'),('POST','/2/tweets')])
+        self.assertEqual(base64.b64decode(self.requests[1][3]['media']),self.blob)
+        self.assertEqual(self.requests[2][3],{'id':'200','metadata':{'alt_text':{'text':'Synthetic alt'}}})
+        self.assertEqual(self.requests[3][3],{'text':'Example caption','media':{'media_ids':['200']},'made_with_ai':True})
+        self.assertEqual(self.run_one()['status'],'idle')
+
+    def test_wrong_identity_no_upload(self):
+        self.confirm(); self.responses[0]={'data':{'id':'999'}}
+        self.assertEqual(self.run_one()['status'],'failed')
+        self.assertEqual(len(self.requests),1)
+
+    def test_pending_media_no_post_and_no_retry(self):
+        self.confirm(); self.responses[1]={'data':{'id':'200','expires_after_secs':900,'processing_info':{'state':'pending'}}}
+        self.assertEqual(self.run_one()['status'],'uncertain')
+        self.assertEqual(len(self.requests),2)
+        self.assertEqual(self.run_one()['status'],'reconciliation_required')
+        self.assertEqual(len(self.requests),2)
+
+    def test_metadata_ambiguous_no_text_fallback(self):
+        self.confirm(); self.responses[2]={'data':{'id':'other'}}
+        self.assertEqual(self.run_one()['status'],'uncertain')
+        self.assertEqual(len(self.requests),3)
+
+    def test_cost_or_activation_change_fails_closed(self):
+        self.confirm(); self.profile['reserve_microusd']=260000
+        self.assertEqual(self.run_one(1000000)['status'],'blocked')
+        self.profile['reserve_microusd']=250000;self.profile['enabled']=False
+        self.assertEqual(self.run_one(1000000)['status'],'blocked')
+        self.assertFalse(self.requests)
+
+    def test_missing_image_cannot_fall_back_to_text(self):
+        self.confirm(); self.queue.db.execute('DELETE FROM publication_images WHERE id=?',(ID,))
+        with self.assertRaises(ValueError):
+            self.run_one()
+        self.assertFalse(self.requests)
+
+    def test_changed_attachment_cannot_be_approved(self):
+        review = self.queue.request_review(OWNER,self.adapter,'8'*32,[ID],'9'*64)
+        self.queue.db.execute('UPDATE publication_images SET alt=? WHERE id=?',('altered',ID))
+        with self.assertRaises(ValueError):
+            self.queue.confirm_review(OWNER,self.adapter,'8'*32,review['approval_digest'],'9'*64)
+        self.assertFalse(self.requests)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
