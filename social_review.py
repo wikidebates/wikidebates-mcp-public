@@ -7,6 +7,7 @@ MCP is only able to create a review request; neither a URL nor a digest is an
 authorization credential. No network calls, credentials or provider publishing
 are exposed by this app.
 """
+import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -105,14 +106,16 @@ def usd(value):
     return f"{value // 1000000}.{value % 1000000:06d} USD"
 
 
-def review_page(receipt, cfg, review, config_digest):
+def review_page(receipt, cfg, review, config_digest, images=None):
     zone = ZoneInfo(review["timezone"])
     items = sorted(receipt["items"], key=lambda x: (x["due_at"], x["id"]))
+    images = images or {}
+    reservation = sum(item.get("image", {}).get("reserve", cfg["reserve_per_attempt_microusd"]) for item in items)
     out = ["<p>Vérifiez chaque publication. La confirmation autorise uniquement les brouillons affichés ci-dessous.</p>",
            "<dl><dt>Compte et réseau</dt><dd>" + escape(items[0]["platform"] + " / " + items[0]["account"])
            + " — identifiant " + escape(items[0]["identity"]) + "</dd>",
            "<dt>Nombre de publications</dt><dd>" + str(len(items)) + "</dd>",
-           "<dt>Réservation estimée pour l’ensemble</dt><dd>" + usd(len(items) * cfg["reserve_per_attempt_microusd"])
+           "<dt>Réservation estimée pour l’ensemble</dt><dd>" + usd(reservation)
            + " (hors différence de facturation réelle)</dd>",
            "<dt>Plafond mensuel du compte</dt><dd>" + usd(cfg["monthly_cap_microusd"]) + "</dd>",
            "<dt>Publication automatique</dt><dd>" + ("Activée" if cfg["enabled"] else "Suspendue") + "</dd></dl>",
@@ -120,20 +123,34 @@ def review_page(receipt, cfg, review, config_digest):
     for item in items:
         local = datetime.fromtimestamp(item["due_at"], timezone.utc).astimezone(zone).isoformat()
         utc = datetime.fromtimestamp(item["due_at"], timezone.utc).isoformat()
-        out.append("<article><h2>" + escape(local) + "</h2><p>UTC : " + escape(utc)
-                   + "</p><pre dir='auto'>" + escape(item["body"]) + "</pre></article>")
+        content = "<article><h2>" + escape(local) + "</h2><p>UTC : " + escape(utc) + "</p><pre dir='auto'>" + escape(item["body"]) + "</pre>"
+        if 'image' in item:
+            if item['id'] not in images:
+                raise ValueError('review image missing')
+            info = item['image']
+            content += ("<figure><img style='max-width:100%;height:auto' alt='" + escape(info['alt'], quote=True)
+                        + "' src='data:image/png;base64," + base64.b64encode(images[item['id']]).decode('ascii')
+                        + "'><figcaption>" + escape(info['alt']) + "</figcaption></figure><dl><dt>Image PNG</dt><dd>"
+                        + str(info['width']) + " × " + str(info['height']) + " — " + str(info['size']) + " octets</dd>"
+                        + "<dt>Empreinte SHA-256</dt><dd><small>" + escape(info['sha256']) + "</small></dd>"
+                        + "<dt>Image générée par IA (signalement X)</dt><dd>" + ('Oui' if info['ai'] else 'Non') + "</dd></dl>")
+        out.append(content + "</article>")
     out += ["<p>Fuseau : " + escape(review["timezone"]) + ".</p>",
             "<form method='post' action='/review/" + receipt["id"] + "'>",
             "<input type='hidden' name='digest' value='" + receipt["approval_digest"] + "'>",
             "<input type='hidden' name='csrf' value='" + csrf(review, receipt, config_digest) + "'>",
             "<label><input type='checkbox' required name='confirm' value='yes'> "
-            "J’ai relu les textes, les horaires, le compte et le plafond ci-dessus.</label><p>",
+            "J’ai relu les textes, les images éventuelles, les horaires, le compte et le plafond ci-dessus.</label><p>",
             "<button type='submit'>Autoriser ces " + str(len(items)) + " publications</button></p></form>"]
     return document("Valider la campagne", "".join(out))
 
 
-def reply(start_response, status, content):
-    start_response(status, HEADERS + [("Content-Length", str(len(content)))])
+def reply(start_response, status, content, *, reviewed_png=False):
+    # Only the independently authenticated single-image response embeds a
+    # server-generated data:image/png. All other CSP directives and pages stay
+    # unchanged. There are no external image sources or new browser routes.
+    headers = [(key, value + "; img-src data:" if reviewed_png and key == "Content-Security-Policy" else value) for key, value in HEADERS]
+    start_response(status, headers + [("Content-Length", str(len(content)))])
     return [content]
 
 
@@ -175,7 +192,14 @@ def create_app(directory):
             queue = Queue(directory)
             receipt = queue.inspect_review(cfg["owner"], adapter, match[1], config_digest)
             if method == "GET":
-                return reply(start_response, "200 OK", review_page(receipt, cfg, review, config_digest))
+                images = {}
+                for item in receipt['items']:
+                    if 'image' in item:
+                        verified = queue.reviewed_image(cfg['owner'], item['id'])
+                        if verified is None or verified[2] != item['image']:
+                            return fail(start_response)
+                        images[item['id']] = verified[1]
+                return reply(start_response, "200 OK", review_page(receipt, cfg, review, config_digest, images), reviewed_png=bool(images))
             if (environ.get("HTTP_ORIGIN") != review["origin"]
                     or environ.get("HTTP_SEC_FETCH_SITE", "same-origin") != "same-origin"
                     or environ.get("CONTENT_TYPE") != "application/x-www-form-urlencoded"):
@@ -213,3 +237,4 @@ def create_app(directory):
             if queue is not None:
                 queue.close()
     return application
+
