@@ -1,4 +1,6 @@
 """Private gateway synthetic tests. Never call a provider."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -103,6 +105,36 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(result["status"], expected)
 
     @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux local peer credentials")
+    def test_image_chunk_only_extended_frame(self):
+        profile = self.path / "social.local.json"
+        cfg = json.loads(profile.read_text())
+        cfg.update(version=2, image={"enabled": False, "reserve_microusd": 500000,
+                                    "cost_reviewed_until": int(time.time())+3600})
+        profile.write_text(json.dumps(cfg))
+        part = b"x"*65536
+        begin = {"id": ID, "size": len(part), "sha256": hashlib.sha256(part).hexdigest()}
+        self.assertEqual(self.call("image_begin", begin)["status"], "ok")
+
+        def wire(request):
+            with _Pair() as (client, server):
+                thread = threading.Thread(target=handle, args=(server, self.path, os.getuid()))
+                thread.start()
+                client.sendall(json.dumps(request).encode()+b"\n")
+                client.settimeout(4)
+                with client.makefile("rb") as reader:
+                    result = json.loads(reader.readline())
+                thread.join(4)
+                self.assertFalse(thread.is_alive())
+                return result["status"]
+
+        append = {"id": ID, "offset": 0, "chunk_b64": base64.b64encode(part).decode()}
+        self.assertEqual(wire(self.request("image_append", append, "c"*64)), "not_authorized")
+        self.assertEqual(wire(self.request("image_append", append)), "ok")
+        self.assertEqual(wire(self.request("image_append", append)), "ok")
+        self.assertEqual(wire(self.request("draft", dict(self.draft, body="x"*9000))), "invalid_request")
+        self.assertEqual(self.call("image_abort", {"id": ID})["status"], "ok")
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux local peer credentials")
     def test_wrong_peer_sends_nothing(self):
         with _Pair() as (client, server):
             handle(server, self.path, os.getuid()+1)
@@ -123,3 +155,4 @@ class _Pair:
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
