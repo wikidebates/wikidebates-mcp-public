@@ -356,5 +356,159 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli("run-once"), {"status": "disabled"})
 
 
+# Offline image-preparation tests.
+import base64
+from dataclasses import replace
+import hashlib
+import struct
+import unittest
+import zlib
+
+from social_image import PNG, inspect_png, prepare_x_upload, parse_x_upload, prepare_x_post
+
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+def image(width=2, height=2, raw=None, extra=b"", trailing=b"", colour=2, depth=8, interlace=0):
+    if raw is None:
+        raw = b"\x00" * (1 + width * (3 if colour == 2 else 4)) * height
+    return (PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, colour, 0, 0, interlace))
+            + extra + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"") + trailing)
+
+
+class ImageTests(unittest.TestCase):
+    def test_exact_png_and_post(self):
+        blob = image()
+        manifest = inspect_png(blob)
+        self.assertEqual((manifest.width, manifest.height, manifest.size, manifest.mime), (2, 2, len(blob), "image/png"))
+        self.assertEqual(manifest.sha256, hashlib.sha256(blob).hexdigest())
+        payload = prepare_x_upload(blob, manifest)
+        self.assertEqual(payload, {"media": base64.b64encode(blob).decode(), "media_category": "tweet_image"})
+        self.assertEqual(prepare_x_post("Example", "123"), {"text": "Example", "media": {"media_ids": ["123"]}})
+
+    def test_valid_rgba_and_provenance(self):
+        self.assertEqual(inspect_png(image(colour=6, extra=chunk(b"caBX", b"synthetic"))).width, 2)
+
+    def test_mismatch_and_changed_metadata(self):
+        blob = image()
+        other = image(raw=b"\x00" + b"\x01" * 6 + b"\x00" * 7)
+        for candidate in (other, blob[:-1]):
+            with self.assertRaises(ValueError):
+                prepare_x_upload(candidate, inspect_png(blob))
+        with self.assertRaises(ValueError):
+            prepare_x_upload(blob, replace(inspect_png(blob), width=3))
+        with self.assertRaises(ValueError):
+            prepare_x_upload(blob, {"sha256": inspect_png(blob).sha256})
+
+    def test_reject_bad_crc_trailing_truncated_animation_unknown_critical(self):
+        blob = bytearray(image())
+        blob[-1] ^= 1
+        for candidate in (bytes(blob), image(trailing=b"extra"), image()[:-4], b"not PNG",
+                          image(extra=chunk(b"acTL", b"fake")), image(extra=chunk(b"ZZZZ", b"fake")),
+                          image(extra=chunk(b"IHDR", b"fake")), image(interlace=1), image(depth=16)):
+            with self.subTest(candidate=candidate[:20]), self.assertRaises(ValueError):
+                inspect_png(candidate)
+
+    def test_bounds_and_deflate(self):
+        for candidate in (image(width=4097, raw=b""), image(width=4000, height=4000, raw=b""),
+                          image(raw=b"\x00" * 100000), image(raw=b"\x00"), image(raw=b"\x05" + b"\x00" * 13)):
+            with self.assertRaises(ValueError):
+                inspect_png(candidate)
+        with self.assertRaises(ValueError):
+            inspect_png(PNG + b"\x00" * 5_000_000)
+
+    def test_media_receipts(self):
+        valid = {"id": "123", "expires_after_secs": 3600}
+        self.assertEqual(parse_x_upload({"data": valid}), ("123", 3600))
+        self.assertEqual(parse_x_upload({"data": valid | {"processing_info": {"state": "succeeded"}}}), ("123", 3600))
+        for response in ({}, {"data": valid, "errors": [{"detail": "synthetic"}]},
+                         {"data": valid | {"id": "x/1"}}, {"data": valid | {"expires_after_secs": True}},
+                         {"data": valid | {"expires_after_secs": 0}},
+                         {"data": valid | {"processing_info": {"state": "pending"}}}):
+            with self.assertRaises(ValueError):
+                parse_x_upload(response)
+        for text, media_id in (("Example", "bad"), ("", "123"), ("a" * 281, "123")):
+            with self.assertRaises(ValueError):
+                prepare_x_post(text, media_id)
+
+
+from social_image_stage import ImageStage, MAX_CHUNK, STAGE_TTL
+
+
+class ImageStageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.now = 1800000000
+        self.stage = ImageStage(Path(self.temp.name), lambda: self.now)
+        self.blob = image()
+        self.sha = hashlib.sha256(self.blob).hexdigest()
+
+    def tearDown(self):
+        self.stage.close()
+        self.temp.cleanup()
+
+    def begin(self):
+        return self.stage.begin(OWNER, ID, len(self.blob), self.sha)
+
+    def test_exact_chunk_replay_seal_and_read(self):
+        start = self.begin()
+        self.assertEqual(self.begin(), start)
+        first = self.stage.append(OWNER, ID, 0, self.blob[:15])
+        self.assertEqual(self.stage.append(OWNER, ID, 0, self.blob[:15]), first)
+        self.stage.append(OWNER, ID, 15, self.blob[15:])
+        sealed = self.stage.seal(OWNER, ID)
+        self.assertTrue(sealed['sealed'])
+        self.assertEqual(self.stage.seal(OWNER, ID), sealed)
+        manifest, actual = self.stage.sealed_bytes(OWNER, ID)
+        self.assertEqual((manifest.sha256, actual), (self.sha, self.blob))
+        self.now += STAGE_TTL
+        self.assertEqual(self.stage.collect_expired(), 0)
+        with self.assertRaises(ValueError):
+            self.stage.abort(OWNER, ID)
+        with self.assertRaises(ValueError):
+            self.stage.append(OWNER, ID, len(self.blob), b'x')
+
+    def test_owner_wrong_digest_ranges_and_missing_bytes(self):
+        self.begin()
+        with self.assertRaises(LookupError):
+            self.stage.append(OTHER, ID, 0, b'x')
+        with self.assertRaises(ValueError):
+            self.stage.begin(OTHER, ID, len(self.blob), self.sha)
+        with self.assertRaises(ValueError):
+            self.stage.append(OWNER, ID, 1, b'x')
+        with self.assertRaises(ValueError):
+            self.stage.append(OWNER, ID, 0, b'x' * (MAX_CHUNK + 1))
+        self.stage.append(OWNER, ID, 0, self.blob[:15])
+        for offset, part in ((0, b'y'), (14, b'xy')):
+            with self.assertRaises(ValueError):
+                self.stage.append(OWNER, ID, offset, part)
+        with self.assertRaises(ValueError):
+            self.stage.seal(OWNER, ID)
+        with self.assertRaises(ValueError):
+            self.stage.sealed_bytes(OWNER, ID)
+        self.stage.append(OWNER, ID, 15, b'x' * (len(self.blob) - 15))
+        with self.assertRaises(ValueError):
+            self.stage.seal(OWNER, ID)
+
+    def test_expiry_and_quota(self):
+        for i in range(4):
+            self.stage.begin(OWNER, f'{i:032x}', 5_000_000, self.sha)
+        with self.assertRaises(ValueError):
+            self.stage.begin(OWNER, ID, 5_000_000, self.sha)
+        self.now += STAGE_TTL
+        with self.assertRaises(ValueError):
+            self.stage.append(OWNER, '0' * 32, 0, b'x')
+        self.assertEqual(self.stage.collect_expired(), 4)
+        self.begin()
+        self.stage.abort(OWNER, ID)
+        with self.assertRaises(ValueError):
+            self.stage.status(OWNER, ID)
+        with self.assertRaises(ValueError):
+            self.begin()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
