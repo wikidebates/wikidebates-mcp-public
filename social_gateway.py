@@ -6,6 +6,8 @@ scheduler remain indispensable. Linux peer credentials bind the local caller.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hmac
 import json
 import os
@@ -15,12 +17,15 @@ import socket
 import stat
 import struct
 import sys
+import time
 
 from social_cli import configuration
 from social_review import request_link, configured_browser_review
-from social_publication import Queue, _secure_directory, _check, HEX64, _integer
+from social_publication import Queue, _secure_directory, _check, HEX64, HEX32, _integer
+from social_image_stage import ImageStage, MAX_CHUNK
 
 MAX_REQUEST = 8192
+MAX_IMAGE_REQUEST = 90112 # only the typed bounded append operation may exceed MAX_REQUEST
 MAX_RESPONSE = 32768
 SOCKET_NAME = "social.sock"
 OPERATIONS = {
@@ -30,12 +35,18 @@ OPERATIONS = {
     "list": {"limit", "offset"},
     "cancel": {"id"},
     "request_review": {"id", "ids"},
+    "image_begin": {"id", "size", "sha256"},
+    "image_append": {"id", "offset", "chunk_b64"},
+    "image_seal": {"id"},
+    "image_status": {"id"},
+    "image_abort": {"id"},
+    "draft_image": {"id", "platform", "account", "body", "due_at", "upload_id", "alt", "ai"},
 }
 
 
 def dispatch(directory, request):
     """Fixed protocol. No user-controlled path, command, credential or approval."""
-    queue = None
+    queue = stage = None
     try:
         if not isinstance(request, dict) or set(request) != {"version", "operation", "owner", "parameters"}:
             return {"status": "invalid_request"}
@@ -56,9 +67,37 @@ def dispatch(directory, request):
                 approval = "independent_browser"
             except (ValueError, KeyError, PermissionError, FileNotFoundError, ImportError):
                 pass
-            return {"status": "ok", "platform": adapter.platform, "account": adapter.account,
-                    "publication_enabled": cfg["enabled"], "approval": approval}
-        if operation == "draft" and (params["platform"] != adapter.platform or params["account"] != adapter.account):
+            result = {"status": "ok", "platform": adapter.platform, "account": adapter.account,
+                      "publication_enabled": cfg["enabled"], "approval": approval}
+            if cfg['version'] == 2:
+                now = int(time.time())
+                result |= {'image_draft_enabled': adapter.image_draft_allowed(now),
+                           'image_publication_enabled': adapter.image_publish_allowed(now)}
+            return result
+        if operation.startswith('image_'):
+            if operation not in ('image_status','image_abort') and not adapter.image_draft_allowed(int(time.time())):
+                return {'status': 'invalid_request'}
+            stage = ImageStage(directory)
+            if operation == 'image_begin':
+                stage.collect_expired()
+                item = stage.begin(cfg['owner'], params['id'], params['size'], params['sha256'])
+            elif operation == 'image_append':
+                encoded = params['chunk_b64']
+                if not isinstance(encoded, str) or not 1 <= len(encoded) <= (MAX_CHUNK+2)//3*4:
+                    return {'status': 'invalid_request'}
+                part = base64.b64decode(encoded, validate=True)
+                if base64.b64encode(part).decode('ascii') != encoded:
+                    return {'status': 'invalid_request'}
+                item = stage.append(cfg['owner'], params['id'], params['offset'], part)
+            elif operation == 'image_seal':
+                item = stage.seal(cfg['owner'], params['id'])
+            elif operation == 'image_status':
+                item = stage.status(cfg['owner'], params['id'])
+            else:
+                stage.abort(cfg['owner'], params['id'])
+                return {'status': 'ok', 'id': params['id']}
+            return {'status': 'ok', 'stage': item}
+        if operation in ("draft", "draft_image") and (params["platform"] != adapter.platform or params["account"] != adapter.account):
             return {"status": "invalid_request"}
         if operation == "list":
             _integer(params["limit"], "limit", 1, 10)
@@ -67,7 +106,33 @@ def dispatch(directory, request):
         owner = cfg["owner"]
         if operation == "request_review":
             return {"status": "ok", "review": request_link(directory, cfg, adapter, queue, params["id"], params["ids"])}
-        if operation == "draft":
+        if operation == 'draft_image':
+            _check(params['upload_id'], HEX32, 'upload id')
+            # Check the immutable ledger first; duplicate deliveries after
+            # staging adoption must remain idempotent and cannot rebind bytes.
+            try:
+                existing = queue.status(owner, params['id'])
+            except LookupError:
+                existing = None
+            if existing is not None:
+                if (any(existing[key] != params[key] for key in ('platform','account','body','due_at'))
+                        or 'image' not in existing
+                        or any(existing['image'][key] != params[key] for key in ('upload_id','alt','ai'))
+                        or type(params['ai']) is not bool):
+                    return {'status':'invalid_request'}
+                queue.reviewed_image(owner, params['id'])
+                item = existing
+            else:
+                stage = ImageStage(directory)
+                manifest, blob = stage.sealed_bytes(owner, params['upload_id'])
+                item = queue.create_image(owner, params['id'], adapter, params['body'], params['due_at'],
+                                          params['upload_id'], manifest, blob, params['alt'], params['ai'])
+            # The queue commit is authoritative. If the duplicate staging
+            # cleanup fails, the same draft ID returns the exact receipt later.
+            if stage is None:
+                stage = ImageStage(directory)
+            stage.adopt(owner, params['upload_id'], item['image']['sha256'])
+        elif operation == "draft":
             item = queue.create(owner, params["id"], adapter, params["body"], params["due_at"])
         elif operation == "status":
             item = queue.status(owner, params["id"])
@@ -76,13 +141,15 @@ def dispatch(directory, request):
         else:
             return {"status": "ok", "items": queue.list(owner, params["limit"], params["offset"])}
         return {"status": "ok", "item": item}
-    except (ValueError, KeyError, LookupError, TypeError):
+    except (ValueError, KeyError, LookupError, TypeError, binascii.Error):
         return {"status": "invalid_or_unavailable_publication"}
     except Exception:
         return {"status": "unavailable"}
     finally:
         if queue is not None:
             queue.close()
+        if stage is not None:
+            stage.close()
 
 
 def _unique_pairs(pairs):
@@ -102,13 +169,16 @@ def handle(connection, directory, caller_uid):
         return
     connection.settimeout(3)
     with connection.makefile("rb") as stream:
-        raw = stream.readline(MAX_REQUEST + 1)
-    if not raw.endswith(b"\n") or len(raw) > MAX_REQUEST:
+        raw = stream.readline(MAX_IMAGE_REQUEST + 1)
+    if not raw.endswith(b"\n") or len(raw) > MAX_IMAGE_REQUEST:
         result = {"status": "invalid_request"}
     else:
         try:
             request = json.loads(raw, object_pairs_hook=_unique_pairs)
-            result = dispatch(directory, request)
+            if len(raw) > MAX_REQUEST and (not isinstance(request, dict) or request.get("operation") != "image_append"):
+                result = {"status": "invalid_request"}
+            else:
+                result = dispatch(directory, request)
         except (ValueError, UnicodeError, RecursionError):
             result = {"status": "invalid_request"}
     wire = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode() + b"\n"
@@ -221,3 +291,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
