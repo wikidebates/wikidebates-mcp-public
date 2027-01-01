@@ -1,7 +1,7 @@
-"""Offline single-PNG attachment preparation for a future social queue.
+"""Pure single-PNG attachment preparation for the social queue.
 
-This component performs no provider IO and is not wired to the gateway,
-worker or approval page. Callers must preserve independently approved bytes.
+This component performs no provider IO. Callers must preserve independently
+approved bytes through review and publication.
 """
 from __future__ import annotations
 
@@ -139,3 +139,17 @@ def prepare_x_post(text: str, media_id: str) -> dict:
     if not isinstance(media_id, str) or not MEDIA_ID.fullmatch(media_id):
         raise ValueError("invalid media id")
     return {"text": text, "media": {"media_ids": [media_id]}}
+
+
+def validate_alt(text):
+    if (not isinstance(text, str) or not text.strip() or len(text) > 1000
+            or len(text.encode('utf-8')) > 2048
+            or any(ord(c) < 32 and c not in '\n\t' for c in text)):
+        raise ValueError('invalid alternative text')
+
+
+def prepare_x_metadata(media_id, alt):
+    validate_alt(alt)
+    if not isinstance(media_id, str) or not MEDIA_ID.fullmatch(media_id):
+        raise ValueError('invalid media id')
+    return {'id': media_id, 'metadata': {'alt_text': {'text': alt}}}
