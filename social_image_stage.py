@@ -1,7 +1,6 @@
-"""Private bounded staging ledger for the offline image candidate.
+"""Private bounded staging ledger for single-image publication.
 
-Not registered with any gateway. A future gateway must derive owner from its
-trusted local context; callers must never provide an arbitrary path. Sealed
+The gateway must derive owner from its trusted local context; callers must never provide an arbitrary path. Sealed
 bytes remain immutable, but sealing is not an approval or a publication.
 """
 from __future__ import annotations
@@ -161,6 +160,22 @@ class ImageStage:
         if manifest.size != row["size"] or not hmac.compare_digest(manifest.sha256, row["sha"]):
             raise ValueError("sealed image differs from manifest")
         return manifest, row["payload"]
+
+    def adopt(self, owner, upload_id, sha256):
+        """Private only: clear duplicate staging bytes after exact immutable
+        publication ledger commit. Never exposed as an independent operation.
+        Tombstones bind the ID and digest for retries; the queue owns the bytes.
+        """
+        _check(sha256, HEX64, "image digest")
+        with self._tx():
+            row = self._row(owner, upload_id)
+            if row['sha'] != sha256:
+                raise ValueError('image stage differs')
+            if row['discarded']:
+                return
+            if not row['sealed']:
+                raise ValueError('image stage not sealed')
+            self.db.execute("UPDATE stages SET sealed=0,discarded=1,payload=? WHERE id=?", (b"", upload_id))
 
     def abort(self, owner, upload_id):
         """Only unsealed staging data may be removed; not a publication cancel."""
