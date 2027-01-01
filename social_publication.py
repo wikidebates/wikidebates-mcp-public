@@ -6,6 +6,7 @@ The gateway must supply an independently authorized owner and account alias.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict
 import json
 import os
 import re
@@ -22,6 +23,7 @@ MAX_LATE = 3600
 MAX_RECORDS = 10000
 MAX_BATCH = 50
 MAX_REVIEWS = 10000
+MAX_IMAGE_BYTES_RETAINED = 100_000_000
 REVIEW_TTL = 1800
 HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -122,7 +124,7 @@ class Queue:
                     )""")
                     self.db.execute("CREATE INDEX publication_due ON publications(state, due_at)")
                     self.db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2):
+                elif version not in (1, 2, 3):
                     raise RuntimeError("unsupported publication schema")
                 if version < 2:
                     self.db.execute("""CREATE TABLE campaign_reviews(
@@ -132,6 +134,15 @@ class Queue:
                         approved_at INTEGER
                     )""")
                     self.db.execute("PRAGMA user_version=2")
+                if version < 3:
+                    self.db.execute("""CREATE TABLE publication_images(
+                        id TEXT PRIMARY KEY, upload_id TEXT NOT NULL UNIQUE,
+                        sha256 TEXT NOT NULL, size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+                        mime TEXT NOT NULL, alt TEXT NOT NULL, ai INTEGER NOT NULL CHECK(ai IN (0,1)),
+                        reserve INTEGER NOT NULL, payload BLOB NOT NULL,
+                        CHECK (length(payload)=size), FOREIGN KEY(id) REFERENCES publications(id)
+                    )""")
+                    self.db.execute("PRAGMA user_version=3")
         except BaseException:
             self.db.close()
             raise
@@ -159,11 +170,88 @@ class Queue:
             raise LookupError("publication unavailable")
         return row
 
-    @staticmethod
-    def _view(row):
-        return {key: row[key] for key in ("id", "platform", "account", "identity", "body", "due_at",
+    def _view(self, row):
+        result = {key: row[key] for key in ("id", "platform", "account", "identity", "body", "due_at",
                  "digest", "state", "created_at", "approved_at", "attempt_at",
                  "reserved_microusd", "remote_id", "reason")}
+        image = self._image_row(row["id"], include_payload=False)
+        if image is not None:
+            result["image"] = self._image_view(image)
+        return result
+
+    def _image_row(self, request_id, *, include_payload=True):
+        fields = "*" if include_payload else "id,upload_id,sha256,size,width,height,mime,alt,ai,reserve"
+        return self.db.execute(f"SELECT {fields} FROM publication_images WHERE id=?", (request_id,)).fetchone()
+
+    @staticmethod
+    def _image_view(image):
+        return {key: image[key] for key in ("upload_id", "sha256", "size", "width", "height", "mime", "alt", "reserve")} | {"ai": bool(image["ai"])}
+
+    @staticmethod
+    def _payload(row):
+        return {key: row[key] for key in ("platform", "account", "identity", "body", "due_at")}
+
+    def _verified_image(self, row):
+        from social_image import inspect_png, validate_alt
+        image = self._image_row(row["id"])
+        if image is None:
+            if row["digest"] != _digest(self._payload(row)):
+                raise ValueError("publication content differs")
+            return None
+        manifest = inspect_png(image["payload"])
+        visible = self._image_view(image)
+        if asdict(manifest) != {key: visible[key] for key in asdict(manifest)}:
+            raise ValueError("image content differs")
+        validate_alt(visible["alt"])
+        if row["digest"] != _digest(self._payload(row) | {"image": visible}):
+            raise ValueError("image draft differs")
+        return manifest, image["payload"], visible
+
+    def reviewed_image(self, owner, request_id):
+        """Private review/worker helper only; never return bytes via MCP."""
+        return self._verified_image(self._row(owner, request_id))
+
+    def create_image(self, owner, request_id, adapter, body, due_at, upload_id, manifest, blob, alt, ai):
+        from social_image import inspect_png, validate_alt
+        _check(owner, HEX64, "owner")
+        _check(request_id, HEX32, "request id")
+        _check(upload_id, HEX32, "upload id")
+        _check(adapter.account, SLUG, "account")
+        _check(adapter.identity, REMOTE_ID, "account identity")
+        if adapter.platform != "x" or type(ai) is not bool or not adapter.image_draft_allowed(self.clock()):
+            raise ValueError("image drafts unavailable")
+        adapter.validate(body)
+        validate_alt(alt)
+        actual = inspect_png(blob)
+        if actual != manifest:
+            raise ValueError("image manifest differs")
+        _integer(due_at, "due_at", 1, 2**40)
+        if due_at > adapter.image_valid_until:
+            raise ValueError("image cost review expires before post")
+        visible = asdict(actual) | {"upload_id": upload_id, "alt": alt, "ai": ai, "reserve": adapter.image_reserve}
+        payload = dict(platform=adapter.platform, account=adapter.account, identity=adapter.identity, body=body, due_at=due_at, image=visible)
+        digest = _digest(payload)
+        with self._tx():
+            existing = self.db.execute("SELECT * FROM publications WHERE id=?", (request_id,)).fetchone()
+            if existing is not None:
+                if existing["owner"] != owner or existing["digest"] != digest:
+                    raise ValueError("request id unavailable")
+                self._verified_image(existing)
+                return self._view(existing)
+            if self.db.execute("SELECT COUNT(*) FROM publications").fetchone()[0] >= MAX_RECORDS:
+                raise ValueError("publication ledger full")
+            if self.db.execute("SELECT COALESCE(SUM(size),0) FROM publication_images").fetchone()[0] + actual.size > MAX_IMAGE_BYTES_RETAINED:
+                raise ValueError("image ledger full")
+            now = self.clock()
+            _integer(due_at, "due_at", now, now + MAX_FUTURE)
+            self.db.execute("""INSERT INTO publications
+                (id,owner,platform,account,identity,body,due_at,digest,created_at,state)
+                VALUES (?,?,?,?,?,?,?,?,?, 'draft')""",
+                (request_id, owner, adapter.platform, adapter.account, adapter.identity, body, due_at, digest, now))
+            self.db.execute("""INSERT INTO publication_images
+                (id,upload_id,sha256,size,width,height,mime,alt,ai,reserve,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (request_id, upload_id, manifest.sha256, manifest.size, manifest.width, manifest.height, manifest.mime, alt, int(ai), adapter.image_reserve, blob))
+            return self._view(self._row(owner, request_id))
 
     def create(self, owner, request_id, adapter: Adapter, body, due_at):
         _check(owner, HEX64, "owner")
@@ -208,8 +296,8 @@ class Queue:
         _check(digest, HEX64, "digest")
         with self._tx():
             row = self._row(owner, request_id)
-            if row["digest"] != digest:
-                raise ValueError("approval does not match publication")
+            if row["digest"] != digest or self._verified_image(row) is not None:
+                raise ValueError("approval does not match publication or requires browser")
             if row["state"] == "approved":
                 return self._view(row)
             if row["state"] != "draft" or self.clock() > row["due_at"] + MAX_LATE:
@@ -218,7 +306,7 @@ class Queue:
                             (self.clock(), request_id))
             return self._view(self._row(owner, request_id))
 
-    def _batch(self, owner, adapter, ids):
+    def _batch(self, owner, adapter, ids, *, browser=False):
         _check(owner, HEX64, "owner")
         if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_BATCH:
             raise ValueError("invalid batch")
@@ -234,6 +322,13 @@ class Queue:
                     or row["state"] not in ("draft", "approved")
                     or now > row["due_at"] + MAX_LATE):
                 raise ValueError("batch item cannot be approved")
+        attachments = [self._verified_image(row) for row in rows]
+        if any(image is not None for image in attachments):
+            if not browser or len(rows) != 1:
+                raise ValueError("image requires single independent browser review")
+            visible = attachments[0][2]
+            if not adapter.image_publish_allowed(now) or visible["reserve"] != adapter.image_reserve:
+                raise ValueError("image activation or cost review unavailable")
         manifest = {"version": 1, "owner": owner,
                     "items": [{"id": row["id"], "digest": row["digest"]} for row in rows]}
         return rows, _digest(manifest), now
@@ -292,7 +387,7 @@ class Queue:
                         (owner, canonical_ids, profile_digest)):
                     raise ValueError("review id unavailable")
                 return self._review_summary(existing)
-            rows, digest, now = self._batch(owner, adapter, ids)
+            rows, digest, now = self._batch(owner, adapter, ids, browser=True)
             if self.db.execute("SELECT COUNT(*) FROM campaign_reviews").fetchone()[0] >= MAX_REVIEWS:
                 raise ValueError("review ledger full")
             if any(row["state"] != "draft" for row in rows):
@@ -307,7 +402,7 @@ class Queue:
         if (record["approved_at"] is not None or self.clock() >= record["expires_at"]
                 or record["profile_digest"] != profile_digest):
             raise ValueError("review no longer pending")
-        rows, digest, now = self._batch(owner, adapter, json.loads(record["ids"]))
+        rows, digest, now = self._batch(owner, adapter, json.loads(record["ids"]), browser=True)
         if (not record["created_at"] <= now < record["expires_at"]
                 or digest != record["digest"] or any(row["state"] != "draft" for row in rows)):
             raise ValueError("review no longer matches drafts")
@@ -395,20 +490,33 @@ class Queue:
                 (owner, adapter.platform, adapter.account, adapter.identity, now)).fetchone()
             if row is None:
                 return {"status": "idle"}
+            image = self._verified_image(row)
+            reservation = reserve_per_attempt_microusd
+            if image is not None:
+                if not adapter.image_publish_allowed(now) or image[2]["reserve"] != adapter.image_reserve:
+                    return {"status": "blocked"}
+                reservation = adapter.image_reserve
             total = self.db.execute("""SELECT COALESCE(SUM(reserved_microusd),0)
                 FROM publications WHERE attempt_month=? AND platform=? AND identity=?""",
                 (month, adapter.platform, adapter.identity)).fetchone()[0]
-            if total + reserve_per_attempt_microusd > monthly_cap_microusd:
+            if total + reservation > monthly_cap_microusd:
                 return {"status": "budget_blocked"}
             # Committed before making the external call. Process death leaves a
             # durable 'sending' receipt, never re-selected by any worker.
             self.db.execute("""UPDATE publications SET state='sending',attempt_at=?,
                 attempt_month=?,reserved_microusd=? WHERE id=?""",
-                (now, month, reserve_per_attempt_microusd, row["id"]))
+                (now, month, reservation, row["id"]))
         state, reason, remote = "uncertain", "unknown_delivery", None
         try:
             adapter.validate(row["body"])
-            remote = adapter.publish(row["body"])
+            if image is None:
+                remote = adapter.publish(row["body"])
+            else:
+                current = self._verified_image(row)
+                if current != image:
+                    raise Rejected("image differs from approved content")
+                manifest, blob, visible = image
+                remote = adapter.publish_image(row["body"], blob, manifest, visible["alt"], visible["ai"], visible["reserve"])
             _check(remote, REMOTE_ID, "remote id")
             state, reason = "published", None
         except Rejected:
@@ -420,3 +528,4 @@ class Queue:
             self.db.execute("""UPDATE publications SET state=?,reason=?,remote_id=?
                 WHERE id=? AND state='sending'""", (state, reason, remote, row["id"]))
         return {"status": state, "id": row["id"], "remote_id": remote}
+
