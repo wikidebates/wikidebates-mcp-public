@@ -53,10 +53,17 @@ def b64url(raw):
 
 
 class Config:
-    def __init__(self, value):
+    def __init__(self, value, *, media=False):
         fields = {"version", "client_id", "client_secret", "redirect_uri", "expected_username"}
-        if not isinstance(value, dict) or set(value) != fields or type(value["version"]) is not int or value["version"] != 1:
+        if media:
+            fields |= {'media_scope'}
+        if (not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int
+                or value['version'] != (2 if media else 1)):
             raise OAuthBlocked("invalid OAuth profile")
+        self.media = media
+        if media and value['media_scope'] not in ('media', 'media.write'):
+            raise OAuthBlocked("invalid reviewed media scope")
+        self.scopes = SCOPES | {value['media_scope']} if media else SCOPES
         self.client_id = checked(value["client_id"], TOKEN_RE)
         self.client_secret = value["client_secret"]
         if self.client_secret is not None:
@@ -70,10 +77,13 @@ class Config:
         self.binding = hashlib.sha256(json.dumps([self.client_id, self.redirect_uri,
             self.username.lower(), self.client_secret is not None],
             separators=(",", ":")).encode()).hexdigest()
+        if media:
+            self.binding = hashlib.sha256(json.dumps([self.binding, sorted(self.scopes)], separators=(",", ":")).encode()).hexdigest()
 
     @classmethod
-    def load(cls, directory):
-        return cls(json.loads(read_private(directory / "x-oauth.local.json")))
+    def load(cls, directory, *, media=False):
+        name = 'x-oauth-media.local.json' if media else 'x-oauth.local.json'
+        return cls(json.loads(read_private(directory / name)), media=media)
 
 
 class Session:
@@ -89,7 +99,7 @@ class Session:
         challenge = b64url(hashlib.sha256(self.verifier.encode("ascii")).digest())
         return AUTH + "?" + urlencode({
             "response_type": "code", "client_id": self.config.client_id,
-            "redirect_uri": self.config.redirect_uri, "scope": " ".join(sorted(SCOPES)),
+            "redirect_uri": self.config.redirect_uri, "scope": " ".join(sorted(self.config.scopes)),
             "state": self.state, "code_challenge": challenge, "code_challenge_method": "S256",
         })
 
@@ -149,19 +159,19 @@ def token_request(config, form):
     return data
 
 
-def parse_tokens(raw, now, prior_scope=None):
+def parse_tokens(raw, now, prior_scope=None, expected_scopes=SCOPES):
     if not isinstance(raw, dict) or str(raw.get("token_type", "")).lower() != "bearer":
         raise OAuthBlocked("invalid token response")
     access = checked(raw.get("access_token"), TOKEN_RE)
     refresh = checked(raw.get("refresh_token"), TOKEN_RE)
     scope = raw.get("scope", prior_scope)
-    if not isinstance(scope, str) or frozenset(scope.split()) != SCOPES:
+    if not isinstance(scope, str) or frozenset(scope.split()) != expected_scopes:
         raise OAuthBlocked("incorrect scopes")
     duration = raw.get("expires_in")
     if type(duration) is not int or not SKEW < duration <= 86400 * 365:
         raise OAuthBlocked("invalid token expiry")
     return {"access_token": access, "refresh_token": refresh,
-            "scope": " ".join(sorted(SCOPES)), "expires_at": now + duration}
+            "scope": " ".join(sorted(expected_scopes)), "expires_at": now + duration}
 
 
 class Store:
@@ -169,7 +179,7 @@ class Store:
                  exchange=token_request, identity=transport):
         self.directory = Path(directory).absolute()
         _secure_directory(self.directory)
-        self.path = self.directory / "x-oauth.tokens.json"
+        self.path = self.directory / ("x-oauth-media.tokens.json" if config.media else "x-oauth.tokens.json")
         self.config = config
         self.clock = clock
         self.exchange = exchange
@@ -177,7 +187,7 @@ class Store:
 
     @contextmanager
     def lock(self):
-        path = self.directory / "x-oauth.lock"
+        path = self.directory / ("x-oauth-media.lock" if self.config.media else "x-oauth.lock")
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             s = os.fstat(fd)
@@ -199,7 +209,7 @@ class Store:
                 if (not isinstance(existing, dict) or existing.get("binding") != self.config.binding):
                     raise OAuthBlocked("existing app binding differs")
                 checked(existing.get("user_id"), REMOTE_ID)
-            tokens = parse_tokens(self.exchange(self.config, form), self.clock())
+            tokens = parse_tokens(self.exchange(self.config, form), self.clock(), expected_scopes=self.config.scopes)
             # Verify handle and immutable provider identity before persistence.
             try:
                 result = self.identity("GET", "/2/users/me", tokens["access_token"])
@@ -228,7 +238,7 @@ class Store:
             raise OAuthBlocked("authorization unavailable or requires re-enrollment")
         checked(row.get("access_token"), TOKEN_RE)
         checked(row.get("refresh_token"), TOKEN_RE)
-        if (type(row.get("expires_at")) is not int or row.get("scope") != " ".join(sorted(SCOPES))):
+        if (type(row.get("expires_at")) is not int or row.get("scope") != " ".join(sorted(self.config.scopes))):
             raise OAuthBlocked("invalid token record")
         return row
 
@@ -248,7 +258,7 @@ class Store:
             try:
                 tokens = parse_tokens(self.exchange(self.config, {
                     "grant_type": "refresh_token", "refresh_token": row["refresh_token"],
-                }), self.clock(), prior_scope=row["scope"])
+                }), self.clock(), prior_scope=row["scope"], expected_scopes=self.config.scopes)
                 write_private_json(self.path, {
                     "version": 1, "state": "ready", "binding": self.config.binding,
                     "user_id": uid, "username": row["username"], **tokens,
@@ -310,11 +320,12 @@ def main():
     parser = argparse.ArgumentParser(description="Local owner-only X authorization")
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--replace", action="store_true", help="explicit re-enrollment of same account")
+    parser.add_argument("--media", action="store_true", help="choose separate reviewed media authorization profile")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         directory = args.directory.absolute()
-        config = Config.load(directory)
+        config = Config.load(directory, media=args.media)
         store = Store(directory, config)
         if os.path.lexists(store.path) and not args.replace:
             raise OAuthBlocked("authorization already exists")
@@ -329,3 +340,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

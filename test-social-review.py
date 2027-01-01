@@ -1,5 +1,8 @@
 """Offline-only independent owner-review tests; no real authentication or network."""
 import hashlib
+import base64
+import struct
+import zlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -225,16 +228,80 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(sorted(codes), ["200 OK", "403 Forbidden"])
         self.assertEqual(self.state(), "approved")
 
+    def stage_image(self):
+        from social_image import PNG
+        def chunk(kind,data):
+            return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+        blob=PNG+chunk(b'IHDR',struct.pack('>IIBBBBB',2,2,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(b'\x00'*14))+chunk(b'IEND',b'')
+        upload='4'*32; draft='5'*32
+        params={'id':upload,'size':len(blob),'sha256':hashlib.sha256(blob).hexdigest()}
+        self.assertNotEqual(self.call('image_begin',params)['status'],'ok')
+        self.cfg.update(version=2,enabled=True,monthly_cap_microusd=1000000,
+                        image={'enabled':True,'reserve_microusd':250000,'cost_reviewed_until':self.now+1000})
+        self.write_profiles()
+        self.assertEqual(self.call('image_begin',params,'d'*64)['status'],'not_authorized')
+        self.assertEqual(self.call('image_begin',params)['status'],'ok')
+        chunk_params={'id':upload,'offset':0,'chunk_b64':base64.b64encode(blob).decode('ascii')}
+        before=self.call('image_append',chunk_params)
+        self.assertEqual(before['status'],'ok')
+        self.assertEqual(self.call('image_append',chunk_params),before)
+        self.assertNotIn('payload',before['stage'])
+        sealed=self.call('image_seal',{'id':upload})
+        self.assertEqual(sealed['stage']['width'],2)
+        args={'id':draft,'platform':'x','account':'example','body':'Caption','due_at':self.now+100,'upload_id':upload,
+              'alt':'Image <script> synthetic','ai':True}
+        receipt=self.call('draft_image',args)
+        self.assertEqual(receipt['status'],'ok')
+        self.assertEqual(receipt['item']['image']['sha256'],params['sha256'])
+        self.assertEqual(receipt['item']['state'],'draft')
+        self.assertEqual(self.call('draft_image',args),receipt)
+        self.assertNotEqual(self.call('draft_image',dict(args,alt='changed'))['status'],'ok')
+        self.assertNotEqual(self.call('image_begin',params)['status'],'ok')
+        return draft,blob
+
+    def test_exact_image_review_requires_browser_and_does_not_send(self):
+        draft,blob=self.stage_image()
+        self.assertNotEqual(self.call('request_review',{'id':'6'*32,'ids':[ID,draft]})['status'],'ok')
+        self.assertEqual(self.request([draft])['status'],'ok')
+        code,headers,page=self.http(REMOTE_USER='')
+        self.assertEqual(code,'403 Forbidden')
+        self.assertNotIn(base64.b64encode(blob).decode(),page)
+        code,headers,page=self.http()
+        self.assertEqual(code,'200 OK')
+        self.assertIn('data:image/png;base64,'+base64.b64encode(blob).decode(),page)
+        self.assertIn('img-src data:',headers['Content-Security-Policy'])
+        self.assertIn("script-src 'none'",headers['Content-Security-Policy'])
+        self.assertIn('0.250000 USD',page)
+        self.assertIn('Image &lt;script&gt; synthetic',page)
+        self.assertNotIn('<script>',page)
+        self.assertEqual(self.state(draft),'draft')
+        fields=self.form()
+        with patch('social_x.image_transport', side_effect=AssertionError('network not allowed')):
+            self.assertEqual(self.http('POST',fields)[0],'200 OK')
+        self.assertEqual(self.state(draft),'approved')
+        self.assertEqual(self.http('POST',fields)[0],'403 Forbidden')
+
+    def test_image_preview_rejects_altered_content(self):
+        draft,blob=self.stage_image()
+        self.assertEqual(self.request([draft])['status'],'ok')
+        fields=self.form()
+        with sqlite3.connect(self.path/'publications.sqlite3') as db:
+            db.execute('UPDATE publication_images SET payload=? WHERE id=?',(blob[:-1]+b'x',draft))
+        self.assertEqual(self.http('POST',fields)[0],'403 Forbidden')
+        self.assertEqual(self.state(draft),'draft')
+
     def test_schema_v1_migration_keeps_existing_drafts(self):
         # Reconstruct a v1 ledger using the unchanged publications table.
         with sqlite3.connect(self.path / "publications.sqlite3") as db:
+            db.execute("DROP TABLE publication_images")
             db.execute("DROP TABLE campaign_reviews")
             db.execute("PRAGMA user_version=1")
         self.assertEqual(self.state(), "draft")
         self.assertEqual(self.request()["status"], "ok")
         with sqlite3.connect(self.path / "publications.sqlite3") as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

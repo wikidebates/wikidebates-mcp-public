@@ -18,8 +18,19 @@ def configuration(directory):
     config = json.loads(read_private(directory / "social.local.json"))
     fields = {"version", "owner", "account", "x_user_id", "enabled",
               "monthly_cap_microusd", "reserve_per_attempt_microusd"}
-    if not isinstance(config, dict) or set(config) != fields or type(config["version"]) is not int or config["version"] != 1:
+    if not isinstance(config, dict) or type(config.get("version")) is not int or config["version"] not in (1, 2):
         raise ValueError("invalid private profile")
+    if config["version"] == 2:
+        fields |= {"image"}
+    if set(config) != fields:
+        raise ValueError("invalid private profile")
+    media = config.get("image")
+    if config["version"] == 2:
+        if (not isinstance(media, dict) or set(media) != {"enabled", "reserve_microusd", "cost_reviewed_until"}
+                or type(media["enabled"]) is not bool):
+            raise ValueError("invalid image profile")
+        _integer(media["reserve_microusd"], "image reserve", 210000, 10**9)
+        _integer(media["cost_reviewed_until"], "cost review expiry", 0, 2**40)
     _check(config["owner"], HEX64, "owner")
     if type(config["enabled"]) is not bool:
         raise ValueError("invalid activation")
@@ -28,7 +39,9 @@ def configuration(directory):
     # (including the identity check at the documented reference prices).
     _integer(config["reserve_per_attempt_microusd"], "reservation", 210000, 10**9)
     adapter = XAdapter(config["account"], config["x_user_id"],
-                       lambda: OAuthStore(directory, OAuthConfig.load(directory)).token_for(config["x_user_id"]))
+                       lambda: OAuthStore(directory, OAuthConfig.load(directory)).token_for(config["x_user_id"]),
+                       image_profile=(media | {"enabled": media["enabled"] and config["enabled"]}) if media else None,
+                       image_token_source=(lambda: OAuthStore(directory, OAuthConfig.load(directory, media=True)).token_for(config["x_user_id"])) if media else None)
     return config, adapter
 
 
@@ -127,3 +140,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

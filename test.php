@@ -2060,6 +2060,32 @@ function checkSocialIntegration( Config $config, $validator, Closure $sign, Clos
 		check( socialProject( [ 'status' => 'ok', 'item' => $invalid ], 'status', $params ) === [ 'status' => 'unavailable' ],
 			'Social status refuses inconsistent or unrecognized reconciliation' );
 	}
+	// The image tools have the same least-privilege scope boundary.
+	$uploadParams = [ 'id' => str_repeat( 'e', 32 ), 'size' => 80, 'sha256' => str_repeat( 'a', 64 ) ];
+	$uploadCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_image_begin', 'arguments' => $uploadParams ] );
+	check( $send( $enabled, $read, $uploadCall )->getStatusCode() === 403, 'Social read cannot upload image' );
+	check( $send( $enabled, $normal, $uploadCall )->getStatusCode() === 403, 'Diagnostic scope cannot upload image' );
+	$appendCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_image_append', 'arguments' =>
+		[ 'id' => $uploadParams['id'], 'offset' => 0, 'chunk_b64' => 'not/base64!' ] ] );
+	$before = count( $calls );
+	$send( $enabled, $manage, $appendCall );
+	check( count( $calls ) === $before, 'Invalid image chunk not sent to gateway' );
+	$send( $enabled, $manage, $uploadCall );
+	check( end( $calls ) === 'image_begin', 'Scoped manage can stage image only' );
+	$stage = [ 'id' => $uploadParams['id'], 'size' => 80, 'sha256' => $uploadParams['sha256'],
+		'received' => 0, 'sealed' => false, 'expires_at' => 1800000000 ];
+	check( socialProject( [ 'status' => 'ok', 'stage' => $stage ], 'image_begin', $uploadParams )['stage'] === $stage,
+		'Image receipt includes only typed manifest and progress' );
+	check( socialProject( [ 'status' => 'ok', 'stage' => $stage + [ 'payload' => 'private' ] ],
+		'image_begin', $uploadParams ) === [ 'status' => 'unavailable' ], 'Image receipt refuses bytes or extra fields' );
+	$image = [ 'upload_id' => $uploadParams['id'], 'sha256' => $uploadParams['sha256'], 'size' => 80,
+		'width' => 2, 'height' => 2, 'mime' => 'image/png', 'alt' => 'Synthetic', 'reserve' => 250000, 'ai' => true ];
+	check( socialItem( $receipt + [ 'image' => $image ] ) !== null, 'Typed immutable image manifest allowed in receipt' );
+	check( socialItem( $receipt + [ 'image' => $image + [ 'payload' => 'private' ] ] ) === null,
+		'Image publication receipt refuses raw content' );
+	check( socialItem( $receipt + [ 'image' => array_replace( $image, [ 'mime' => 'text/html' ] ) ] ) === null,
+		'Image receipt declines unexpected media type' );
+
 }
 checkSocialIntegration( $config, $validator, $sign, $status, $message );
 

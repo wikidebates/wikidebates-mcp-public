@@ -227,5 +227,34 @@ class TransportTests(unittest.TestCase):
         opener.assert_not_called()
 
 
+class MediaGrantTests(unittest.TestCase):
+    def test_separate_scope_and_store_preserves_text_credentials(self):
+        value = {'version':2,'client_id':'fictional-client','client_secret':None,
+                 'redirect_uri':'http://127.0.0.1:8765/callback','expected_username':'example','media_scope':'media.write'}
+        config = Config(value, media=True)
+        self.assertEqual(config.scopes, SCOPES | {'media.write'})
+        with self.assertRaises(OAuthBlocked):
+            Config(value)
+        with self.assertRaises(OAuthBlocked):
+            Config(dict(value,media_scope='dm.write'),media=True)
+        scope = ' '.join(sorted(config.scopes))
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)
+            text_store=Store(path,profile(),lambda:100000,lambda c,f:response(),
+                             lambda *args:{'data':{'id':'456','username':'example'}})
+            text_store.enroll({'grant_type':'authorization_code'})
+            original=text_store.path.read_bytes()
+            media_store=Store(path,config,lambda:100000,lambda c,f:dict(response('media-token'),scope=scope),
+                              lambda *args:{'data':{'id':'456','username':'example'}})
+            media_store.enroll({'grant_type':'authorization_code'})
+            self.assertNotEqual(text_store.path,media_store.path)
+            self.assertEqual(text_store.path.read_bytes(),original)
+            self.assertEqual(media_store.token_for('456'),'media-token')
+            self.assertEqual(text_store.token_for('456'),'synthetic-access')
+            with self.assertRaises(OAuthBlocked):
+                media_store.token_for('999')
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
