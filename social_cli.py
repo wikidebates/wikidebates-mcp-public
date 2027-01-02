@@ -43,7 +43,7 @@ def configuration(directory):
     if media_mode is not None:
         if media_mode != "web":
             raise ValueError("unrecognized media credential mode")
-        from social_x_enrollment import CREDENTIALS
+        from social_x_oauth import CREDENTIALS
         media_directory = CREDENTIALS
     adapter = XAdapter(config["account"], config["x_user_id"],
                        lambda: OAuthStore(directory, OAuthConfig.load(directory)).token_for(config["x_user_id"]),

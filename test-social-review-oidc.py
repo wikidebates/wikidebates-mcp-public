@@ -302,7 +302,7 @@ class OidcTests(unittest.TestCase):
 
 
 # Browser-enrollment regression tests share the same offline CI entrypoint.
-from social_x_enrollment import Broker, authorization_url, callback_fields
+from social_x_oauth import Broker, authorization_url, callback_fields
 from social_x_oauth import Config, Store, SCOPES, OAuthBlocked
 
 BROWSER = "a"*64

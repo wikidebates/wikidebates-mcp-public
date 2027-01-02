@@ -27,7 +27,7 @@ from social_publication import Queue, _secure_directory, _secure_file, _digest
 from social_review import (PATH, HEADERS, _strict_pairs, create_app, document,
                            fail, profile_digest, reply, review_configuration)
 from social_x import NoRedirect
-from social_x_enrollment import (BrowserBroker, ENROLL as X_ENROLL, CALLBACK as X_CALLBACK,
+from social_x_oauth import (BrowserBroker, ENROLL as X_ENROLL, WEB_CALLBACK_PATH as X_CALLBACK,
                                   PURPOSE as X_PURPOSE, browser_binding, csrf_token,
                                   callback_fields as x_callback_fields, authorization_url)
 from html import escape

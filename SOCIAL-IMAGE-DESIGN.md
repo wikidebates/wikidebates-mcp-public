@@ -138,8 +138,9 @@ refresh token. Existing credential files are never replaced.
 
 Private integration gates (not authorized by this source candidate):
 
-- Pin this exact reviewed public release and update the private source
-  allowlist and signed deployment manifest including the new broker module.
+- Pin this exact reviewed public release and signed deployment manifest; keep
+  the existing approved source-file inventory. The broker uses the existing
+  OAuth module in a separately confined process.
   Keep the publishing worker held, and the original ledgers and profiles
   intact. Provision the web credential directory as UID/GID of the social
   service, mode 0700, and a version 3 media profile there (copy the existing
