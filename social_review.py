@@ -145,11 +145,19 @@ def review_page(receipt, cfg, review, config_digest, images=None):
     return document("Valider la campagne", "".join(out))
 
 
-def reply(start_response, status, content, *, reviewed_png=False):
+def reply(start_response, status, content, *, reviewed_png=False, owner_form=False):
     # Only the independently authenticated single-image response embeds a
     # server-generated data:image/png. All other CSP directives and pages stay
     # unchanged. There are no external image sources or new browser routes.
-    headers = [(key, value + "; img-src data:" if reviewed_png and key == "Content-Security-Policy" else value) for key, value in HEADERS]
+    # HTML forms submitted under no-referrer emit Origin: null in browsers.
+    # Only the authenticated same-origin GET form needs this exception.
+    # Same-origin still sends no Referer to X/Auth0 or any other origin.
+    # The strict Origin, CSRF, session and immutable review checks stay intact.
+    if owner_form and status != "200 OK":
+        raise ValueError("owner form must be a successful authenticated response")
+    headers = [(key, "same-origin" if owner_form and key == "Referrer-Policy"
+                else value + "; img-src data:" if reviewed_png and key == "Content-Security-Policy"
+                else value) for key, value in HEADERS]
     start_response(status, headers + [("Content-Length", str(len(content)))])
     return [content]
 
@@ -199,7 +207,7 @@ def create_app(directory):
                         if verified is None or verified[2] != item['image']:
                             return fail(start_response)
                         images[item['id']] = verified[1]
-                return reply(start_response, "200 OK", review_page(receipt, cfg, review, config_digest, images), reviewed_png=bool(images))
+                return reply(start_response, "200 OK", review_page(receipt, cfg, review, config_digest, images), reviewed_png=bool(images), owner_form=True)
             if (environ.get("HTTP_ORIGIN") != review["origin"]
                     or environ.get("HTTP_SEC_FETCH_SITE", "same-origin") != "same-origin"
                     or environ.get("CONTENT_TYPE") != "application/x-www-form-urlencoded"):
