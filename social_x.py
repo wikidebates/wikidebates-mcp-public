@@ -4,10 +4,17 @@ No media, replies, DMs, OAuth enrollment or browser automation in this stage.
 Only the fixed official API origin is accepted. No automatic retries.
 """
 import json
+import http.client
+import os
+from pathlib import Path
+import socket
+import ssl
+import stat
+import struct
 import re
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from social_publication import Rejected, Uncertain, SLUG, _check
 
@@ -20,6 +27,63 @@ MAX_RESPONSE = 65536
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+# Fixed host-side Unix socket, provisioned only via a reviewed operator unit.
+# The worker keeps AF_UNIX-only networking and verifies end-to-end TLS itself.
+X_RELAY = Path("/run/wikidebates-social-x-egress/connect.sock")
+X_RELAY_REQUESTS = frozenset({("GET", API + "/2/users/me"),
+    ("POST", API + "/2/tweets"), ("POST", API + "/2/media/upload"),
+    ("POST", API + "/2/media/metadata"), ("POST", API + "/2/oauth2/token")})
+
+
+def checked_relay_path():
+    for component in X_RELAY.parents:
+        mode = component.lstat()
+        if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != 0 or mode.st_mode & 0o022:
+            raise PermissionError("untrusted X relay directory")
+    entry = X_RELAY.lstat()
+    if (not stat.S_ISSOCK(entry.st_mode) or entry.st_uid != 0
+            or entry.st_gid != os.getgid() or stat.S_IMODE(entry.st_mode) != 0o660):
+        raise PermissionError("untrusted X relay socket")
+    return str(X_RELAY)
+
+
+class XRelayConnection(http.client.HTTPSConnection):
+    def connect(self):
+        if (self.host != "api.x.com" or self.port != 443 or self._tunnel_host
+                or self.source_address is not None
+                or self._context.verify_mode != ssl.CERT_REQUIRED or not self._context.check_hostname):
+            raise PermissionError("X relay requires exact verified TLS origin")
+        path = checked_relay_path()
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            upstream.settimeout(self.timeout)
+            upstream.connect(path)
+            _, uid, _ = struct.unpack("3i", upstream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid != 0:
+                raise PermissionError("untrusted X relay peer")
+            self.sock = self._context.wrap_socket(upstream, server_hostname="api.x.com")
+        except BaseException:
+            upstream.close()
+            raise
+
+
+class XRelayHandler(HTTPSHandler):
+    def https_open(self, request):
+        if (request.get_method(), request.full_url) not in X_RELAY_REQUESTS:
+            raise PermissionError("unsupported X relay operation")
+        return self.do_open(XRelayConnection, request, context=self._context)
+
+
+def x_opener_handlers():
+    # No ambient HTTP proxy, redirects, dynamic relay paths or fallback on relay failure.
+    mode = os.environ.get("WIKIDEBATES_X_RELAY")
+    if mode is None:
+        return ProxyHandler({}), NoRedirect()
+    if mode != "1":
+        raise ValueError("unsupported X relay mode")
+    return ProxyHandler({}), NoRedirect(), XRelayHandler(context=ssl.create_default_context())
 
 
 def transport(method, path, token, body=None):
@@ -47,7 +111,7 @@ def _transport(method, path, token, body=None, *, image):
         "Content-Type": "application/json",
     })
     try:
-        with build_opener(NoRedirect()).open(request, timeout=15) as result:
+        with build_opener(*x_opener_handlers()).open(request, timeout=15) as result:
             status = result.status
             raw = result.read(MAX_RESPONSE + 1)
     except HTTPError as exc:

@@ -74,3 +74,38 @@ Official API references (reviewed 2027-01-01; verify again before any live use):
 - https://docs.x.com/x-api/getting-started/pricing
 
 Tests use synthetic fixtures and mocked providers; no API spending occurs.
+
+## Candidate live egress, not an activation
+
+The worker must retain `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`
+and `IPAddressDeny=any`. A reviewed activation can set the exact environment
+`WIKIDEBATES_X_RELAY=1`; the X HTTP adapter and OAuth token exchange then connect
+only to a root-owned Unix stream socket at
+`/run/wikidebates-social-x-egress/connect.sock` owned by root and the worker's
+primary group, mode 0660, under root-owned non-writable directories. The Linux
+peer UID must be root (systemd-created listener); the worker itself verifies the
+TLS certificate and hostname `api.x.com` end-to-end. Only the exact five API
+method/URL pairs used by the adapter are accepted; no redirects, ambient HTTP
+proxies, fallback direct requests, dynamic socket paths or arbitrary hosts.
+
+A separate root-reviewed socket-activated `systemd-socket-proxyd` instance can
+forward the byte stream to **one specifically reviewed public IP address of
+api.x.com, port 443**, using a dedicated unprivileged identity with no access to
+the private ledger or credentials. The separate relay's unit must restrict
+address families and have `IPAddressDeny=any` plus only the pinned address in
+`IPAddressAllow`, numeric target (no runtime DNS), read-only filesystem, no
+capabilities, no network listener, no home, no secret-bearing logs and bounded
+connections/resources. Only the Unix listener is accessible, restricted to the
+worker credential group; it must not be a public or general CONNECT proxy.
+The worker need not receive INET capabilities. TLS certificate validation stays
+in the worker (no TLS termination by the relay). A stale IP, unavailable socket,
+wrong peer, invalid TLS or failed connection must stop the attempt; updating an
+address requires the trusted operator's review, never a broad network fallback.
+
+Neither root unit creation, address pinning, provider requests, real OAuth
+consent, budget provisioning, nor opening the worker's existing activation
+hold is part of this source-only candidate. Review the relay's actual socket
+owner/peer credentials and sandbox in a real non-provider system test before
+any live deployment, with no paid requests. Existing text enrollment may use
+the independent local operator CLI; media enrollment is separate. The published
+cost table omitting upload pricing is not itself proof of a free upload.
