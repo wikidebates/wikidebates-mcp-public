@@ -46,7 +46,7 @@
 				{
 					"name": "Validate isolated social publication suites",
 					"shell": "bash",
-					"run": "set -euo pipefail\numask 077\npython3 -m venv \"$RUNNER_TEMP/social-review-venv\"\npy=\"$RUNNER_TEMP/social-review-venv/bin/python\"\n\"$py\" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: --no-deps --no-cache-dir -r requirements-social-review.txt\n\"$py\" -m pip --isolated check\nfor test in test-social-publication.py test-social-x-oauth.py test-social-gateway.py test-social-worker.py test-social-review.py test-social-review-oidc.py; do\n  \"$py\" -B \"$test\"\ndone"
+					"run": "set -euo pipefail\numask 077\npython3 -m venv \"$RUNNER_TEMP/social-review-venv\"\npy=\"$RUNNER_TEMP/social-review-venv/bin/python\"\n\"$py\" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: --no-deps --no-cache-dir -r requirements-social-review.txt\n\"$py\" -m pip --isolated check\nfor test in test-social-publication.py test-social-x-oauth.py test-social-gateway.py test-social-worker.py test-social-review.py test-social-review-oidc.py test-social-mastodon.py; do\n  \"$py\" -B \"$test\"\ndone"
 				}
 			]
 		}
