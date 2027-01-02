@@ -3,10 +3,17 @@ import base64
 import hashlib
 import json
 import os
+import ssl
+import socket
+import struct
+import stat
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request
+from social_x import XRelayConnection, XRelayHandler, x_opener_handlers, API, X_RELAY, checked_relay_path
 from unittest.mock import patch, MagicMock
 
 from social_private import read_private, write_private_json
@@ -253,6 +260,74 @@ class MediaGrantTests(unittest.TestCase):
             self.assertEqual(text_store.token_for('456'),'synthetic-access')
             with self.assertRaises(OAuthBlocked):
                 media_store.token_for('999')
+
+
+class EgressTests(unittest.TestCase):
+    def test_explicit_mode_and_no_ambient_proxy(self):
+        with patch.dict(os.environ, {'HTTPS_PROXY':'http://fake.invalid:9999'},clear=True):
+            h=x_opener_handlers();self.assertEqual(h[0].proxies,{})
+            self.assertFalse(any(isinstance(x,XRelayHandler) for x in h))
+        with patch.dict(os.environ,{'WIKIDEBATES_X_RELAY':'1'},clear=True):
+            h=x_opener_handlers(); self.assertEqual(h[0].proxies,{})
+            self.assertIsInstance(h[-1],XRelayHandler)
+        with patch.dict(os.environ,{'WIKIDEBATES_X_RELAY':'/tmp/bogus'},clear=True):
+            with self.assertRaises(ValueError): x_opener_handlers()
+
+    def test_handler_refuses_unrelated_paths_and_queries(self):
+        h=XRelayHandler(context=ssl.create_default_context())
+        with patch.object(h,'do_open') as op:
+            for method,url in [('GET',API+'/2/tweets'),('POST',API+'/2/media/upload?x=1'),('POST','https://other.invalid/2/tweets'),('POST',API+':443/2/tweets'),('POST',API+'/2/users/me')]:
+                with self.assertRaises(PermissionError): h.https_open(Request(url,method=method))
+            op.assert_not_called()
+            for method,path in [('GET','/2/users/me'),('POST','/2/tweets'),('POST','/2/media/upload'),('POST','/2/media/metadata'),('POST','/2/oauth2/token')]:
+                h.https_open(Request(API+path,method=method))
+            self.assertEqual(op.call_count,5)
+
+    def test_exact_origin_and_tls_required(self):
+        with patch('social_x.socket.socket') as sock:
+            for host,port,ctx in [('other.invalid',443,ssl.create_default_context()),('api.x.com',80,ssl.create_default_context()),('api.x.com',443,ssl._create_unverified_context())]:
+                c=XRelayConnection(host,port,context=ctx,timeout=15)
+                with self.assertRaises(PermissionError): c.connect()
+            sock.assert_not_called()
+
+    def test_unix_only_authenticated_tls_end_to_end(self):
+        ctx=ssl.create_default_context(); c=XRelayConnection('api.x.com',443,context=ctx,timeout=15)
+        with patch('social_x.checked_relay_path',return_value='/run/example/socket'),patch('social_x.socket.socket') as sock,patch.object(ctx,'wrap_socket') as wrap:
+            mock=sock.return_value; mock.getsockopt.return_value=struct.pack('3i',1,0,0)
+            c.connect();sock.assert_called_once_with(socket.AF_UNIX,socket.SOCK_STREAM)
+            mock.connect.assert_called_once_with('/run/example/socket'); mock.settimeout.assert_called_once_with(15)
+            wrap.assert_called_once_with(mock,server_hostname='api.x.com')
+            self.assertIs(c.sock,wrap.return_value)
+
+    def test_wrong_peer_and_connect_failure_no_inet_fallback(self):
+        ctx=ssl.create_default_context();c=XRelayConnection('api.x.com',443,context=ctx,timeout=15)
+        with patch('social_x.checked_relay_path',return_value='/run/example/socket'),patch('social_x.socket.socket') as sock,patch.object(ctx,'wrap_socket') as wrap:
+            mock=sock.return_value;mock.getsockopt.return_value=struct.pack('3i',99,1234,1234)
+            with self.assertRaises(PermissionError):c.connect()
+            mock.close.assert_called_once();wrap.assert_not_called();self.assertEqual(sock.call_count,1)
+            mock.connect.side_effect=OSError('unavailable')
+            with self.assertRaises(OSError):c.connect()
+            self.assertEqual(sock.call_count,2);wrap.assert_not_called()
+
+    def test_root_socket_metadata_required(self):
+        def permitted(path):
+            if path == X_RELAY:
+                return SimpleNamespace(st_mode=stat.S_IFSOCK|0o660, st_uid=0, st_gid=os.getgid())
+            return SimpleNamespace(st_mode=stat.S_IFDIR|0o755, st_uid=0, st_gid=0)
+        with patch.object(Path,'lstat',autospec=True,side_effect=permitted):
+            self.assertEqual(checked_relay_path(),str(X_RELAY))
+        def unsafe(path):
+            result=permitted(path)
+            if path==X_RELAY: result.st_mode=stat.S_IFLNK|0o777
+            return result
+        with patch.object(Path,'lstat',autospec=True,side_effect=unsafe):
+            with self.assertRaises(PermissionError):checked_relay_path()
+        def unsafe_parent(path):
+            result=permitted(path)
+            if path==X_RELAY.parent: result.st_mode=stat.S_IFDIR|0o777
+            return result
+        with patch.object(Path,'lstat',autospec=True,side_effect=unsafe_parent):
+            with self.assertRaises(PermissionError):checked_relay_path()
 
 
 if __name__ == "__main__":

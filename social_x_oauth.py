@@ -26,7 +26,7 @@ from urllib.error import HTTPError
 
 from social_private import read_private, write_private_json
 from social_publication import _secure_directory, _secure_file
-from social_x import API, NoRedirect, REMOTE_ID, transport
+from social_x import API, REMOTE_ID, transport, x_opener_handlers
 
 SCOPES = frozenset(("tweet.read", "tweet.write", "users.read", "offline.access"))
 AUTH = "https://x.com/i/oauth2/authorize"
@@ -142,7 +142,7 @@ def token_request(config, form):
         headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
     req = Request(TOKEN, data=urlencode(data).encode("ascii"), method="POST", headers=headers)
     try:
-        with build_opener(NoRedirect()).open(req, timeout=15) as result:
+        with build_opener(*x_opener_handlers()).open(req, timeout=15) as result:
             if result.status != 200:
                 raise OAuthBlocked("token request rejected")
             raw = result.read(32769)
