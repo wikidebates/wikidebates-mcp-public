@@ -429,7 +429,7 @@ def create_authenticated_app(directory, *, clock=lambda: int(time.time()),
                             "La publication reste suspendue.</p>"
                             "<form method='post' action='/x/enroll'>"
                             "<input type='hidden' name='csrf' value='" + escape(csrf) + "'>"
-                            "<button type='submit' name='confirm' value='yes'>Autoriser X</button></form>"))
+                            "<button type='submit' name='confirm' value='yes'>Autoriser X</button></form>"), owner_form=True)
                     if (environ.get("HTTP_ORIGIN") != review["origin"]
                             or environ.get("HTTP_SEC_FETCH_SITE", "same-origin") != "same-origin"
                             or environ.get("CONTENT_TYPE") != "application/x-www-form-urlencoded"):

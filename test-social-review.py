@@ -86,6 +86,23 @@ class ReviewTests(unittest.TestCase):
         return {"digest": re.search(r"name='digest' value='([a-f0-9]+)'", body)[1],
                 "csrf": re.search(r"name='csrf' value='([a-f0-9]+)'", body)[1], "confirm": "yes"}
 
+    def test_browser_form_referrer_policy_preserves_origin_check(self):
+        self.request()
+        code, headers, body = self.http()
+        self.assertEqual(code, "200 OK")
+        self.assertEqual(headers["Referrer-Policy"], "same-origin")
+        self.assertIn("form-action 'self'", headers["Content-Security-Policy"])
+        fields = self.form()
+        for origin in ("null", "https://evil.example.org"):
+            code, headers, _ = self.http("POST", fields, HTTP_ORIGIN=origin)
+            self.assertEqual(code, "403 Forbidden")
+            self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+            self.assertEqual(self.state(), "draft")
+        code, headers, _ = self.http("POST", fields)
+        self.assertEqual(code, "200 OK")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(self.state(), "approved")
+
     def test_gateway_only_creates_review_and_repeated_request_is_stable(self):
         result = self.request()
         self.assertEqual(result["status"], "ok")

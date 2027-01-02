@@ -499,14 +499,19 @@ class PortalTests(unittest.TestCase):
 
     def test_portal_end_to_end_and_no_publication(self):
         session = self.enroll_session()
-        status, _, body = self.http("/x/enroll", cookie=session)
+        status, headers, body = self.http("/x/enroll", cookie=session)
         self.assertEqual(status, "200 OK")
+        self.assertEqual(dict(headers)["Referrer-Policy"], "same-origin")
         self.assertEqual(self.web.calls, [])
         csrf = re.search(r"name='csrf' value='([a-f0-9]+)'", body)[1]
         fields = {"csrf": csrf, "confirm": "yes"}
         self.assertEqual(self.http("/x/enroll", method="POST", fields=fields)[0], "403 Forbidden")
         self.assertEqual(self.http("/x/enroll", method="POST", cookie=session, fields=fields,
                                    HTTP_ORIGIN="https://evil.example.org")[0], "403 Forbidden")
+        status, headers, _ = self.http("/x/enroll", method="POST", cookie=session,
+                                      fields=fields, HTTP_ORIGIN="null")
+        self.assertEqual(status, "403 Forbidden")
+        self.assertEqual(dict(headers)["Referrer-Policy"], "no-referrer")
         self.assertEqual(self.web.calls, [])
         status, headers, _ = self.http("/x/enroll", method="POST", cookie=session, fields=fields)
         self.assertEqual(status, "303 See Other")
@@ -518,6 +523,7 @@ class PortalTests(unittest.TestCase):
         status, headers, body = self.http("/x/callback", cookie=session, QUERY_STRING=query)
         self.assertEqual(status, "200 OK")
         self.assertIn("Compte X autorisé", body)
+        self.assertEqual(dict(headers)["Referrer-Policy"], "no-referrer")
         self.assertNotIn("synthetic-code", body)
         self.assertNotIn("synthetic-access", body)
         self.assertEqual(self.fx.requests, ["exchange", "identity"])
