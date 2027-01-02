@@ -33,4 +33,7 @@ return [
 	'issuer' => '',
 	'allowed_subject_sha256' => '',
 	'allowed_client_id' => '',
+	// Optional fixed release diagnostic only. Both fields empty disables it.
+	'machine_diagnostic_client_id' => '',
+	'machine_diagnostic_subject_sha256' => '',
 ];
