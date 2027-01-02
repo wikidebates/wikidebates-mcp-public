@@ -358,6 +358,66 @@ check( $portalSend( $sign( [ 'client_id' => 'separate-portal', 'scope' => 'other
 check( $portalSend( $sign(), $call )->getStatusCode() === 200 && $portalCalls === $before + 1,
 	'primary client remains unchanged with separate portal enabled' );
 
+
+$machineSubject = 'fixture-machine@clients';
+$machineClient = 'separate-machine';
+$machineHash = hash( 'sha256', $machineSubject );
+$machineConfig = new Config( $config->issuer, $config->subjectSha256, $config->client,
+	wikidebiaEnabled: true, releaseDiagnosticClient: 'separate-portal',
+	machineDiagnosticClient: $machineClient, machineDiagnosticSubjectSha256: $machineHash );
+$machineValidator = buildValidator( $machineConfig, new ArrayAdapter(), new Psr18Client( $mock ) );
+$machineSend = static function ( string $token, array $rpc, array $extra = [], string $method = 'POST' )
+	use ( $machineConfig, $machineValidator, $portalStatus ) {
+	return serve( new ServerRequest( $method, RESOURCE, array_replace( [
+		'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+		'Authorization' => 'Bearer ' . $token, 'MCP-Protocol-Version' => '2025-11-25'
+	], $extra ), json_encode( $rpc, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES ) ), $machineConfig,
+		$machineValidator, $portalStatus, wikidebiaDirectory: __DIR__ . '/not-provisioned-wdia' );
+};
+$machineClaims = [ 'client_id' => $machineClient, 'sub' => $machineSubject ];
+$machineToken = $sign( $machineClaims );
+$before = $portalCalls;
+$machineResponse = $machineSend( $machineToken, $call );
+check( $machineResponse->getStatusCode() === 200 &&
+	json_decode( (string)$machineResponse->getBody(), true, flags: JSON_THROW_ON_ERROR )['result']['structuredContent'] === [
+		'read_only' => true, 'authorization' => [ 'diagnostics_read_granted' => true ], 'release' => [],
+	] && $portalCalls === $before, 'machine receives only minimal release diagnostic' );
+foreach ( [ $init, $message( 'tools/list' ), $bad, $message( 'tools/call', [
+	'name' => 'wikidebates_execute', 'arguments' => [ 'task' => 'versions' ],
+] ), $message( 'tools/call', [ 'name' => 'wikidebates_social_cancel', 'arguments' => [ 'id' => str_repeat( 'a', 32 ) ] ] ),
+	[ $call, $call ] ] as $deniedRpc ) {
+	check( $machineSend( $machineToken, $deniedRpc )->getStatusCode() !== 200, 'machine cannot invoke other RPC' );
+}
+foreach ( [ [ 'sub' => 'auth0|test-user' ], [ 'client_id' => $config->client ],
+	[ 'client_id' => 'separate-portal' ], [ 'sub' => 'different-machine@clients' ],
+	[ 'scope' => 'other' ], [ 'scope' => SCOPE . ' openid' ],
+	[ 'scope' => SCOPE . ' wikidebates:terminal:operate' ],
+	[ 'scope' => SCOPE . ' wikidebates:social:manage' ], [ 'aud' => 'https://other.invalid/' ],
+	[ 'exp' => time() - 300 ], [ 'iss' => 'https://wrong.auth0.com/' ] ] as $override ) {
+	check( $machineSend( $sign( array_replace( $machineClaims, $override ) ), $call )->getStatusCode() === 401,
+		'machine wrong identity, scope, audience, issuer or expiry refused' );
+}
+check( $machineSend( $machineToken, $call, [ 'Mcp-Session-Id' => 'not-allowed' ] )->getStatusCode() !== 200 &&
+	$machineSend( $machineToken, $call, [], 'GET' )->getStatusCode() !== 200 &&
+	$send( $machineToken, $call )->getStatusCode() === 401 &&
+	$portalSend( $machineToken, $call )->getStatusCode() === 401 &&
+	$portalCalls === $before, 'machine session, method and absent independent configuration fail closed' );
+check( $machineSend( $portalToken, $call )->getStatusCode() === 200 && $portalCalls === $before,
+	'human portal remains minimal with machine enabled' );
+check( $machineSend( $sign(), $call )->getStatusCode() === 200 && $portalCalls === $before + 1,
+	'primary client remains unchanged with machine enabled' );
+foreach ( [ [ $machineClient, '' ], [ '', $machineHash ], [ $config->client, $machineHash ],
+	[ 'separate-portal', $machineHash ], [ $machineClient, $config->subjectSha256 ], [ $machineClient, 'invalid' ] ] as $pair ) {
+	try {
+		new Config( $config->issuer, $config->subjectSha256, $config->client,
+			releaseDiagnosticClient: 'separate-portal', machineDiagnosticClient: $pair[0],
+			machineDiagnosticSubjectSha256: $pair[1] );
+		check( false, 'unsafe machine identity configuration accepted' );
+	} catch ( RuntimeException $e ) {
+		check( $e->getMessage() === 'Invalid machine diagnostic identity', 'unsafe machine identity rejected' );
+	}
+}
+
 $oversize = new ServerRequest( 'POST', RESOURCE, [ 'Authorization' => 'Bearer ' . $sign() ], str_repeat( 'x', MAX_BODY + 1 ) );
 check( serve( $oversize, $config, $validator, $status )->getStatusCode() === 413, 'request size cap' );
 check( handleWebRequest( [], __DIR__ . '/not-configured' )->getStatusCode() === 503, 'missing private config fails closed' );

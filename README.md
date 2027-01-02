@@ -450,3 +450,26 @@ The independent read-only reader and its socket are unchanged. Reload
 remains in the historical tool; no new OAuth scope is introduced. Source
 validation is not commissioning: the separate local grant, dependency
 review, syntax verifiers and production acceptance are required.
+
+
+### Optional independent machine release diagnostic (disabled by default)
+
+The `machine_diagnostic_client_id` and `machine_diagnostic_subject_sha256`
+settings are an all-or-nothing, separately reviewed identity pin. Both empty
+keeps the existing behavior. The machine client and subject must differ from
+the ordinary client and human subject; the client also differs from the
+existing release diagnostic browser client. The existing issuer/audience/JWT
+validator is unchanged. The machine identity is admitted only on the exact
+stateless installation-status RPC, with the single diagnostics-read scope.
+It receives only the minimal release/worker identity projection; it cannot
+list or invoke other tools, authorize publication, sign, or deploy. Existing
+human and browser diagnostic identities are unchanged. No token, client
+registration, credential, service, or new permission is provisioned here.
+
+This is an endpoint boundary only: it is not an independent deployment
+receipt, anti-replay journal, machine authorization or evidence of actual
+provisioning. A separate operator must validate the authentic service
+identity, grant only the reviewed diagnostic permission, protect credentials,
+and bind the resulting observation to the exact activation, fresh worker
+identity and independent durable reconciliation. Do not remove any existing
+human confirmation before the complete deployment acceptance is proven.
