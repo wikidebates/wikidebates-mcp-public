@@ -42,6 +42,11 @@
 					"name": "Validate source and synthetic tests",
 					"shell": "bash",
 					"run": "set -euo pipefail\nphp -r 'if (PHP_MAJOR_VERSION !== 8 || PHP_MINOR_VERSION !== 4) exit(1);'\nfor file in *.php; do php -l \"$file\"; done\ncomposer install --no-dev --no-interaction --no-scripts --no-plugins --prefer-dist\ncomposer audit --locked --no-dev --no-interaction\nfor test in test.php test-github-repository.php test-auth0-management-probe.php test-wikidebia.php; do\n\tphp \"$test\"\n\tphp -d \"open_basedir=$PWD:/dev/null\" -d disable_functions=proc_open,exec,shell_exec,system,passthru \"$test\"\ndone\npython3 -B test-maintenance-jobs.py\npython3 -B test-installation-profile.py\npython3 -B test-wikidebia-worker.py\npython3 -B test-collect-reports.py"
+				},
+				{
+					"name": "Validate isolated social publication suites",
+					"shell": "bash",
+					"run": "set -euo pipefail\numask 077\npython3 -m venv \"$RUNNER_TEMP/social-review-venv\"\npy=\"$RUNNER_TEMP/social-review-venv/bin/python\"\n\"$py\" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --require-hashes --only-binary=:all: --no-deps --no-cache-dir -r requirements-social-review.txt\n\"$py\" -m pip --isolated check\nfor test in test-social-publication.py test-social-x-oauth.py test-social-gateway.py test-social-worker.py test-social-review.py test-social-review-oidc.py; do\n  \"$py\" -B \"$test\"\ndone"
 				}
 			]
 		}

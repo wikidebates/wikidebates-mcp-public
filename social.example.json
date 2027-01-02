@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "account": "example",
+  "x_user_id": "123456789",
+  "enabled": false,
+  "monthly_cap_microusd": 0,
+  "reserve_per_attempt_microusd": 210000
+}

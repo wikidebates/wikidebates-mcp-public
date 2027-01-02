@@ -358,6 +358,66 @@ check( $portalSend( $sign( [ 'client_id' => 'separate-portal', 'scope' => 'other
 check( $portalSend( $sign(), $call )->getStatusCode() === 200 && $portalCalls === $before + 1,
 	'primary client remains unchanged with separate portal enabled' );
 
+
+$machineSubject = 'fixture-machine@clients';
+$machineClient = 'separate-machine';
+$machineHash = hash( 'sha256', $machineSubject );
+$machineConfig = new Config( $config->issuer, $config->subjectSha256, $config->client,
+	wikidebiaEnabled: true, releaseDiagnosticClient: 'separate-portal',
+	machineDiagnosticClient: $machineClient, machineDiagnosticSubjectSha256: $machineHash );
+$machineValidator = buildValidator( $machineConfig, new ArrayAdapter(), new Psr18Client( $mock ) );
+$machineSend = static function ( string $token, array $rpc, array $extra = [], string $method = 'POST' )
+	use ( $machineConfig, $machineValidator, $portalStatus ) {
+	return serve( new ServerRequest( $method, RESOURCE, array_replace( [
+		'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+		'Authorization' => 'Bearer ' . $token, 'MCP-Protocol-Version' => '2025-11-25'
+	], $extra ), json_encode( $rpc, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES ) ), $machineConfig,
+		$machineValidator, $portalStatus, wikidebiaDirectory: __DIR__ . '/not-provisioned-wdia' );
+};
+$machineClaims = [ 'client_id' => $machineClient, 'sub' => $machineSubject ];
+$machineToken = $sign( $machineClaims );
+$before = $portalCalls;
+$machineResponse = $machineSend( $machineToken, $call );
+check( $machineResponse->getStatusCode() === 200 &&
+	json_decode( (string)$machineResponse->getBody(), true, flags: JSON_THROW_ON_ERROR )['result']['structuredContent'] === [
+		'read_only' => true, 'authorization' => [ 'diagnostics_read_granted' => true ], 'release' => [],
+	] && $portalCalls === $before, 'machine receives only minimal release diagnostic' );
+foreach ( [ $init, $message( 'tools/list' ), $bad, $message( 'tools/call', [
+	'name' => 'wikidebates_execute', 'arguments' => [ 'task' => 'versions' ],
+] ), $message( 'tools/call', [ 'name' => 'wikidebates_social_cancel', 'arguments' => [ 'id' => str_repeat( 'a', 32 ) ] ] ),
+	[ $call, $call ] ] as $deniedRpc ) {
+	check( $machineSend( $machineToken, $deniedRpc )->getStatusCode() !== 200, 'machine cannot invoke other RPC' );
+}
+foreach ( [ [ 'sub' => 'auth0|test-user' ], [ 'client_id' => $config->client ],
+	[ 'client_id' => 'separate-portal' ], [ 'sub' => 'different-machine@clients' ],
+	[ 'scope' => 'other' ], [ 'scope' => SCOPE . ' openid' ],
+	[ 'scope' => SCOPE . ' wikidebates:terminal:operate' ],
+	[ 'scope' => SCOPE . ' wikidebates:social:manage' ], [ 'aud' => 'https://other.invalid/' ],
+	[ 'exp' => time() - 300 ], [ 'iss' => 'https://wrong.auth0.com/' ] ] as $override ) {
+	check( $machineSend( $sign( array_replace( $machineClaims, $override ) ), $call )->getStatusCode() === 401,
+		'machine wrong identity, scope, audience, issuer or expiry refused' );
+}
+check( $machineSend( $machineToken, $call, [ 'Mcp-Session-Id' => 'not-allowed' ] )->getStatusCode() !== 200 &&
+	$machineSend( $machineToken, $call, [], 'GET' )->getStatusCode() !== 200 &&
+	$send( $machineToken, $call )->getStatusCode() === 401 &&
+	$portalSend( $machineToken, $call )->getStatusCode() === 401 &&
+	$portalCalls === $before, 'machine session, method and absent independent configuration fail closed' );
+check( $machineSend( $portalToken, $call )->getStatusCode() === 200 && $portalCalls === $before,
+	'human portal remains minimal with machine enabled' );
+check( $machineSend( $sign(), $call )->getStatusCode() === 200 && $portalCalls === $before + 1,
+	'primary client remains unchanged with machine enabled' );
+foreach ( [ [ $machineClient, '' ], [ '', $machineHash ], [ $config->client, $machineHash ],
+	[ 'separate-portal', $machineHash ], [ $machineClient, $config->subjectSha256 ], [ $machineClient, 'invalid' ] ] as $pair ) {
+	try {
+		new Config( $config->issuer, $config->subjectSha256, $config->client,
+			releaseDiagnosticClient: 'separate-portal', machineDiagnosticClient: $pair[0],
+			machineDiagnosticSubjectSha256: $pair[1] );
+		check( false, 'unsafe machine identity configuration accepted' );
+	} catch ( RuntimeException $e ) {
+		check( $e->getMessage() === 'Invalid machine diagnostic identity', 'unsafe machine identity rejected' );
+	}
+}
+
 $oversize = new ServerRequest( 'POST', RESOURCE, [ 'Authorization' => 'Bearer ' . $sign() ], str_repeat( 'x', MAX_BODY + 1 ) );
 check( serve( $oversize, $config, $validator, $status )->getStatusCode() === 413, 'request size cap' );
 check( handleWebRequest( [], __DIR__ . '/not-configured' )->getStatusCode() === 503, 'missing private config fails closed' );
@@ -1929,6 +1989,167 @@ function checkWikidebiaIntegration( Config $config, $validator, Closure $sign, C
 
 checkWikidebiaIntegration( $config, $validator, $sign, $status, $message );
 
+/** The social gateway uses independent scopes and does not expose approval or publication. */
+function checkSocialIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	check( socialSocketDirectory() === '' && !socialSocketReady( InstallationProfile::PRIVATE_ROOT . '/social-v1' ),
+		'Social real transport refuses the legacy same-owner socket without split profile' );
+	$dirMeta = [ 'mode' => 0040750, 'uid' => 0, 'gid' => 1234 ];
+	$sockMeta = [ 'mode' => 0140660, 'uid' => 1235, 'gid' => 1234, 'nlink' => 1 ];
+	check( socialSocketMetadataMatches( $dirMeta, $sockMeta, 1235, 1234 ), 'Separated social socket metadata accepted' );
+	foreach ( [ [ 'mode' => 0140666 ], [ 'uid' => 1236 ], [ 'gid' => 1236 ], [ 'nlink' => 2 ] ] as $change ) {
+		check( !socialSocketMetadataMatches( $dirMeta, array_replace( $sockMeta, $change ), 1235, 1234 ), 'Unsafe social socket metadata rejected' );
+	}
+	check( !socialSocketMetadataMatches( array_replace( $dirMeta, [ 'uid' => 1236 ] ), $sockMeta, 1235, 1234 ), 'Writable non-root socket parent rejected' );
+	check( socialRootSocketIdentity( $dirMeta, $sockMeta, 1201, 1202 ) === [
+		'directory' => SOCIAL_ROOT_SOCKET_DIRECTORY, 'gateway' => 1235, 'group' => 1234,
+	], 'Fixed root socket derives separated identity from trusted metadata' );
+	foreach ( [
+		[ array_replace( $dirMeta, [ 'uid' => 1201 ] ), $sockMeta, 1201, 1202 ],
+		[ array_replace( $dirMeta, [ 'mode' => 0040770 ] ), $sockMeta, 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'mode' => 0120777 ] ), 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'gid' => 4321 ] ), 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'nlink' => 2 ] ), 1201, 1202 ],
+		[ $dirMeta, array_replace( $sockMeta, [ 'uid' => 0 ] ), 1201, 1202 ],
+		[ $dirMeta, $sockMeta, 1235, 1202 ],
+		[ $dirMeta, $sockMeta, 1201, 1235 ],
+		[ $dirMeta, $sockMeta, 1201, 1201 ],
+	] as [ $dir, $socket, $runtime, $delivery ] ) {
+		check( socialRootSocketIdentity( $dir, $socket, $runtime, $delivery ) === null,
+			'Fixed root socket rejects unsafe or shared identity' );
+	}
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, socialEnabled: true );
+	$calls = [];
+	$exchange = static function ( string $directory, array $request ) use ( &$calls, $enabled ): array {
+		check( $directory === socialSocketDirectory() && $request['owner'] === jobOwner( $enabled ), 'Social gateway binds trusted owner and fixed directory' );
+		$calls[] = $request['operation'];
+		if ( $request['operation'] === 'discover' ) {
+			return [ 'status' => 'ok', 'platform' => 'x', 'account' => 'example', 'publication_enabled' => false, 'approval' => 'independent_local' ];
+		}
+		if ( $request['operation'] === 'request_review' ) {
+			$id = $request['parameters']->id;
+			return [ 'status' => 'ok', 'review' => [
+				'id' => $id, 'approval_digest' => str_repeat( 'd', 64 ),
+				'count' => count( $request['parameters']->ids ), 'created_at' => 1800000000,
+				'expires_at' => 1800001800, 'approved_at' => null,
+				'review_url' => 'https://review.example.org/review/' . $id,
+			] ];
+		}
+		return [ 'status' => 'invalid_request', 'secret' => 'not for client' ];
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $path = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $path, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, socialClientExchange: $exchange );
+	};
+	$list = $message( 'tools/list' );
+	$normal = $sign();
+	$read = $sign( [ 'scope' => SCOPE . ' ' . SOCIAL_READ ] );
+	$manage = $sign( [ 'scope' => SCOPE . ' ' . SOCIAL_MANAGE ] );
+	check( !str_contains( (string)$send( $config, $read, $list )->getBody(), 'wikidebates_social_discover' ),
+		'Social capability disabled by default' );
+	$wire = json_decode( (string)$send( $enabled, $normal, $list )->getBody(), true, flags: JSON_THROW_ON_ERROR );
+	$tools = array_column( $wire['result']['tools'], null, 'name' );
+	foreach ( SOCIAL_TOOLS as $name => $scope ) {
+		$schemes = [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, $scope ] ] ];
+		check( $tools[$name]['securitySchemes'] === $schemes && $tools[$name]['_meta']['securitySchemes'] === $schemes,
+			'Social distinct OAuth descriptor ' . $name );
+	}
+	check( !isset( $tools['wikidebates_social_approve'] ) && !isset( $tools['wikidebates_social_publish'] ),
+		'No remote approval or publish operation' );
+	$metadata = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $metadata['scopes_supported'] === [ SCOPE, SOCIAL_READ, SOCIAL_MANAGE ], 'Social independent scopes advertised' );
+	$discover = $message( 'tools/call', [ 'name' => 'wikidebates_social_discover', 'arguments' => new \stdClass() ] );
+	check( $send( $enabled, $normal, $discover )->getStatusCode() === 403, 'Diagnostic scope cannot read social gateway' );
+	check( $send( $enabled, $manage, $discover )->getStatusCode() === 403, 'Manage alone cannot read social gateway' );
+	$reply = $send( $enabled, $read, $discover );
+	check( $reply->getStatusCode() === 200 && str_contains( (string)$reply->getBody(), 'independent_local' ), 'Social discovery with read scope' );
+	$draft = $message( 'tools/call', [ 'name' => 'wikidebates_social_draft', 'arguments' => [
+		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'body' => 'Synthetic draft',
+		'due_at' => 1800000000,
+	] ] );
+	check( $send( $enabled, $read, $draft )->getStatusCode() === 403, 'Social read cannot draft' );
+	$reply = $send( $enabled, $manage, $draft );
+	check( $reply->getStatusCode() === 200 && !str_contains( (string)$reply->getBody(), 'not for client' ),
+		'Social gateway rejects extra provider fields' );
+	check( $calls === [ 'discover', 'draft' ], 'Only authorized scoped calls reach the local bridge' );
+	$reviewParams = [ 'id' => str_repeat( 'c', 32 ), 'ids' => [ str_repeat( 'a', 32 ) ] ];
+	$reviewCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_request_review',
+		'arguments' => $reviewParams ] );
+	check( $send( $enabled, $read, $reviewCall )->getStatusCode() === 403, 'Social read cannot request owner review' );
+	$reply = $send( $enabled, $manage, $reviewCall );
+	$body = json_decode( (string)$reply->getBody(), true );
+	$reviewResult = $body['result']['structuredContent'] ?? [];
+	check( $reply->getStatusCode() === 200 && ( $reviewResult['review']['review_url'] ?? '' ) ===
+		'https://review.example.org/review/' . $reviewParams['id'] &&
+		$reviewResult['review']['approved_at'] === null, 'Social review tool returns only pending independent review link' );
+	$duplicate = $message( 'tools/call', [ 'name' => 'wikidebates_social_request_review',
+		'arguments' => [ 'id' => $reviewParams['id'], 'ids' => [ str_repeat( 'a', 32 ), str_repeat( 'a', 32 ) ] ] ] );
+	$send( $enabled, $manage, $duplicate );
+	check( $calls === [ 'discover', 'draft', 'request_review' ], 'Social review rejects duplicate IDs before gateway' );
+	$validReview = $reviewResult['review'];
+	foreach ( [
+		array_replace( $validReview, [ 'review_url' => 'http://review.example.org/review/' . $reviewParams['id'] ] ),
+		array_replace( $validReview, [ 'review_url' => 'https://review.example.org/review/' . str_repeat( 'f', 32 ) ] ),
+		array_replace( $validReview, [ 'review_url' => 'https://review.example.org/review/' . $reviewParams['id'] . '?token=secret' ] ),
+		array_replace( $validReview, [ 'expires_at' => 1800001801 ] ),
+		array_replace( $validReview, [ 'secret' => 'never emit' ] ),
+	] as $invalidReview ) {
+		check( socialProject( [ 'status' => 'ok', 'review' => $invalidReview ], 'request_review', $reviewParams ) ===
+			[ 'status' => 'unavailable' ], 'Social review rejects malformed link or private fields' );
+	}
+	$receipt = [
+		'id' => str_repeat( 'a', 32 ), 'platform' => 'x', 'account' => 'example', 'identity' => '100',
+		'body' => 'Synthetic draft', 'due_at' => 1800000000, 'digest' => str_repeat( 'b', 64 ),
+		'state' => 'published', 'created_at' => 1799999000, 'approved_at' => 1799999100,
+		'attempt_at' => 1800000000, 'reserved_microusd' => 210000, 'remote_id' => '123',
+		'reason' => 'operator_confirmed_published',
+	];
+	$params = [ 'id' => $receipt['id'] ];
+	check( socialProject( [ 'status' => 'ok', 'item' => $receipt ], 'status', $params )['item'] === $receipt,
+		'Social status projects reconciled published receipt' );
+	$absent = array_replace( $receipt, [ 'state' => 'failed', 'remote_id' => null, 'reason' => 'operator_confirmed_absence' ] );
+	check( socialProject( [ 'status' => 'ok', 'item' => $absent ], 'status', $params )['item'] === $absent,
+		'Social status projects reconciled absent receipt' );
+	foreach ( [ array_replace( $receipt, [ 'state' => 'failed' ] ),
+		array_replace( $absent, [ 'remote_id' => '123' ] ),
+		array_replace( $receipt, [ 'reason' => 'unexpected private provider response' ] ) ] as $invalid ) {
+		check( socialProject( [ 'status' => 'ok', 'item' => $invalid ], 'status', $params ) === [ 'status' => 'unavailable' ],
+			'Social status refuses inconsistent or unrecognized reconciliation' );
+	}
+	// The image tools have the same least-privilege scope boundary.
+	$uploadParams = [ 'id' => str_repeat( 'e', 32 ), 'size' => 80, 'sha256' => str_repeat( 'a', 64 ) ];
+	$uploadCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_image_begin', 'arguments' => $uploadParams ] );
+	check( $send( $enabled, $read, $uploadCall )->getStatusCode() === 403, 'Social read cannot upload image' );
+	check( $send( $enabled, $normal, $uploadCall )->getStatusCode() === 403, 'Diagnostic scope cannot upload image' );
+	$appendCall = $message( 'tools/call', [ 'name' => 'wikidebates_social_image_append', 'arguments' =>
+		[ 'id' => $uploadParams['id'], 'offset' => 0, 'chunk_b64' => 'not/base64!' ] ] );
+	$before = count( $calls );
+	$send( $enabled, $manage, $appendCall );
+	check( count( $calls ) === $before, 'Invalid image chunk not sent to gateway' );
+	$send( $enabled, $manage, $uploadCall );
+	check( end( $calls ) === 'image_begin', 'Scoped manage can stage image only' );
+	$stage = [ 'id' => $uploadParams['id'], 'size' => 80, 'sha256' => $uploadParams['sha256'],
+		'received' => 0, 'sealed' => false, 'expires_at' => 1800000000 ];
+	check( socialProject( [ 'status' => 'ok', 'stage' => $stage ], 'image_begin', $uploadParams )['stage'] === $stage,
+		'Image receipt includes only typed manifest and progress' );
+	check( socialProject( [ 'status' => 'ok', 'stage' => $stage + [ 'payload' => 'private' ] ],
+		'image_begin', $uploadParams ) === [ 'status' => 'unavailable' ], 'Image receipt refuses bytes or extra fields' );
+	$image = [ 'upload_id' => $uploadParams['id'], 'sha256' => $uploadParams['sha256'], 'size' => 80,
+		'width' => 2, 'height' => 2, 'mime' => 'image/png', 'alt' => 'Synthetic', 'reserve' => 250000, 'ai' => true ];
+	check( socialItem( $receipt + [ 'image' => $image ] ) !== null, 'Typed immutable image manifest allowed in receipt' );
+	check( socialItem( $receipt + [ 'image' => $image + [ 'payload' => 'private' ] ] ) === null,
+		'Image publication receipt refuses raw content' );
+	check( socialItem( $receipt + [ 'image' => array_replace( $image, [ 'mime' => 'text/html' ] ) ] ) === null,
+		'Image receipt declines unexpected media type' );
+
+}
+checkSocialIntegration( $config, $validator, $sign, $status, $message );
+
+
 
 function checkAdministrationIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
 	$path = '/run/example-admin/broker.sock';
@@ -2334,11 +2555,11 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 		terminalClientSocket: $path, serviceManagementEnabled: true );
 	$rootToken = $sign( [ 'scope' => SCOPE . ' ' . SERVICE_SCOPE ] );
 	$tools = array_column( json_decode( (string)$send( $privileged, $read, $list )->getBody(), true )['result']['tools'], null, 'name' );
-	check( count( $tools ) === 9 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
+	check( count( $tools ) === 11 && $tools[SERVICE_MANAGE]['securitySchemes'] === [
 		[ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ]
 	], 'service management is a separate opt-in scope and tool' );
 	$meta = json_decode( (string)$send( $privileged, null, [], METADATA_PATH, 'GET' )->getBody(), true );
-	check( $meta['scopes_supported'] === [ SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
 		'privileged scope published only with explicit enablement' );
 	$calls = [];
 	$serviceArgs = [ 'action' => 'reload', 'request_id' => $id, 'unit' => 'php8.4-fpm.service' ];
@@ -2363,8 +2584,193 @@ function checkTerminalIntegration( Config $config, $validator, Closure $sign, Cl
 	$send( $privileged, $rootToken, $bad );
 	check( $calls === [], 'arbitrary unit refused before exchange' );
 
+	check( !isset( $disabled[HOST_INSPECT] ) && !isset( $disabled[HOST_MANAGE] ) &&
+		$tools[HOST_INSPECT]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ] &&
+		$tools[HOST_MANAGE]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, SERVICE_SCOPE ] ] ],
+		'host maintenance uses only existing administrative scopes' );
+	$hostRead = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$hostReadCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'service', 'target' => 'php8.4-fpm.service' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'active' => 'active', 'reloadable' => true, 'daemon_reload_needed' => false
+	] ];
+	check( $send( $privileged, $token, $hostReadCall )->getStatusCode() === 403 && $calls === [],
+		'terminal scope cannot inspect root catalogue' );
+	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1] === [ 'schema' => 1, 'operation' => 'host.inspect', 'token' => $hostRead,
+			'action' => 'service', 'target' => 'php8.4-fpm.service' ], 'bounded host read' );
+	$calls = [];
+	$fixture['result']['secret'] = 'fixture';
+	check( json_decode( (string)$send( $privileged, $hostRead, $hostReadCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'host rejects extra unprojected data' );
+	$calls = [];
+	$syntaxCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'syntax', 'target' => 'php8.4-fpm.service' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [ 'syntax' => 'valid' ] ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1]['action'] === 'syntax', 'existing read scope, fixed FPM syntax result' );
+	$calls = [];
+	$fixture['result']['raw'] = 'fixture';
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'syntax output must never include raw diagnostics' );
+	$calls = [];
+	$fixture = [ 'schema' => 1, 'status' => 'rejected' ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $syntaxCall )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN &&
+		count( $calls ) === 1, 'dependency drift rejection is not a successful syntax check' );
+	$calls = [];
+	$fingerprintCall = $message( 'tools/call', [ 'name' => HOST_INSPECT,
+		'arguments' => [ 'action' => 'fingerprints', 'target' => 'terminal-runtime' ] ] );
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'terminal_broker.py' => str_repeat( 'a', 64 ), 'host_maintenance.py' => str_repeat( 'b', 64 )
+	] ];
+	check( json_decode( (string)$send( $privileged, $hostRead, $fingerprintCall )->getBody(), true )['result']['structuredContent'] === $fixture &&
+		$calls[0][1]['action'] === 'fingerprints', 'only fixed runtime fingerprints returned' );
+	$calls = [];
+	$hostArgs = [ 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'request_id' => $id ];
+	$hostCall = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $hostArgs ] );
+	check( $send( $privileged, $hostRead, $hostCall )->getStatusCode() === 403 && $calls === [],
+		'admin read cannot operate host catalogue' );
+	check( json_decode( (string)$send( $privileged, $rootToken, $hostCall )->getBody(), true )['result']['structuredContent'] ===
+		[ 'schema' => 1, 'status' => 'not_confirmed' ] && $calls === [], 'legacy client refuses host mutation' );
+	$hostModern = static function ( array $args, array $response = [] ) use ( $privileged, $validator, $status, $exchange, $rootToken, $message ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'Mcp-Method' => 'tools/call', 'Mcp-Name' => HOST_MANAGE, 'Mcp-Protocol-Version' => '2026-07-28', 'Authorization' => 'Bearer ' . $rootToken ];
+		$wire = $message( 'tools/call', [ 'name' => HOST_MANAGE, 'arguments' => $args,
+			'_meta' => [ 'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+				'io.modelcontextprotocol/clientCapabilities' => (object)[ 'elicitation' => (object)[ 'form' => (object)[] ] ] ],
+		] + ( $response === [] ? [] : [ 'inputResponses' => [ 'confirm' => $response ] ] ) );
+		return json_decode( (string)serve( new ServerRequest( 'POST', RESOURCE, $headers,
+			json_encode( $wire, JSON_THROW_ON_ERROR ) ), $privileged, $validator, $status,
+			terminalClientExchange: $exchange )->getBody(), true, flags: JSON_THROW_ON_ERROR )['result'] ?? [];
+	};
+	foreach ( [ [ 'action' => 'reload', 'target' => 'php8.4-fpm.service' ],
+		[ 'action' => 'restart', 'target' => 'wikidebates-mobile-owner-portal.service' ] ] as $refused ) {
+		$result = $hostModern( $refused + [ 'request_id' => $id ], [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] );
+		check( $calls === [] && ( ( $result['structuredContent'] ?? TERMINAL_UNKNOWN ) === TERMINAL_UNKNOWN ),
+			'no duplicate reload or privileged portal restart in host catalogue' );
+	}
+	check( ( $hostModern( $hostArgs )['resultType'] ?? null ) === 'input_required' && $calls === [],
+		'first native form never sends host IPC' );
+	foreach ( [ [ 'action' => 'decline' ], [ 'action' => 'cancel' ],
+		[ 'action' => 'accept', 'content' => [ 'confirm' => false ] ] ] as $answer ) {
+		check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === [ 'schema' => 1, 'status' => 'not_confirmed' ] &&
+			$calls === [], 'host refusal never sends IPC' );
+	}
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'result' => [
+		'id' => $id, 'action' => 'restart', 'target' => 'php8.4-fpm.service', 'value' => null,
+		'state' => 'succeeded', 'created' => 100, 'updated' => 101
+	] ];
+	check( ( $hostModern( $hostArgs, [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ] )['structuredContent'] ?? [] ) === $fixture &&
+		count( $calls ) === 1 && $calls[0][1]['operation'] === 'host.manage', 'native confirmed host fixture' );
+	$calls = [];
+	$fixture['result']['state'] = 'uncertain';
+	$answer = [ 'action' => 'accept', 'content' => [ 'confirm' => true ] ];
+	check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === $fixture &&
+		count( $calls ) === 1, 'timeout or unverified rollback remains uncertain' );
+	$calls = [];
+	$fixture['result']['preimage'] = [ 'old_value' => 60, 'prior_backup' => 45 ];
+	check( ( $hostModern( $hostArgs, $answer )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+		count( $calls ) === 1, 'root recovery metadata never crosses public projection' );
+	$calls = [];
+	check( hostValue( 'set', 'apache-timeout', 300 ), 'existing Apache timeout accepted without a change' );
+	check( ( $hostModern( [ 'action' => 'set', 'target' => 'apache-timeout', 'request_id' => $id, 'value' => 301 ] )['structuredContent'] ?? [] ) === TERMINAL_UNKNOWN &&
+		$calls === [], 'out-of-range host parameter rejected' );
+
 }
 
 checkTerminalIntegration( $config, $validator, $sign, $status, $message );
 
 echo "MCP_SERVICE_TEST=PASS\n";
+
+function checkHostReadIntegration( Config $config, $validator, Closure $sign, Closure $status, Closure $message ): void {
+	$enabled = new Config( $config->issuer, $config->subjectSha256, $config->client, hostReadSocket: HOST_READ_SOCKET );
+	$parsed = Config::fromArray( [ 'enabled' => true, 'issuer' => $config->issuer,
+		'allowed_subject_sha256' => $config->subjectSha256, 'allowed_client_id' => $config->client,
+		'host_read_socket' => HOST_READ_SOCKET ] );
+	check( $parsed !== null && $parsed->hostReadSocket === HOST_READ_SOCKET, 'host config selects only independent reader' );
+	$path = '/etc/apache2/apache2.conf';
+	$calls = [];
+	$fixture = [ 'schema' => 1, 'status' => 'observed', 'action' => 'stat', 'path' => $path,
+		'output_is_untrusted' => true, 'result' => [ 'type' => 'file', 'uid' => 0, 'gid' => 0,
+			'mode' => '0644', 'size' => 32, 'mtime_ns' => 100 ] ];
+	$exchange = static function ( string $socket, array $request ) use ( &$calls, &$fixture ): array {
+		$calls[] = [ $socket, $request ];
+		return $fixture;
+	};
+	$send = static function ( Config $cfg, ?string $token, array $rpc, string $resource = '/mcp', string $method = 'POST' )
+		use ( $validator, $status, $exchange ) {
+		$headers = [ 'Accept' => 'application/json, text/event-stream', 'Content-Type' => 'application/json',
+			'MCP-Protocol-Version' => '2025-11-25' ];
+		if ( $token !== null ) { $headers['Authorization'] = 'Bearer ' . $token; }
+		return serve( new ServerRequest( $method, 'https://' . HOST . $resource, $headers,
+			$method === 'GET' ? '' : json_encode( $rpc, JSON_THROW_ON_ERROR ) ),
+			$cfg, $validator, $status, adminExchange: $exchange );
+	};
+	$admin = $sign( [ 'scope' => SCOPE . ' ' . ADMIN_READ_SCOPE ] );
+	$list = $message( 'tools/list' );
+	check( !str_contains( (string)$send( $config, $admin, $list )->getBody(), HOST_READ ), 'general host read is disabled by default' );
+	$tools = array_column( json_decode( (string)$send( $enabled, $admin, $list )->getBody(), true )['result']['tools'], null, 'name' );
+	check( $tools[HOST_READ]['securitySchemes'] === [ [ 'type' => 'oauth2', 'scopes' => [ SCOPE, ADMIN_READ_SCOPE ] ] ],
+		'general reader requires existing scopes only' );
+	$legacy = new Config( $config->issuer, $config->subjectSha256, $config->client,
+		terminalClientSocket: '/run/example-terminal/client.sock', serviceManagementEnabled: true );
+	$both = new Config( $config->issuer, $config->subjectSha256, $config->client,
+		terminalClientSocket: '/run/example-terminal/client.sock', serviceManagementEnabled: true,
+		hostReadSocket: HOST_READ_SOCKET );
+	$legacyNames = array_column( json_decode( (string)$send( $legacy, $admin, $list )->getBody(), true )['result']['tools'], 'name' );
+	$bothNames = array_column( json_decode( (string)$send( $both, $admin, $list )->getBody(), true )['result']['tools'], 'name' );
+	sort( $legacyNames );
+	sort( $bothNames );
+	$added = array_values( array_diff( $bothNames, $legacyNames ) );
+	check( $added === [ HOST_READ ] && array_diff( $legacyNames, $bothNames ) === [] &&
+		in_array( SERVICE_MANAGE, $legacyNames, true ), 'reader adds only one tool and preserves historical reload catalogue' );
+
+	check( in_array( HOST_INSPECT, $bothNames, true ) && in_array( HOST_MANAGE, $bothNames, true ) &&
+		!isset( $tools[HOST_INSPECT] ) && !isset( $tools[HOST_MANAGE] ),
+		'combined catalogue retains both maintenance tools; reader-only never enables them' );
+	$bothMeta = json_decode( (string)$send( $both, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $bothMeta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE, TERMINAL_SCOPE, SERVICE_SCOPE ],
+		'combined catalogue advertises the same existing scopes only' );
+	$meta = json_decode( (string)$send( $enabled, null, [], METADATA_PATH, 'GET' )->getBody(), true );
+	check( $meta['scopes_supported'] === [ SCOPE, ADMIN_READ_SCOPE ], 'general read scope advertised without service or terminal scope' );
+	$call = static fn ( array $args ): array => $message( 'tools/call', [ 'name' => HOST_READ, 'arguments' => $args ] );
+	$args = [ 'action' => 'stat', 'path' => $path ];
+	check( $send( $enabled, $sign(), $call( $args ) )->getStatusCode() === 403 && $calls === [],
+		'ordinary diagnostics cannot access privileged reader' );
+	$send( $enabled, $admin, $call( [ 'action' => 'stat', 'path' => '/etc/../shadow' ] ) );
+	$send( $enabled, $admin, $call( $args + [ 'command' => 'id' ] ) );
+	check( $calls === [], 'arbitrary commands, traversal rejected before local exchange' );
+	$result = json_decode( (string)$send( $enabled, $admin, $call( $args ) )->getBody(), true )['result']['structuredContent'];
+	check( $result === $fixture && $calls === [ [ HOST_READ_SOCKET, [ 'schema' => 1, 'operation' => 'host.read',
+		'token' => $admin, 'action' => 'stat', 'path' => $path, 'offset' => 0, 'limit' => 32, 'match' => '' ] ] ],
+		'general stat uses separate socket with original token' );
+	$fixture['result']['extra'] = 'unprojected';
+	check( json_decode( (string)$send( $enabled, $admin, $call( $args ) )->getBody(), true )['result']['structuredContent'] === TERMINAL_UNKNOWN,
+		'general reader rejects unexpected reply fields' );
+	$fixture['action'] = 'read';
+	$fixture['result'] = [ 'encoding' => 'base64', 'data' => base64_encode( 'hello' ), 'offset' => 0,
+		'next_offset' => 5, 'size' => 5, 'sha256' => hash( 'sha256', 'hello' ), 'complete' => true ];
+	check( hostReadProjection( $fixture, 'read', $path, 0, 5 ) === $fixture &&
+		hostReadProjection( $fixture, 'read', $path, 0, 4 ) === TERMINAL_UNKNOWN,
+		'general reader bounds returned byte pages and checks offsets' );
+	$fixture['action'] = 'count';
+	$fixture['result'] = [ 'matches' => 1, 'lines' => 2, 'sha256' => str_repeat( 'a', 64 ) ];
+	check( hostReadProjection( $fixture, 'count', $path, 0, 32 ) === $fixture,
+		'general reader accepts aggregate count' );
+	$fixture['result']['matches'] = 3;
+	check( hostReadProjection( $fixture, 'count', $path, 0, 32 ) === TERMINAL_UNKNOWN,
+		'general reader rejects impossible count' );
+	foreach ( [ '/tmp/reader.sock', '/run/example-admin/broker.sock' ] as $bad ) {
+		try {
+			new Config( $config->issuer, $config->subjectSha256, $config->client, hostReadSocket: $bad );
+			check( false, 'wrong reader socket refused' );
+		} catch ( RuntimeException ) { check( true, 'wrong reader socket refused' ); }
+	}
+	try {
+		new Config( $config->issuer, $config->subjectSha256, $config->client,
+			administrationReadSocket: HOST_READ_SOCKET, hostReadSocket: HOST_READ_SOCKET );
+		check( false, 'reader socket cannot alias another service' );
+	} catch ( RuntimeException ) { check( true, 'reader socket cannot alias another service' ); }
+}
+
+checkHostReadIntegration( $config, $validator, $sign, $status, $message );

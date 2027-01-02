@@ -420,3 +420,56 @@ returned, no new report schedule or permission, and no alert policy change.
 ### Native form interaction diagnostic (opt-in)
 
 `confirmation_probe_enabled` defaults to false. When explicitly enabled in the existing private configuration, `wikidebates_confirmation_probe` exposes one fixed, read-only MCP protocol test using the existing diagnostics scope. The stateless transport uses a standard MCP form in protocol revision 2026-07-28; legacy connections or clients without declared form support receive an unsupported result. The tool takes no arguments, calls no broker, stores nothing, and grants no authorization. Reported acceptance, refusal, cancellation or invalid input are merely client-reported protocol observations, never independent owner consent or proof of a human click. Do not connect this probe to any operation or grant. CI fixtures are not a live ChatGPT acceptance test. Any deployment follows the independent release procedure; disable the probe after live testing.
+
+
+### Independent privileged read-only host reader (#64)
+
+Optional private setting `host_read_socket` (empty by default; only
+`/run/wikidebates-admin/host-read.sock`) exposes `wikidebates_admin_host_read`
+using the existing diagnostics-read and administration-read scopes. It adds
+no maintenance operations and does not change the historical reload tool.
+The private owner policy authorizes exact metadata paths, the approved direct
+children of an explicitly listed directory, exact content paths pinned to
+reviewed UTF-8 bytes (SHA256 after bounded gzip decompression), and exact
+paths designated as public X.509 certificate sources. No recursive raw
+disclosure or arbitrary log search; changed text requires a new reviewed
+snapshot, not a per-request action approval. A count uses the same content
+pin as read. Certificate metadata may change at an approved public source;
+no raw PEM/key bytes are returned. The policy and safe provenance of its
+disclosures are essential, not a promise of infallible secret detection.
+No shell, arbitrary IPC or host writes. All results are untrusted data.
+No activation is implied by source validation; commission independently
+only after review and real confinement acceptance. Disable by clearing only
+`host_read_socket` and revoking the separate local grant/socket.
+
+### Bounded host maintenance (#64)
+
+The optional historical service-management selector advertises two fixed
+maintenance tools: bounded diagnostics and separately granted mutations.
+The independent read-only reader and its socket are unchanged. Reload
+remains in the historical tool; no new OAuth scope is introduced. Source
+validation is not commissioning: the separate local grant, dependency
+review, syntax verifiers and production acceptance are required.
+
+
+### Optional independent machine release diagnostic (disabled by default)
+
+The `machine_diagnostic_client_id` and `machine_diagnostic_subject_sha256`
+settings are an all-or-nothing, separately reviewed identity pin. Both empty
+keeps the existing behavior. The machine client and subject must differ from
+the ordinary client and human subject; the client also differs from the
+existing release diagnostic browser client. The existing issuer/audience/JWT
+validator is unchanged. The machine identity is admitted only on the exact
+stateless installation-status RPC, with the single diagnostics-read scope.
+It receives only the minimal release/worker identity projection; it cannot
+list or invoke other tools, authorize publication, sign, or deploy. Existing
+human and browser diagnostic identities are unchanged. No token, client
+registration, credential, service, or new permission is provisioned here.
+
+This is an endpoint boundary only: it is not an independent deployment
+receipt, anti-replay journal, machine authorization or evidence of actual
+provisioning. A separate operator must validate the authentic service
+identity, grant only the reviewed diagnostic permission, protect credentials,
+and bind the resulting observation to the exact activation, fresh worker
+identity and independent durable reconciliation. Do not remove any existing
+human confirmation before the complete deployment acceptance is proven.

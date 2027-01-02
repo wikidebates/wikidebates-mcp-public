@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "enabled": false,
+  "origin": "https://review.example.org",
+  "subject_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "csrf_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "timezone": "Europe/Paris"
+}
