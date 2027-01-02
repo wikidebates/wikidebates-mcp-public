@@ -83,7 +83,9 @@ final readonly class Config {
 		public bool $confirmationProbeEnabled = false,
 		public string $rootTestSocket = '',
 		public string $hostReadSocket = '',
-		public bool $socialEnabled = false
+		public bool $socialEnabled = false,
+		public string $machineDiagnosticClient = '',
+		public string $machineDiagnosticSubjectSha256 = ''
 	) {
 		if ( !preg_match( '~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\z~D', $issuer ) ||
 			!preg_match( '/\A[a-f0-9]{64}\z/D', $subjectSha256 ) ||
@@ -94,6 +96,16 @@ final readonly class Config {
 		if ( $releaseDiagnosticClient !== '' && ( $releaseDiagnosticClient === $client ||
 			!preg_match( '/\A[A-Za-z0-9_-]{1,255}\z/D', $releaseDiagnosticClient ) ) ) {
 			throw new RuntimeException( 'Invalid release diagnostic client' );
+		}
+		// A service identity is optional, separate from both existing clients and
+		// the human subject. Incomplete or aliased configuration is invalid.
+		if ( ( $machineDiagnosticClient === '' ) !== ( $machineDiagnosticSubjectSha256 === '' ) ||
+			( $machineDiagnosticClient !== '' && (
+				!preg_match( '/\A[A-Za-z0-9_-]{1,255}\z/D', $machineDiagnosticClient ) ||
+				!preg_match( '/\A[a-f0-9]{64}\z/D', $machineDiagnosticSubjectSha256 ) ||
+				$machineDiagnosticClient === $client || $machineDiagnosticClient === $releaseDiagnosticClient ||
+				hash_equals( $subjectSha256, $machineDiagnosticSubjectSha256 ) ) ) ) {
+			throw new RuntimeException( 'Invalid machine diagnostic identity' );
 		}
 		if ( $administrationReadSocket !== '' && !administrationSocketPath( $administrationReadSocket ) ) {
 			throw new RuntimeException( 'Invalid private administration socket' );
@@ -161,7 +173,9 @@ final readonly class Config {
 			( $settings['confirmation_probe_enabled'] ?? false ) === true,
 			$settings['root_test_socket'] ?? '',
 			$settings['host_read_socket'] ?? '',
-			( $settings['social_enabled'] ?? false ) === true
+			( $settings['social_enabled'] ?? false ) === true,
+			$settings['machine_diagnostic_client_id'] ?? '',
+			$settings['machine_diagnostic_subject_sha256'] ?? ''
 		);
 	}
 }
@@ -512,7 +526,7 @@ final readonly class IdentityValidator implements AuthorizationTokenValidatorInt
 		$wire = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wikidebates_installation_status","arguments":{}}}';
 		$body = $request->getBody();
 		$allowed = false;
-		if ( $this->config->releaseDiagnosticClient !== '' &&
+		if ( ( $this->config->releaseDiagnosticClient !== '' || $this->config->machineDiagnosticClient !== '' ) &&
 			$request->getMethod() === 'POST' && $request->getUri()->getPath() === '/mcp' &&
 			$request->getHeaderLine( 'Content-Type' ) === 'application/json' &&
 			$request->getHeaderLine( 'Mcp-Session-Id' ) === '' &&
@@ -537,14 +551,21 @@ final readonly class IdentityValidator implements AuthorizationTokenValidatorInt
 				return $result;
 			}
 			$token = $result->getAccessToken();
-			if ( $token === null ||
-				!is_string( $token->getSubject() ) ||
-				!hash_equals( $this->config->subjectSha256, hash( 'sha256', $token->getSubject() ) ) ||
-				( $token->getClientId() !== $this->config->client &&
-					!( $this->releaseDiagnostic && $this->config->releaseDiagnosticClient !== '' &&
-						$token->getClientId() === $this->config->releaseDiagnosticClient && $token->hasScope( SCOPE ) &&
-						array_diff( $token->getScopes(), [ SCOPE, 'openid' ] ) === [] ) )
-			) {
+			if ( $token === null || !is_string( $token->getSubject() ) ) {
+				return AuthorizationResult::unauthorized( 'invalid_token', 'Principal not authorized.' );
+			}
+			$subject = hash( 'sha256', $token->getSubject() );
+			$client = $token->getClientId();
+			$human = hash_equals( $this->config->subjectSha256, $subject );
+			$primary = $human && $client === $this->config->client;
+			$portal = $this->releaseDiagnostic && $human && $this->config->releaseDiagnosticClient !== '' &&
+				$client === $this->config->releaseDiagnosticClient && $token->hasScope( SCOPE ) &&
+				array_diff( $token->getScopes(), [ SCOPE, 'openid' ] ) === [];
+			$machine = $this->releaseDiagnostic && $this->config->machineDiagnosticClient !== '' &&
+				$client === $this->config->machineDiagnosticClient &&
+				hash_equals( $this->config->machineDiagnosticSubjectSha256, $subject ) &&
+				$token->hasScope( SCOPE ) && array_diff( $token->getScopes(), [ SCOPE ] ) === [];
+			if ( !$primary && !$portal && !$machine ) {
 				return AuthorizationResult::unauthorized( 'invalid_token', 'Principal not authorized.' );
 			}
 			return $result;
@@ -1360,8 +1381,10 @@ function serve(
 		->setServerInfo( 'wikidebates-diagnostics', SERVER_VERSION )
 		->addTool(
 			handler: static fn ( RequestContext $context ): array =>
-				( $config->releaseDiagnosticClient !== '' &&
-					$context->getAccessToken()?->getClientId() === $config->releaseDiagnosticClient )
+				( ( $config->releaseDiagnosticClient !== '' &&
+					$context->getAccessToken()?->getClientId() === $config->releaseDiagnosticClient ) ||
+					( $config->machineDiagnosticClient !== '' &&
+						$context->getAccessToken()?->getClientId() === $config->machineDiagnosticClient ) )
 					? [ 'read_only' => true, 'authorization' => [ 'diagnostics_read_granted' => true ],
 						'release' => $config->wikidebiaEnabled ? wdiaReleaseDiagnostic( $wikidebiaDirectory ) : [] ]
 					: $diagnostics() + [ 'authorization' => oauthCapabilityStatus( $context, $config ) ] +
