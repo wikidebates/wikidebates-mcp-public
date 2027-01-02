@@ -38,10 +38,17 @@ def configuration(directory):
     # No cheap-post guess: reserve at least 0.21 USD for each X post attempt
     # (including the identity check at the documented reference prices).
     _integer(config["reserve_per_attempt_microusd"], "reservation", 210000, 10**9)
+    media_directory = directory
+    media_mode = os.environ.get("WIKIDEBATES_MEDIA_CREDENTIALS")
+    if media_mode is not None:
+        if media_mode != "web":
+            raise ValueError("unrecognized media credential mode")
+        from social_x_oauth import CREDENTIALS
+        media_directory = CREDENTIALS
     adapter = XAdapter(config["account"], config["x_user_id"],
                        lambda: OAuthStore(directory, OAuthConfig.load(directory)).token_for(config["x_user_id"]),
                        image_profile=(media | {"enabled": media["enabled"] and config["enabled"]}) if media else None,
-                       image_token_source=(lambda: OAuthStore(directory, OAuthConfig.load(directory, media=True)).token_for(config["x_user_id"])) if media else None)
+                       image_token_source=(lambda: OAuthStore(media_directory, OAuthConfig.load(media_directory, media=True)).token_for(config["x_user_id"])) if media else None)
     return config, adapter
 
 

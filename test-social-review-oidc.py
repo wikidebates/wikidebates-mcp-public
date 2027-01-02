@@ -301,5 +301,242 @@ class OidcTests(unittest.TestCase):
             self.assertNotIn(value.encode(), data)
 
 
+# Browser-enrollment regression tests share the same offline CI entrypoint.
+from social_x_oauth import Broker, authorization_url, callback_fields
+from social_x_oauth import Config, Store, SCOPES, OAuthBlocked
+
+BROWSER = "a"*64
+OTHER = "b"*64
+
+class Fixture:
+    def __init__(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name)
+        self.now = 1800000000
+        self.publication = {"version": 2, "owner": "a"*64, "account": "example",
+                           "x_user_id": "123", "enabled": False,
+                           "monthly_cap_microusd": 1000000, "reserve_per_attempt_microusd": 210000,
+                           "image": {"enabled": False, "reserve_microusd": 1000000,
+                                     "cost_reviewed_until": self.now+86400}}
+        self.profile = {"version": 3, "client_id": "synthetic-client", "client_secret": None,
+                        "redirect_uri": ORIGIN+"/x/callback", "expected_username": "example",
+                        "media_scope": "media"}
+        write_private_json(self.path/"x-oauth-media.local.json", self.profile)
+        self.requests = []
+        self.failure = False
+        self.uid = "123"
+        self.broker = Broker(self.path, lambda: self.publication, ORIGIN,
+                             clock=lambda: self.now, store_factory=self.make_store)
+
+    def make_store(self, path, config):
+        return Store(path, config, clock=lambda: self.now, exchange=self.exchange,
+                     identity=self.identity)
+
+    def exchange(self, config, form):
+        self.requests.append("exchange")
+        self.form = form
+        if self.failure:
+            raise OAuthBlocked("synthetic failure")
+        return {"token_type": "bearer", "access_token": "synthetic-access",
+                "refresh_token": "synthetic-refresh", "scope": " ".join(sorted(SCOPES|{"media"})),
+                "expires_in": 7200}
+
+    def identity(self, method, path, token):
+        assert (method, path) == ("GET", "/2/users/me")
+        self.requests.append("identity")
+        return {"data": {"id": self.uid, "username": "example"}}
+
+    def begin(self, browser=BROWSER):
+        result = self.broker.dispatch({"operation": "begin", "browser": browser})
+        url = authorization_url(result, ORIGIN)
+        return parse_qs(urlsplit(url).query)["state"][0]
+
+    def complete(self, state, browser=BROWSER, code="synthetic-code"):
+        return self.broker.dispatch({"operation": "complete", "browser": browser,
+                                     "state": state, "code": code})
+
+
+class BrokerTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.temp.cleanup)
+
+    def test_exact_identity_and_no_second_paid_attempt(self):
+        state = self.fx.begin()
+        self.assertEqual(self.fx.requests, [])
+        self.assertEqual(self.fx.complete(state), {"status": "authorized"})
+        self.assertEqual(self.fx.requests, ["exchange", "identity"])
+        self.assertEqual(self.fx.form["redirect_uri"], ORIGIN+"/x/callback")
+        self.assertEqual(self.fx.broker.dispatch({"operation": "begin", "browser": BROWSER}),
+                         {"status": "authorized"})
+        with self.assertRaises(ValueError):
+            self.fx.complete(state)
+        self.assertEqual(self.fx.requests, ["exchange", "identity"])
+        self.assertTrue((self.fx.path/"x-oauth-media.tokens.json").exists())
+        self.assertFalse((self.fx.path/"x-oauth.tokens.json").exists())
+        self.assertNotIn("synthetic-code", (self.fx.path/"web-enrollment.json").read_text())
+
+    def test_expired_wrong_state_wrong_browser_and_profile(self):
+        state = self.fx.begin()
+        for value, browser in ((secrets.token_urlsafe(32), BROWSER), (state, OTHER)):
+            with self.assertRaises(ValueError):
+                self.fx.complete(value, browser)
+        self.fx.publication["monthly_cap_microusd"] = 2000000
+        with self.assertRaises(ValueError):
+            self.fx.complete(state)
+        self.fx.publication["monthly_cap_microusd"] = 1000000
+        self.fx.now += 301
+        with self.assertRaises(ValueError):
+            self.fx.complete(state)
+        self.assertEqual(self.fx.requests, [])
+        self.assertNotEqual(self.fx.begin(), state)
+
+    def test_uncertain_attempt_cannot_retry(self):
+        state = self.fx.begin()
+        self.fx.failure = True
+        with self.assertRaises(OAuthBlocked):
+            self.fx.complete(state)
+        self.assertEqual(self.fx.requests, ["exchange"])
+        for task in (lambda: self.fx.begin(), lambda: self.fx.complete(state)):
+            with self.assertRaises(ValueError):
+                task()
+        self.assertEqual(self.fx.requests, ["exchange"])
+
+    def test_wrong_immutable_id_is_not_persisted(self):
+        state = self.fx.begin()
+        self.fx.uid = "999"
+        with self.assertRaises(OAuthBlocked):
+            self.fx.complete(state)
+        self.assertFalse((self.fx.path/"x-oauth-media.tokens.json").exists())
+        self.assertEqual(self.fx.requests, ["exchange", "identity"])
+
+    def test_declined_is_consumed_without_provider(self):
+        state = self.fx.begin()
+        self.assertEqual(self.fx.complete(state, code=None), {"status": "declined"})
+        self.assertEqual(self.fx.requests, [])
+        self.assertNotEqual(self.fx.begin(), state)
+        with self.assertRaises(ValueError):
+            self.fx.complete(state)
+
+    def test_publication_enabled_or_unreviewed_uri_denied(self):
+        self.fx.publication["enabled"] = True
+        with self.assertRaises(ValueError):
+            self.fx.begin()
+        self.fx.publication["enabled"] = False
+        self.fx.profile["redirect_uri"] = "https://wrong.example.org/x/callback"
+        write_private_json(self.fx.path/"x-oauth-media.local.json", self.fx.profile)
+        with self.assertRaises(ValueError):
+            self.fx.begin()
+        self.assertEqual(self.fx.requests, [])
+
+    def test_no_publication_operation_or_extra_fields(self):
+        with self.assertRaises(ValueError):
+            self.fx.broker.dispatch({"operation": "publish", "browser": BROWSER})
+        with self.assertRaises(ValueError):
+            self.fx.broker.dispatch({"operation": "begin", "browser": BROWSER, "url": "https://else"})
+        self.assertEqual(self.fx.requests, [])
+
+    def test_callback_query_duplicate_and_unknown(self):
+        state = secrets.token_urlsafe(32)
+        for q in (f"state={state}&state={state}&code=x", f"state={state}&code=x&extra=y",
+                  "state=invalid&code=x", f"state={state}&code="):
+            with self.assertRaises((ValueError, OAuthBlocked)):
+                callback_fields(q)
+
+    def test_callback_profile_versions(self):
+        self.assertTrue(Config(self.fx.profile, media=True).web)
+        cfg = self.fx.profile | {"version": 2}
+        with self.assertRaises(OAuthBlocked):
+            Config(cfg, media=True)
+        for uri in ("http://review.example.org/x/callback", "https://review.example.org/x/callback?x=1",
+                    "https://review.example.org:443/x/callback", "https://review.example.org/other"):
+            with self.assertRaises(OAuthBlocked):
+                Config(self.fx.profile | {"redirect_uri": uri}, media=True)
+
+
+class BrowserAPI:
+    def __init__(self, fx): self.fx = fx; self.calls = []
+    def available(self): return True
+    def request(self, data):
+        self.calls.append(data["operation"])
+        return self.fx.broker.dispatch(data)
+
+
+class PortalTests(unittest.TestCase):
+    # Reuse the signed-token fixture, not the existing test cases.
+    setUpClass = classmethod(OidcTests.setUpClass.__func__)
+    tearDown = OidcTests.tearDown
+    write_profiles = OidcTests.write_profiles
+    call = OidcTests.call
+    token = OidcTests.token
+    exchange = OidcTests.exchange
+    fetch_keys = OidcTests.fetch_keys
+    http = OidcTests.http
+    find_cookie = OidcTests.find_cookie
+    login = OidcTests.login
+    callback = OidcTests.callback
+    session = OidcTests.session
+    state = OidcTests.state
+    def setUp(self):
+        OidcTests.setUp(self)
+        self.fx = Fixture()
+        self.addCleanup(self.fx.temp.cleanup)
+        self.web = BrowserAPI(self.fx)
+        self.app = create_authenticated_app(self.path, clock=lambda: self.now, exchange=self.exchange,
+                                            fetch_keys=self.fetch_keys, enrollment=self.web)
+
+    def enroll_session(self):
+        status, headers, _ = self.http("/x/enroll")
+        self.assertEqual(status, "303 See Other")
+        items = {k:v[0] for k,v in parse_qs(urlsplit(dict(headers)["Location"]).query).items()}
+        self.nonce = items["nonce"]
+        self.verifier_challenge = items["code_challenge"]
+        cookie = self.find_cookie(headers, LOGIN_COOKIE)
+        status, headers, _ = self.callback(cookie, items["state"])
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(dict(headers)["Location"], "/x/enroll")
+        return self.find_cookie(headers, SESSION_COOKIE)
+
+    def test_portal_end_to_end_and_no_publication(self):
+        session = self.enroll_session()
+        status, _, body = self.http("/x/enroll", cookie=session)
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(self.web.calls, [])
+        csrf = re.search(r"name='csrf' value='([a-f0-9]+)'", body)[1]
+        fields = {"csrf": csrf, "confirm": "yes"}
+        self.assertEqual(self.http("/x/enroll", method="POST", fields=fields)[0], "403 Forbidden")
+        self.assertEqual(self.http("/x/enroll", method="POST", cookie=session, fields=fields,
+                                   HTTP_ORIGIN="https://evil.example.org")[0], "403 Forbidden")
+        self.assertEqual(self.web.calls, [])
+        status, headers, _ = self.http("/x/enroll", method="POST", cookie=session, fields=fields)
+        self.assertEqual(status, "303 See Other")
+        state = parse_qs(urlsplit(dict(headers)["Location"]).query)["state"][0]
+        query = urlencode({"state": state, "code": "synthetic-code"})
+        self.assertEqual(self.http("/x/callback", QUERY_STRING=query)[0], "403 Forbidden")
+        self.assertEqual(self.web.calls, ["begin"])
+        self.assertEqual(self.fx.requests, [])
+        status, headers, body = self.http("/x/callback", cookie=session, QUERY_STRING=query)
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Compte X autorisé", body)
+        self.assertNotIn("synthetic-code", body)
+        self.assertNotIn("synthetic-access", body)
+        self.assertEqual(self.fx.requests, ["exchange", "identity"])
+        self.assertEqual(self.state(), "draft")
+        self.assertEqual(self.http("/x/callback", cookie=session, QUERY_STRING=query)[0], "403 Forbidden")
+        self.assertEqual(self.fx.requests, ["exchange", "identity"])
+
+    def test_session_purpose_separation(self):
+        review_session, _, _ = self.session()
+        status, _, _ = self.http("/x/enroll", method="POST", cookie=review_session,
+                                 fields={"csrf": "a"*64, "confirm": "yes"})
+        self.assertEqual(status, "403 Forbidden")
+        self.assertEqual(self.web.calls, [])
+        x_session = self.enroll_session()
+        self.assertEqual(self.http("/review/"+REVIEW, method="POST", cookie=x_session)[0],
+                         "403 Forbidden")
+        self.assertEqual(self.state(), "draft")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

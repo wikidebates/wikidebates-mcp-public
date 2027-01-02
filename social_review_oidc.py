@@ -27,6 +27,10 @@ from social_publication import Queue, _secure_directory, _secure_file, _digest
 from social_review import (PATH, HEADERS, _strict_pairs, create_app, document,
                            fail, profile_digest, reply, review_configuration)
 from social_x import NoRedirect
+from social_x_oauth import (BrowserBroker, ENROLL as X_ENROLL, WEB_CALLBACK_PATH as X_CALLBACK,
+                                  PURPOSE as X_PURPOSE, browser_binding, csrf_token,
+                                  callback_fields as x_callback_fields, authorization_url)
+from html import escape
 
 ISSUER = re.compile(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.auth0\.com/\Z")
 CLIENT = re.compile(r"[A-Za-z0-9_-]{1,255}\Z")
@@ -333,7 +337,7 @@ def pending_review(directory, publication, adapter, review, review_id, clock):
 
 
 def create_authenticated_app(directory, *, clock=lambda: int(time.time()),
-                             exchange=exchange_code, fetch_keys=jwks):
+                             exchange=exchange_code, fetch_keys=jwks, enrollment=None):
     """The sole publicly mountable candidate behind dedicated HTTPS.
 
     The private reverse proxy must isolate the upstream Unix socket, enforce
@@ -342,6 +346,7 @@ def create_authenticated_app(directory, *, clock=lambda: int(time.time()),
     """
     directory = Path(directory).absolute()
     review_app = create_app(directory)
+    enrollment = BrowserBroker() if enrollment is None else enrollment
 
     def application(environ, start_response):
         store = None
@@ -365,7 +370,14 @@ def create_authenticated_app(directory, *, clock=lambda: int(time.time()),
                 login = store.consume(supplied.get(LOGIN_COOKIE), fields["state"], binding)
                 if "code" not in fields:
                     return fail(start_response)
-                receipt = pending_review(directory, publication, adapter, review, login["review_id"], clock)
+                web_enrollment = login["review_id"] == X_PURPOSE
+                if web_enrollment:
+                    if not enrollment.available() or publication["enabled"]:
+                        return fail(start_response)
+                    expires_at = clock() + SESSION_TTL
+                else:
+                    receipt = pending_review(directory, publication, adapter, review, login["review_id"], clock)
+                    expires_at = receipt["expires_at"]
                 token = exchange(cfg, fields["code"], login["verifier"])
                 subject, token_exp, auth_time = verify_identity(token, cfg, review, login["nonce"], clock, fetch_keys)
                 # Re-read config after external traffic, before session issuance.
@@ -375,19 +387,70 @@ def create_authenticated_app(directory, *, clock=lambda: int(time.time()),
                 if auth_binding(latest_cfg, latest_review, latest_publication) != binding:
                     return fail(start_response)
                 session, age = store.issue(subject, login["review_id"], binding, token_exp,
-                                           auth_time, receipt["expires_at"])
+                                           auth_time, expires_at)
                 store.revoke(supplied.get(SESSION_COOKIE))
-                return redirect(start_response, "/review/" + login["review_id"], [
+                return redirect(start_response, X_ENROLL if web_enrollment else "/review/" + login["review_id"], [
                     cookie_header(LOGIN_COOKIE, "", 0), cookie_header(SESSION_COOKIE, session, age)])
+            is_enroll = path in (X_ENROLL, X_CALLBACK)
             match = PATH.fullmatch(path)
-            if not match or method not in ("GET", "POST") or query != "":
-                return fail(start_response, "404 Not Found")
-            subject = store.authenticate(supplied.get(SESSION_COOKIE), match[1], binding)
+            if is_enroll:
+                if (not enrollment.available() or publication["enabled"]
+                        or (path == X_ENROLL and (method not in ("GET", "POST") or query != ""))
+                        or (path == X_CALLBACK and method != "GET")):
+                    return fail(start_response)
+                purpose = X_PURPOSE
+            else:
+                if not match or method not in ("GET", "POST") or query != "":
+                    return fail(start_response, "404 Not Found")
+                purpose = match[1]
+            subject = store.authenticate(supplied.get(SESSION_COOKIE), purpose, binding)
             if subject is not None:
                 # Reject stale configuration/session and never trust inherited
                 # REMOTE_USER, AUTH_TYPE, Authorization or forwarded-user fields.
                 if not hmac.compare_digest(hash_value(subject), review["subject_sha256"]):
                     return fail(start_response)
+                if is_enroll:
+                    session = supplied[SESSION_COOKIE]
+                    browser = browser_binding(session, binding)
+                    if path == X_CALLBACK:
+                        fields = x_callback_fields(query)
+                        result = enrollment.request({"operation": "complete", "browser": browser, **fields})
+                        store.revoke(session)
+                        if result != {"status": "authorized"}:
+                            return fail(start_response)
+                        return reply(start_response, "200 OK", document("Compte X autorisé",
+                            "<p>L’autorisation média est enregistrée. Aucune publication n’a été envoyée. "
+                            "Vous pouvez fermer cette page.</p>"))
+                    if method == "GET":
+                        csrf = csrf_token(session, binding, review["csrf_key"])
+                        return reply(start_response, "200 OK", document("Autoriser X",
+                            "<p>Connectez le compte X configuré pour publier des images. "
+                            "Cette opération vérifie le compte, mais ne publie rien. "
+                            "La publication reste suspendue.</p>"
+                            "<form method='post' action='/x/enroll'>"
+                            "<input type='hidden' name='csrf' value='" + escape(csrf) + "'>"
+                            "<button type='submit' name='confirm' value='yes'>Autoriser X</button></form>"))
+                    if (environ.get("HTTP_ORIGIN") != review["origin"]
+                            or environ.get("HTTP_SEC_FETCH_SITE", "same-origin") != "same-origin"
+                            or environ.get("CONTENT_TYPE") != "application/x-www-form-urlencoded"):
+                        return fail(start_response)
+                    length = environ.get("CONTENT_LENGTH", "")
+                    if not re.fullmatch(r"[1-9][0-9]{0,2}", length) or int(length) > 256:
+                        return fail(start_response)
+                    raw = environ["wsgi.input"].read(int(length))
+                    if len(raw) != int(length):
+                        return fail(start_response)
+                    fields = _strict_pairs(parse_qsl(raw.decode("ascii"), strict_parsing=True,
+                                                     keep_blank_values=True, max_num_fields=2))
+                    if (set(fields) != {"csrf", "confirm"} or fields["confirm"] != "yes"
+                            or not hmac.compare_digest(fields["csrf"], csrf_token(session, binding, review["csrf_key"]))):
+                        return fail(start_response)
+                    result = enrollment.request({"operation": "begin", "browser": browser})
+                    if result == {"status": "authorized"}:
+                        store.revoke(session)
+                        return reply(start_response, "200 OK", document("Compte X déjà autorisé",
+                            "<p>Aucune nouvelle demande ni publication n’a été effectuée.</p>"))
+                    return redirect(start_response, authorization_url(result, review["origin"]), [])
                 verified = dict(environ, REMOTE_USER=subject, AUTH_TYPE="oidc")
                 def respond(status, headers, exc_info=None):
                     # On a successfully confirmed POST, retire this session.
@@ -396,10 +459,11 @@ def create_authenticated_app(directory, *, clock=lambda: int(time.time()),
                         headers = headers + [cookie_header(SESSION_COOKIE, "", 0)]
                     return start_response(status, headers) if exc_info is None else start_response(status, headers, exc_info)
                 return review_app(verified, respond)
-            if method != "GET":
+            if method != "GET" or path == X_CALLBACK:
                 return fail(start_response)
-            pending_review(directory, publication, adapter, review, match[1], clock)
-            login_cookie, state, nonce, verifier = store.begin(match[1], binding, supplied.get(LOGIN_COOKIE))
+            if not is_enroll:
+                pending_review(directory, publication, adapter, review, purpose, clock)
+            login_cookie, state, nonce, verifier = store.begin(purpose, binding, supplied.get(LOGIN_COOKIE))
             location = cfg["issuer"] + "authorize?" + urlencode({
                 "response_type": "code", "client_id": cfg["client_id"], "scope": "openid",
                 "redirect_uri": cfg["redirect_uri"], "state": state, "nonce": nonce,
