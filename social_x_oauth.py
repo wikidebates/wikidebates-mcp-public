@@ -20,7 +20,7 @@ import secrets
 import stat
 import sys
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 from urllib.error import HTTPError
 
@@ -34,6 +34,7 @@ TOKEN = API + "/2/oauth2/token"
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/%=\-]{1,4096}\Z")
 USERNAME = re.compile(r"[A-Za-z0-9_]{1,15}\Z")
 CALLBACK = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/callback\Z")
+WEB_CALLBACK = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,62})(?:\.[a-z0-9](?:[a-z0-9-]{0,62}))+\/x/callback\Z")
 TTL = 300
 SKEW = 120
 
@@ -58,7 +59,7 @@ class Config:
         if media:
             fields |= {'media_scope'}
         if (not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int
-                or value['version'] != (2 if media else 1)):
+                or value['version'] not in ((2, 3) if media else (1,))):
             raise OAuthBlocked("invalid OAuth profile")
         self.media = media
         if media and value['media_scope'] not in ('media', 'media.write'):
@@ -68,9 +69,10 @@ class Config:
         self.client_secret = value["client_secret"]
         if self.client_secret is not None:
             checked(self.client_secret, TOKEN_RE)
-        self.redirect_uri = checked(value["redirect_uri"], CALLBACK)
-        self.port = int(CALLBACK.fullmatch(self.redirect_uri)[1])
-        if not 1024 <= self.port <= 65535:
+        self.web = media and value["version"] == 3
+        self.redirect_uri = checked(value["redirect_uri"], WEB_CALLBACK if self.web else CALLBACK)
+        self.port = None if self.web else int(CALLBACK.fullmatch(self.redirect_uri)[1])
+        if not self.web and not 1024 <= self.port <= 65535:
             raise OAuthBlocked("invalid callback port")
         self.username = checked(value["expected_username"], USERNAME)
         # Bind tokens to this exact app configuration, not to an arbitrary input.
@@ -101,7 +103,7 @@ class Session:
             "response_type": "code", "client_id": self.config.client_id,
             "redirect_uri": self.config.redirect_uri, "scope": " ".join(sorted(self.config.scopes)),
             "state": self.state, "code_challenge": challenge, "code_challenge_method": "S256",
-        })
+        }, quote_via=quote)
 
     def consume(self, target):
         if self.used or self.clock() > self.expires or not isinstance(target, str) or len(target) > 8192:
@@ -199,7 +201,7 @@ class Store:
         finally:
             os.close(fd)
 
-    def enroll(self, form, *, replace=False):
+    def enroll(self, form, *, replace=False, expected_uid=None):
         with self.lock():
             existing = None
             if os.path.lexists(self.path):
@@ -218,7 +220,8 @@ class Store:
                 data = result["data"]
                 uid = checked(data["id"], REMOTE_ID)
                 user = checked(data["username"], USERNAME)
-                if user.lower() != self.config.username.lower():
+                if (user.lower() != self.config.username.lower()
+                        or (expected_uid is not None and uid != checked(expected_uid, REMOTE_ID))):
                     raise OAuthBlocked("wrong account")
             except Exception:
                 raise OAuthBlocked("account verification failed") from None
@@ -270,6 +273,8 @@ class Store:
 
 def receive(session):
     """One loopback-only browser callback. Response never contains a code."""
+    if session.config.web:
+        raise OAuthBlocked("web profile requires browser enrollment")
     captured = []
     errors = []
 

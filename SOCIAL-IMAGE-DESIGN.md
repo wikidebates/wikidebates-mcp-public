@@ -109,3 +109,66 @@ owner/peer credentials and sandbox in a real non-provider system test before
 any live deployment, with no paid requests. Existing text enrollment may use
 the independent local operator CLI; media enrollment is separate. The published
 cost table omitting upload pricing is not itself proof of a free upload.
+
+## Candidate browser enrollment (no SSH forwarding)
+
+The local CLI remains loopback-only for version 1/2 OAuth profiles. Version 3 is
+a separate media profile for an exact operator-configured HTTPS origin and
+`/x/callback`. The owner opens `/x/enroll` on the existing review origin,
+authenticates with the existing dedicated Auth0 client, and explicitly presses
+the same-origin CSRF-bound button. The existing `/auth/callback` handles
+interactive Auth0 login; X returns to `/x/callback`. Campaign review sessions
+and enrollment sessions are purpose-bound and cannot authorize one another.
+No MCP token, tool, or URL can grant an enrollment. The X redirect URI must be
+registered exactly in the provider console; no new Auth0 client is needed.
+
+The new broker is not mounted on the public proxy. The reviewed HTTPS process
+can call only its fixed root-created Unix listener at
+`/run/wikidebates-social-x-enrollment/enroll.sock`. The broker stores the one-use
+state hash, PKCE verifier and browser/config binding in the separate private
+web credential directory. A callback is consumed durably before any external
+request. The broker supports only begin/complete; it cannot publish. It
+requires a paused v2 publication profile and the exact separately approved
+initial USD 1 reservation and cap, with a non-expired cost review. It rejects
+a different immutable X account ID even if the handle matches. On ambiguous
+exchange or account verification the durable attempt blocks further provider
+requests; no automatic retry or replacement is permitted. The prior text
+OAuth profile is not modified. The browser never receives an access or
+refresh token. Existing credential files are never replaced.
+
+Private integration gates (not authorized by this source candidate):
+
+- Pin this exact reviewed public release and update the private source
+  allowlist and signed deployment manifest including the new broker module.
+  Keep the publishing worker held, and the original ledgers and profiles
+  intact. Provision the web credential directory as UID/GID of the social
+  service, mode 0700, and a version 3 media profile there (copy the existing
+  app configuration privately; change only version and exact HTTPS callback).
+  The worker can opt in to this directory using
+  `WIKIDEBATES_MEDIA_CREDENTIALS=web`; no fallback if selected.
+- Separate service with no root, AF_UNIX only, PrivateNetwork=yes,
+  IPAddressDeny=any, `WIKIDEBATES_X_RELAY=1`, read-only original publication
+  profile/ledger and write access only to the new credential directory.
+  The relay remains the reviewed exact-origin TLS egress design above.
+  The root systemd socket is root:service-group, mode 0660; broker checks the
+  fixed socket and peer. Do not mount the broker TCP or HTTP publicly.
+- Since legacy review, gateway and worker share a service identity, Unix DAC
+  alone does not distinguish them: mount the broker socket directory
+  inaccessible in gateway/worker and the entire new credential directory
+  inaccessible in gateway/review; pre-create these directories before
+  starting services. The review and gateway must also be denied the egress
+  relay socket. Verify actual mount namespaces and peer checks with disposable
+  fixtures. Do not grant the review service new network permissions. Verify
+  that only the precise enrollment flow is reachable over the existing proxy
+  and that callback queries, cookies, headers and bodies cannot be logged
+  (including proxy, WAF and application error/access instrumentation).
+- Test the real private systemd/proxy path with synthetic callbacks and a
+  non-provider relay; maintain all existing approval, worker and spend guards.
+  Do not install/enable the broker, register the redirect, or contact X just
+  by merging this candidate. Only the owner may authorize the paid initial
+  account verification after the provider cap has been confirmed. A successful
+  enrollment is NOT a publication approval or a worker activation.
+
+The normal tweet flow after separate activation remains unchanged: immutable
+draft, independent preview/approval, scheduled worker, unique receipt. No new
+software deployment or OAuth authorization per ordinary publication.
